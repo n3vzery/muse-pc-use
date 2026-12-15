@@ -1,6 +1,6 @@
 [package]
 name = "muse-host-agent"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 description = "Local host agent that gives Muse hands on a Windows PC"
@@ -46,6 +46,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_System_LibraryLoader",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
 ] }
 
 [profile.release]

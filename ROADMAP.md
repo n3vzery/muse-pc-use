@@ -161,9 +161,7 @@ control is.
       (Invoke and Value patterns first), coordinates only as fallback
 - [x] DXGI Desktop Duplication capture with GDI BitBlt fallback
       (rotated monitors and DXGI failures fall back, the screenshot
-      answer names the backend). Windows Graphics Capture not added:
-      DXGI covers the fullscreen cases WGC would help, revisit only
-      on a proven gap
+      answer names the backend)
 - [x] JPEG scaled screenshots (`format`, `scale`, `quality`,
       `monitor`), PNG still the default
 - [x] Batch action sequences in one request (GUI actions only,
@@ -211,7 +209,8 @@ Honest split, so nobody waits for a fix that cannot exist:
   Fixable only by an optional elevated agent mode: user opt-in in
   the dashboard, off by default, separate security audit before it
   ships. Planned with v0.6.0 polish, not promised before the audit.
-- Fullscreen capture improves with DXGI/WGC in v0.5.0.
+- Fullscreen capture uses Windows Graphics Capture since v0.8.0,
+  with DXGI and GDI behind it.
   DRM-protected content stays black by design, on every capture API.
 - The UAC prompt, the login screen and Ctrl+Alt+Del live on the
   secure desktop. No user-mode agent can see or automate them, and
@@ -269,6 +268,21 @@ through MCP with the dashboard mode still ruling every call.
 Crypto agility stays as recorded under v0.2.x: algorithm choices
 are named in the `crypto` block of config.json, and the
 pqc-anything scan found no quantum-vulnerable crypto in the agent.
+
+## v0.8.0 Windows Graphics Capture (shipped)
+
+- [x] WGC capture backend per monitor, composed into the virtual
+      screen like DXGI, so monitor crop, scaling and the frame
+      buffer are unchanged. Cursor is not baked in, the capture
+      border is off where the OS supports it (Windows 11)
+- [x] Fallback chain WGC, then DXGI, then GDI. `capture_method`
+      reports `wgc`, `dxgi` or `gdi` honestly and
+      `capture_fallback_reason` names why earlier backends were
+      skipped. Partial WGC coverage falls through instead of
+      shipping a half-black frame
+
+Exit criterion: a fullscreen or borderless game screenshots
+through WGC on a real PC, with the desktop path unchanged.
 
 ## v1.0.0
 

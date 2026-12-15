@@ -12,9 +12,9 @@ pub struct RawFrame {
     /// Virtual screen origin, so frame pixel (0,0) is screen (x, y).
     pub x: i32,
     pub y: i32,
-    /// Capture backend that produced it: "dxgi" or "gdi".
+    /// Capture backend that produced it: "wgc", "dxgi" or "gdi".
     pub method: &'static str,
-    /// Why DXGI was not used, when method is the GDI fallback.
+    /// Why earlier backends were skipped, on a fallback frame.
     pub fallback_reason: Option<String>,
 }
 

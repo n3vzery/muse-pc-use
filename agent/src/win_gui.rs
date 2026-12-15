@@ -1,5 +1,6 @@
-//! Windows GUI reliability layer (v0.5.0): DXGI Desktop Duplication
-//! capture with GDI fallback, monitor and DPI listing, clipboard,
+//! Windows GUI reliability layer: Windows Graphics Capture with
+//! DXGI Desktop Duplication and GDI fallbacks, monitor and DPI
+//! listing, clipboard,
 //! and the UI Automation tree with click/type by element id.
 //! Normal user rights only, same boundaries as win.rs: elevated
 //! windows and the secure desktop stay unreachable.
@@ -8,7 +9,12 @@ use serde::Serialize;
 use std::ffi::c_void;
 
 use windows::core::{Interface, BOOL, BSTR, GUID, PCWSTR, PWSTR};
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -19,7 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIResource, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIResource,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -36,6 +43,11 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_InvokePatternId, UIA_ValuePatternId,
@@ -50,21 +62,243 @@ use crate::win;
 // Capture: DXGI Desktop Duplication, GDI fallback
 // ---------------------------------------------------------------------
 
-/// Capture the virtual screen. DXGI first (faster, sees hardware
-/// overlays and most fullscreen apps), GDI BitBlt when DXGI is
-/// unavailable, a monitor is rotated, or no frame arrives. The
-/// frame records which backend produced it.
+/// Capture the virtual screen. Windows Graphics Capture first
+/// (sees fullscreen and borderless games DXGI duplication can
+/// miss), then DXGI Desktop Duplication, then GDI BitBlt. The
+/// frame records which backend produced it, and a fallback frame
+/// carries why the earlier backends were skipped, never silently.
 pub fn capture() -> Result<RawFrame, String> {
-    match capture_dxgi() {
+    match capture_wgc() {
         Ok(frame) => Ok(frame),
-        Err(reason) => {
-            // Never silent: the screenshot answer carries why DXGI
-            // was skipped, so a fallback is diagnosable live.
-            let mut frame = win::capture_gdi()?;
-            frame.fallback_reason = Some(reason);
-            Ok(frame)
+        Err(wgc_reason) => match capture_dxgi() {
+            Ok(mut frame) => {
+                frame.fallback_reason = Some(wgc_reason);
+                Ok(frame)
+            }
+            Err(dxgi_reason) => {
+                let mut frame = win::capture_gdi()?;
+                frame.fallback_reason = Some(format!("{wgc_reason}; {dxgi_reason}"));
+                Ok(frame)
+            }
+        },
+    }
+}
+
+/// Blit one BGRA texture row block into the RGBA canvas at a
+/// screen origin, clipping to the canvas. Shared by WGC and DXGI.
+#[allow(clippy::too_many_arguments)]
+unsafe fn blit_bgra(
+    canvas: &mut [u8],
+    screen: &win::ScreenInfo,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    data: *const u8,
+    row_pitch: usize,
+) {
+    for row in 0..height as i32 {
+        let cy = origin_y + row;
+        if cy < 0 || cy >= screen.height {
+            continue;
+        }
+        let src = data.add(row as usize * row_pitch);
+        for col in 0..width as i32 {
+            let cx = origin_x + col;
+            if cx < 0 || cx >= screen.width {
+                continue;
+            }
+            let s = src.add(col as usize * 4);
+            let d = ((cy * screen.width + cx) * 4) as usize;
+            canvas[d] = *s.add(2);
+            canvas[d + 1] = *s.add(1);
+            canvas[d + 2] = *s;
+            canvas[d + 3] = 255;
         }
     }
+}
+
+fn new_canvas(screen: &win::ScreenInfo) -> Vec<u8> {
+    let mut canvas = vec![0u8; (screen.width * screen.height * 4) as usize];
+    // Alpha opaque everywhere; uncovered areas stay black.
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    canvas
+}
+
+/// One WGC frame per monitor, composed into the virtual screen
+/// exactly like the DXGI path, so monitor crop, scaling and the
+/// frame buffer see the same shape from every backend. Cursor is
+/// not baked in (coordinates travel separately, as with DXGI and
+/// GDI) and the capture border is switched off where the OS
+/// supports it (Windows 11); on older builds the setter fails and
+/// capture still proceeds.
+fn capture_wgc() -> Result<RawFrame, String> {
+    let screen = win::virtual_screen();
+    if screen.width <= 0 || screen.height <= 0 {
+        return Err("wgc: virtual screen has no size".to_string());
+    }
+    let monitors = monitor_handles();
+    if monitors.is_empty() {
+        return Err("wgc: no monitors".to_string());
+    }
+    let mut canvas = new_canvas(&screen);
+    let mut covered = 0usize;
+    let mut last_reason = "wgc: no monitors captured".to_string();
+
+    unsafe {
+        // WinRT activation needs an apartment; request threads are
+        // reused, so initialize MTA once per thread and never
+        // uninitialize. Already-initialized is fine.
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+
+        // One D3D11 device for every monitor item.
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .map_err(|e| format!("wgc device: {e}"))?;
+        let (Some(device), Some(context)) = (device, context) else {
+            return Err("wgc device: no device".to_string());
+        };
+        let dxgi_device: IDXGIDevice =
+            device.cast().map_err(|e| format!("wgc dxgi device: {e}"))?;
+        let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+            .and_then(|inspectable| inspectable.cast())
+            .map_err(|e| format!("wgc winrt device: {e}"))?;
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(|e| format!("wgc interop factory: {e}"))?;
+
+        for (handle, info) in &monitors {
+            let result = (|| -> Result<(), String> {
+                let item: GraphicsCaptureItem = interop
+                    .CreateForMonitor(*handle)
+                    .map_err(|e| format!("wgc item {}: {e}", info.index))?;
+                let size = item.Size().map_err(|e| format!("wgc item size: {e}"))?;
+                if size.Width <= 0 || size.Height <= 0 {
+                    return Err(format!("wgc item {}: empty size", info.index));
+                }
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    SizeInt32 {
+                        Width: size.Width,
+                        Height: size.Height,
+                    },
+                )
+                .map_err(|e| format!("wgc frame pool: {e}"))?;
+                let session = pool
+                    .CreateCaptureSession(&item)
+                    .map_err(|e| format!("wgc session: {e}"))?;
+                // Match the other backends: no baked cursor.
+                let _ = session.SetIsCursorCaptureEnabled(false);
+                // No yellow border where supported (Windows 11+).
+                let _ = session.SetIsBorderRequired(false);
+                session
+                    .StartCapture()
+                    .map_err(|e| format!("wgc start: {e}"))?;
+                // Free-threaded pool: poll for the first frame. A
+                // static desktop still delivers one initial frame.
+                let mut frame = None;
+                for _ in 0..200 {
+                    match pool.TryGetNextFrame() {
+                        Ok(f) => {
+                            frame = Some(f);
+                            break;
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    }
+                }
+                let frame = frame
+                    .ok_or_else(|| format!("wgc: no frame from monitor {} in 2s", info.index))?;
+                let surface = frame.Surface().map_err(|e| format!("wgc surface: {e}"))?;
+                let access: IDirect3DDxgiInterfaceAccess = surface
+                    .cast()
+                    .map_err(|e| format!("wgc surface access: {e}"))?;
+                let texture: ID3D11Texture2D = access
+                    .GetInterface()
+                    .map_err(|e| format!("wgc texture: {e}"))?;
+                let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut tex_desc);
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: tex_desc.Width,
+                    Height: tex_desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                    .map_err(|e| format!("wgc staging: {e}"))?;
+                let staging = staging.ok_or("wgc: no staging texture")?;
+                context.CopyResource(&staging, &texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("wgc map: {e}"))?;
+                blit_bgra(
+                    &mut canvas,
+                    &screen,
+                    info.x - screen.x,
+                    info.y - screen.y,
+                    tex_desc.Width,
+                    tex_desc.Height,
+                    mapped.pData as *const u8,
+                    mapped.RowPitch as usize,
+                );
+                context.Unmap(&staging, 0);
+                let _ = frame.Close();
+                let _ = session.Close();
+                let _ = pool.Close();
+                Ok(())
+            })();
+            match result {
+                Ok(()) => covered += 1,
+                Err(reason) => last_reason = reason,
+            }
+        }
+    }
+    if covered == 0 {
+        return Err(last_reason);
+    }
+    if covered < monitors.len() {
+        // Partial coverage would ship a half-black screenshot
+        // labeled wgc; fall through to DXGI for the whole screen.
+        return Err(format!(
+            "wgc: covered {covered} of {} monitors ({last_reason})",
+            monitors.len()
+        ));
+    }
+    Ok(RawFrame {
+        rgba: canvas,
+        width: screen.width as u32,
+        height: screen.height as u32,
+        x: screen.x,
+        y: screen.y,
+        method: "wgc",
+        fallback_reason: None,
+    })
 }
 
 fn capture_dxgi() -> Result<RawFrame, String> {
@@ -72,11 +306,7 @@ fn capture_dxgi() -> Result<RawFrame, String> {
     if screen.width <= 0 || screen.height <= 0 {
         return Err("virtual screen has no size".to_string());
     }
-    let mut canvas = vec![0u8; (screen.width * screen.height * 4) as usize];
-    // Alpha opaque everywhere; uncovered areas stay black.
-    for px in canvas.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
+    let mut canvas = new_canvas(&screen);
     let mut covered = 0usize;
     let mut last_reason = "dxgi: no outputs captured".to_string();
 
@@ -187,28 +417,16 @@ fn capture_dxgi() -> Result<RawFrame, String> {
                     context
                         .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                         .map_err(|e| format!("dxgi map: {e}"))?;
-                    let origin_x = desc.DesktopCoordinates.left - screen.x;
-                    let origin_y = desc.DesktopCoordinates.top - screen.y;
-                    for row in 0..tex_desc.Height as i32 {
-                        let cy = origin_y + row;
-                        if cy < 0 || cy >= screen.height {
-                            continue;
-                        }
-                        let src = (mapped.pData as *const u8)
-                            .add(row as usize * mapped.RowPitch as usize);
-                        for col in 0..tex_desc.Width as i32 {
-                            let cx = origin_x + col;
-                            if cx < 0 || cx >= screen.width {
-                                continue;
-                            }
-                            let s = src.add(col as usize * 4);
-                            let d = ((cy * screen.width + cx) * 4) as usize;
-                            canvas[d] = *s.add(2);
-                            canvas[d + 1] = *s.add(1);
-                            canvas[d + 2] = *s;
-                            canvas[d + 3] = 255;
-                        }
-                    }
+                    blit_bgra(
+                        &mut canvas,
+                        &screen,
+                        desc.DesktopCoordinates.left - screen.x,
+                        desc.DesktopCoordinates.top - screen.y,
+                        tex_desc.Width,
+                        tex_desc.Height,
+                        mapped.pData as *const u8,
+                        mapped.RowPitch as usize,
+                    );
                     context.Unmap(&staging, 0);
                     covered += 1;
                     Ok(())
@@ -253,6 +471,7 @@ pub struct MonitorInfo {
 
 struct MonitorState {
     monitors: Vec<MonitorInfo>,
+    handles: Vec<HMONITOR>,
 }
 
 extern "system" fn monitor_callback(
@@ -277,6 +496,7 @@ extern "system" fn monitor_callback(
             );
             let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            state.handles.push(monitor);
             state.monitors.push(MonitorInfo {
                 index: state.monitors.len(),
                 name,
@@ -293,9 +513,10 @@ extern "system" fn monitor_callback(
     BOOL(1)
 }
 
-pub fn list_monitors() -> Vec<MonitorInfo> {
+fn enumerate_monitors() -> MonitorState {
     let mut state = MonitorState {
         monitors: Vec::new(),
+        handles: Vec::new(),
     };
     unsafe {
         let _ = EnumDisplayMonitors(
@@ -305,7 +526,18 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
             LPARAM(&mut state as *mut MonitorState as isize),
         );
     }
-    state.monitors
+    state
+}
+
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    enumerate_monitors().monitors
+}
+
+/// Monitor handles paired with their info, same order and index
+/// as list_monitors. WGC items are created per HMONITOR.
+fn monitor_handles() -> Vec<(HMONITOR, MonitorInfo)> {
+    let state = enumerate_monitors();
+    state.handles.into_iter().zip(state.monitors).collect()
 }
 
 // ---------------------------------------------------------------------

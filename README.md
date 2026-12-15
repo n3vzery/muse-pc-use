@@ -77,7 +77,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.7.2. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.8.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -94,8 +94,11 @@ Prototype v0.7.2. v0.3.0 was verified live from the Muse cloud on a real Windows
   still drops to Observe at once for the current run;
 - read tools: screenshot of the virtual screen as base64 PNG or JPEG
   (`format`, `scale` 0.1 to 1.0, `quality`, optional `monitor` index;
-  DXGI Desktop Duplication capture with GDI fallback, the answer names
-  the backend and lists monitors with DPI and scaling percent),
+  Windows Graphics Capture first (fullscreen and borderless games
+  included), then DXGI Desktop Duplication, then GDI BitBlt; the
+  answer names the backend in `capture_method` (`wgc`, `dxgi` or
+  `gdi`), carries `capture_fallback_reason` when an earlier backend
+  was skipped, and lists monitors with DPI and scaling percent),
   window list, `list_monitors`, `ui_tree` (UI Automation tree of the
   foreground window or desktop with stable element ids, names,
   control types, rectangles and patterns, capped and honest about
