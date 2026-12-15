@@ -41,6 +41,9 @@ struct Config {
     /// Folders Muse may access. Hard deny rules apply inside them too.
     #[serde(default = "files::default_allowlist")]
     allowlist: Vec<String>,
+    /// Whether the first-launch autostart question was answered.
+    #[serde(default)]
+    autostart_asked: bool,
 }
 
 struct State {
@@ -155,6 +158,7 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         turbo_until: None,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
+        autostart_asked: false,
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -532,6 +536,23 @@ fn run_gui_tool(_tool: &str, _body: &serde_json::Value) -> Result<serde_json::Va
     Err("muse-host-agent runs on Windows only".to_string())
 }
 
+#[cfg(windows)]
+fn autostart_enabled() -> bool {
+    win::autostart_enabled()
+}
+#[cfg(not(windows))]
+fn autostart_enabled() -> bool {
+    false
+}
+#[cfg(windows)]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    win::set_autostart(enabled)
+}
+#[cfg(not(windows))]
+fn set_autostart(_enabled: bool) -> Result<(), String> {
+    Err("autostart is Windows only".to_string())
+}
+
 fn dashboard_html(state: &mut State) -> String {
     let pairing = match &state.pairing_key {
         Some(key) => format!(
@@ -614,6 +635,36 @@ fn dashboard_html(state: &mut State) -> String {
             )
         })
         .collect();
+    let autostart_html = if !state.config.autostart_asked {
+        let mut html = String::from(
+            "<p>Start muse-pc-use with Windows? It is off by default and the installer does not enable it.</p>",
+        );
+        html.push_str("<form method=\"post\" action=\"/dashboard/autostart\">");
+        html.push_str(&format!(
+            "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+            state.csrf_token
+        ));
+        html.push_str("<button type=\"submit\" name=\"enabled\" value=\"1\">Enable autostart</button>");
+        html.push_str("<button type=\"submit\" name=\"enabled\" value=\"0\">No thanks</button></form>");
+        html
+    } else {
+        let enabled = autostart_enabled();
+        let mut html = format!(
+            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin).</p>",
+            if enabled { "on" } else { "off" }
+        );
+        html.push_str("<form method=\"post\" action=\"/dashboard/autostart\">");
+        html.push_str(&format!(
+            "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+            state.csrf_token
+        ));
+        html.push_str(&format!(
+            "<button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form>",
+            if enabled { "0" } else { "1" },
+            if enabled { "Turn off" } else { "Turn on" }
+        ));
+        html
+    };
     let allowlist_items: String = state
         .config
         .allowlist
@@ -666,6 +717,7 @@ fn dashboard_html(state: &mut State) -> String {
          and dangerous shell commands still ask. Turbo never asks. \
          Sensitive paths stay denied in every mode. The mode can only be \
          changed here or in config.json, never through the API.</p>\
+         <h2>Autostart</h2>{autostart_html}\
          <h2>Allowlist folders</h2>{allowlist_html}\
          <p>Always denied, even inside the allowlist: .ssh, .gnupg, \
          AppData, browser credential files, key files and the agent \
@@ -876,6 +928,25 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                             _ => pending.decision = Some(false),
                         }
                         state.log("dashboard", &format!("approval {tool} {decision}"), "ok");
+                    }
+                }
+            }
+            "/dashboard/autostart" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                match set_autostart(enabled) {
+                    Ok(()) => {
+                        state.config.autostart_asked = true;
+                        let path = state.config_path.clone();
+                        let config = state.config.clone();
+                        let _ = save_config(&path, &config);
+                        state.log(
+                            "dashboard",
+                            &format!("autostart={}", if enabled { "on" } else { "off" }),
+                            "ok",
+                        );
+                    }
+                    Err(message) => {
+                        state.log("dashboard", "autostart", &format!("error {message}"));
                     }
                 }
             }
@@ -1178,6 +1249,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Turbo never survives a restart: it is a session grant only. A
+    // persistent non-Turbo mode set by the user is kept as is.
+    let (mut config, config_path, pairing_key) = (config, config_path, pairing_key);
+    if config.mode == "turbo" {
+        config.mode = "approve".to_string();
+        config.turbo_until = None;
+        let _ = save_config(&config_path, &config);
+        println!("Turbo does not survive a restart, mode is back to Approve.");
+    }
     let port = std::env::var("MUSE_PC_USE_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())

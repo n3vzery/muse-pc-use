@@ -28,9 +28,12 @@ What one command cannot do for you:
 - paste the pairing key into the Muse custom connector card;
 - click through SmartScreen, the binary is not signed yet.
 
+Autostart with Windows is off by default and the installer does not
+enable it. The dashboard asks once on first launch and keeps a toggle.
+
 ## Status
 
-Prototype v0.1.1. What works in the agent today:
+Prototype v0.1.2. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -38,7 +41,8 @@ Prototype v0.1.1. What works in the agent today:
   **Observe** read only, **Approve** (default) asks you in the dashboard
   before every mutating call, **Auto** runs mutating calls inside the
   allowlist but still asks for deletes and dangerous shell commands,
-  **Turbo** never asks and can be granted for 15 minutes or 1 hour;
+  **Turbo** never asks, can be granted for 15 minutes or 1 hour,
+  and never survives an agent restart;
 - read tools: screenshot of the virtual screen as base64 PNG, window list,
   `list_dir`, `read_file`, `stat`, `search_files`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key

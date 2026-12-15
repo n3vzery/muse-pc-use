@@ -458,3 +458,86 @@ pub fn key_combo(combo: &str) -> Result<(), String> {
     inputs.extend(vks.iter().rev().map(|vk| key_input(*vk, 0, false, true)));
     send(&inputs)
 }
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "muse-pc-use";
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Autostart is a per-user HKCU Run entry, no admin rights involved.
+/// Off by default, toggled only from the dashboard.
+pub fn autostart_enabled() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide(RUN_KEY).as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut size = 0u32;
+        let found = RegQueryValueExW(
+            key,
+            PCWSTR(wide(RUN_VALUE).as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(key);
+        found
+    }
+}
+
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide(RUN_KEY).as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok().map_err(|e| format!("open Run key: {e}"))?;
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value = wide(&format!("\"{}\"", exe.display()));
+            let bytes: &[u8] = std::slice::from_raw_parts(
+                value.as_ptr() as *const u8,
+                value.len() * 2,
+            );
+            RegSetValueExW(
+                key,
+                PCWSTR(wide(RUN_VALUE).as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok().map_err(|e| format!("set Run value: {e}"))
+        } else {
+            // Already absent counts as off.
+            let _ = RegDeleteValueW(key, PCWSTR(wide(RUN_VALUE).as_ptr()));
+            Ok(())
+        };
+        let _ = RegCloseKey(key);
+        result
+    }
+}
