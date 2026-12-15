@@ -470,7 +470,8 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Autostart is a per-user HKCU Run entry, no admin rights involved.
-/// Off by default, toggled only from the dashboard.
+/// Enabled once by default on first run of v0.8.3+, dashboard toggle
+/// turns it off and that choice is respected.
 pub fn autostart_enabled() -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
@@ -546,6 +547,60 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         };
         let _ = RegCloseKey(key);
         result
+    }
+}
+
+/// Desktop shortcut file name, exact, no trailing spaces.
+pub const SHORTCUT_NAME: &str = "muse-pc-use.lnk";
+
+/// Pure path join so tests can pin the exact shortcut location.
+pub fn shortcut_path(desktop: &std::path::Path) -> std::path::PathBuf {
+    desktop.join(SHORTCUT_NAME)
+}
+
+/// Create or refresh the desktop shortcut. Target is this exe with
+/// --open-dashboard: double-click starts the agent when it is down
+/// and just opens the dashboard when it is already running.
+pub fn create_desktop_shortcut() -> Result<std::path::PathBuf, String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT, ShellLink,
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let workdir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let desktop_ptr = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("desktop folder: {e}"))?;
+        let desktop = desktop_ptr.to_string().map_err(|e| e.to_string())?;
+        CoTaskMemFree(Some(desktop_ptr.as_ptr() as *const c_void));
+        let link_path = shortcut_path(std::path::Path::new(&desktop));
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("ShellLink: {e}"))?;
+        link.SetPath(PCWSTR(wide(&exe.to_string_lossy()).as_ptr()))
+            .map_err(|e| format!("shortcut target: {e}"))?;
+        link.SetArguments(PCWSTR(wide("--open-dashboard").as_ptr()))
+            .map_err(|e| format!("shortcut args: {e}"))?;
+        link.SetWorkingDirectory(PCWSTR(wide(&workdir.to_string_lossy()).as_ptr()))
+            .map_err(|e| format!("shortcut workdir: {e}"))?;
+        link.SetIconLocation(PCWSTR(wide(&exe.to_string_lossy()).as_ptr()), 0)
+            .map_err(|e| format!("shortcut icon: {e}"))?;
+        link.SetDescription(PCWSTR(wide("muse-pc-use agent dashboard").as_ptr()))
+            .map_err(|e| format!("shortcut description: {e}"))?;
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("IPersistFile: {e}"))?;
+        persist
+            .Save(PCWSTR(wide(&link_path.to_string_lossy()).as_ptr()), true)
+            .map_err(|e| format!("save shortcut: {e}"))?;
+        Ok(link_path)
     }
 }
 
@@ -824,7 +879,7 @@ extern "system" fn tray_wndproc(
     }
 }
 
-fn open_dashboard(port: u16) {
+pub fn open_dashboard(port: u16) {
     let url = wide(&format!("http://127.0.0.1:{port}/"));
     let verb = wide("open");
     unsafe {
@@ -973,7 +1028,7 @@ fn relaunch(elevated: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tray_tests {
-    use super::{tray_mode_color, tray_tooltip};
+    use super::{shortcut_path, tray_mode_color, tray_tooltip, SHORTCUT_NAME};
 
     #[test]
     fn tray_colors_and_tooltip_per_mode() {
@@ -983,6 +1038,17 @@ mod tray_tests {
         assert_eq!(
             tray_tooltip("observe", true),
             "muse-pc-use: Observe (elevated)"
+        );
+    }
+
+    #[test]
+    fn shortcut_path_is_exact() {
+        // No trailing spaces or NBSP in the file name: a past
+        // shortcut bug shipped a target with a trailing NBSP.
+        assert_eq!(SHORTCUT_NAME, "muse-pc-use.lnk");
+        assert_eq!(
+            shortcut_path(std::path::Path::new(r"C:\Users\x\Desktop")),
+            std::path::PathBuf::from(r"C:\Users\x\Desktop\muse-pc-use.lnk")
         );
     }
 }

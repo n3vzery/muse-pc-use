@@ -291,3 +291,15 @@ does not mean the current mode allows it.
   content is a Windows limit, not a setup failure.
 - The cursor is not baked into WGC frames and the yellow capture
   border is disabled where the OS supports it (Windows 11).
+
+## v0.8.3 notes: desktop shortcut and autostart default
+
+- Installer and first run of each version create the desktop
+  shortcut `muse-pc-use.lnk` (target exe, `--open-dashboard`) and
+  enable HKCU Run autostart once. Config markers
+  `shortcut_version` and `autostart_default_done` stop recreation
+  every launch; user deletion or dashboard off is respected until
+  the next update. Before v0.8.3 there was no shortcut at all and
+  autostart was off by default behind a dashboard banner, so a
+  dead agent plus dead watchdog stayed dead until manual launch of
+  `%LOCALAPPDATA%\muse-pc-use\muse-host-agent.exe`.

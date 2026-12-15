@@ -1,6 +1,6 @@
 [package]
 name = "muse-host-agent"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 license = "MIT"
 description = "Local host agent that gives Muse hands on a Windows PC"

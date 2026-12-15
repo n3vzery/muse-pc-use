@@ -72,6 +72,15 @@ struct Config {
     /// Whether the first-launch autostart question was answered.
     #[serde(default)]
     autostart_asked: bool,
+    /// Autostart was enabled once by default (v0.8.3+). After that
+    /// the dashboard toggle owns the choice, never re-enabled here.
+    #[serde(default)]
+    autostart_default_done: bool,
+    /// Agent version that last created the desktop shortcut. A new
+    /// version refreshes it once; deleting it is respected until
+    /// the next update instead of recreating every launch.
+    #[serde(default)]
+    shortcut_version: String,
     /// Cloudflare Quick Tunnel on or off, dashboard toggle. Off by
     /// default since v0.2.1: Muse cloud egress is blocked by Cloudflare
     /// on quick tunnels, Tailscale Serve is the working transport.
@@ -425,6 +434,8 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
+        autostart_default_done: false,
+        shortcut_version: String::new(),
         tunnel_enabled: false,
         crypto: CryptoConfig::default(),
     };
@@ -1546,6 +1557,29 @@ fn set_autostart(_enabled: bool) -> Result<(), String> {
     Err("autostart is Windows only".to_string())
 }
 
+/// Desktop integration self-heal, run once per version: refresh the
+/// desktop shortcut and enable autostart the first time only.
+/// Deleting the shortcut or turning autostart off in the dashboard
+/// is respected until the next update.
+fn ensure_desktop_integration(config: &mut Config) {
+    if config.shortcut_version != VERSION {
+        #[cfg(windows)]
+        match win::create_desktop_shortcut() {
+            Ok(path) => println!("Desktop shortcut: {}", path.display()),
+            Err(e) => eprintln!("muse-host-agent: desktop shortcut failed: {e}"),
+        }
+        config.shortcut_version = VERSION.to_string();
+    }
+    if !config.autostart_default_done {
+        match set_autostart(true) {
+            Ok(()) => println!("Autostart enabled (HKCU Run, watchdog first)."),
+            Err(e) => eprintln!("muse-host-agent: autostart enable failed: {e}"),
+        }
+        config.autostart_default_done = true;
+        config.autostart_asked = true;
+    }
+}
+
 #[cfg(windows)]
 fn is_elevated() -> bool {
     win::is_elevated()
@@ -1819,8 +1853,7 @@ fn dashboard_html(state: &mut State) -> String {
     let autostart_html = if !state.config.autostart_asked {
         format!(
             "<p>Start muse-pc-use with Windows? Autostart launches the \
-             watchdog, which starts the agent. Off by default, the installer \
-             does not enable it.</p><div class=\"row\">\
+             watchdog, which starts the agent.</p><div class=\"row\">\
              <form method=\"post\" action=\"/dashboard/autostart\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
              <button type=\"submit\" name=\"enabled\" value=\"1\">Enable autostart</button>\
@@ -3442,6 +3475,7 @@ fn main() {
     // forever. A persistent non-Turbo mode is kept as is.
     let (mut config, config_path, pairing_key) = (config, config_path, pairing_key);
     apply_startup_mode(&mut config);
+    ensure_desktop_integration(&mut config);
     let _ = save_config(&config_path, &config);
     if config.turbo_persistent {
         println!("Persistent Turbo is on (dashboard opt-in), mode is Turbo.");
@@ -3502,6 +3536,13 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
                 }
+                // Desktop shortcut double-click while already
+                // running: just open the dashboard, not an error.
+                if std::env::args().any(|a| a == "--open-dashboard") {
+                    #[cfg(windows)]
+                    win::open_dashboard(port);
+                    std::process::exit(0);
+                }
                 eprintln!("muse-host-agent: cannot bind 127.0.0.1:{port}: {e}");
                 std::process::exit(1);
             }
@@ -3511,6 +3552,10 @@ fn main() {
     // Port bound, this process is the agent: clear stop and
     // coordination flags, record the pid, ensure a watchdog.
     watchdog::agent_startup(&dir, port);
+    if std::env::args().any(|a| a == "--open-dashboard") {
+        #[cfg(windows)]
+        win::open_dashboard(port);
+    }
     println!("muse-host-agent {VERSION} on http://127.0.0.1:{port}/ (dashboard)");
     println!("API needs Authorization: Bearer <pairing key>");
     {
@@ -3602,6 +3647,8 @@ mod tests {
             key_hash: sha256_hex("old-key"),
             allowlist: Vec::new(),
             autostart_asked: false,
+            autostart_default_done: false,
+            shortcut_version: String::new(),
             tunnel_enabled: false,
             crypto: CryptoConfig::default(),
         }

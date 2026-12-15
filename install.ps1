@@ -70,7 +70,32 @@ try {
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Start the agent detached and hidden, so closing this PowerShell
+# 4. Desktop shortcut and autostart. The shortcut target is exact,
+# double-click starts the agent or opens the dashboard when running.
+# Autostart is the per-user HKCU Run entry launching the watchdog.
+try {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $desktop 'muse-pc-use.lnk'))
+    $shortcut.TargetPath = $targetExe
+    $shortcut.Arguments = '--open-dashboard'
+    $shortcut.WorkingDirectory = $InstallDir
+    $shortcut.IconLocation = "$targetExe,0"
+    $shortcut.Description = 'muse-pc-use agent dashboard'
+    $shortcut.Save()
+    Write-Host "Desktop shortcut created: $(Join-Path $desktop 'muse-pc-use.lnk')"
+} catch {
+    Write-Host "Desktop shortcut failed: $_" -ForegroundColor Yellow
+}
+try {
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    Set-ItemProperty -Path $runKey -Name 'muse-pc-use' -Value "`"$targetExe`" --watchdog"
+    Write-Host 'Autostart enabled (HKCU Run, watchdog first).'
+} catch {
+    Write-Host "Autostart failed: $_" -ForegroundColor Yellow
+}
+
+# 5. Start the agent detached and hidden, so closing this PowerShell
 # window does not take the agent down with it. The pairing key and all
 # controls live in the dashboard, the console window is not needed.
 Start-Process $targetExe -WindowStyle Hidden

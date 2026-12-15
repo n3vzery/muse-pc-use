@@ -76,6 +76,16 @@ Autostart with Windows is off by default and the installer does not
 enable it. The dashboard asks once on first launch and keeps a toggle.
 Autostart launches the watchdog, which starts the agent.
 
+## Desktop shortcut and autostart
+
+Since v0.8.3 the installer and the first run of each version create
+a `muse-pc-use` desktop shortcut and enable autostart once: a
+per-user HKCU Run entry that launches the watchdog with Windows.
+Double-clicking the shortcut starts the agent when it is down and
+opens the dashboard when it is already running. Deleting the
+shortcut or turning autostart off in the dashboard is respected
+until the next update.
+
 ## Watchdog: the agent revives itself
 
 Since v0.8.1 the same exe also runs as a watchdog supervisor
@@ -102,7 +112,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.8.2. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.8.3. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
