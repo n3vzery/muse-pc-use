@@ -3,7 +3,9 @@
 Unofficial project, not affiliated with Meta. Muse is a product of Meta.
 
 Give your Muse a harness on your Windows PC: see the screen, click and
-type, read and change files, run builds and git, inside limits you set. Muse itself stays in its cloud VM.
+type, read and change files, run builds and git, inside limits you set.
+Muse itself stays in its cloud VM. Claude Code, Cursor and other MCP
+clients can drive the same agent through `/mcp`.
 This project is the host agent on your PC plus a local dashboard where you
 control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Roadmap: [ROADMAP.md](ROADMAP.md).
 Setting this up as a Muse agent? Read [MUSE.md](MUSE.md) first.
@@ -14,6 +16,17 @@ Muse runs a command, the dashboard Terminal streams it live, the file
 lands on disk:
 
 ![Dashboard Terminal streaming a command that creates hello-from-muse.txt](docs/assets/demo.gif)
+
+**Contents**
+
+- [Install](#install)
+- [Status](#status)
+- [How it works](#how-it-works)
+- [MCP clients (Claude Code, Cursor)](#mcp-clients-claude-code-cursor)
+- [Build from source](#build-from-source)
+- [Contributing](#contributing)
+- [Donations](#donations)
+- [License](#license)
 
 ## Install
 
@@ -168,7 +181,7 @@ Prototype v0.7.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   experimental Cloudflare Quick Tunnel run by the agent itself, off by
   default, marked with the Muse-cloud block warning. Either way only
   the `/v1/` API and `/mcp` are reachable remotely: requests with a non-local Host
-  get 404 outside `/v1/`, so the dashboard stays localhost-only;
+  get 404 outside those paths, so the dashboard stays localhost-only;
 - pairing key rotation in the dashboard: the old key stops working
   immediately, the new one is shown once, the log records the event
   without key material;
@@ -250,24 +263,32 @@ allowlist, Turbo bypasses it, and sensitive paths stay denied in
 every mode. An MCP client cannot raise the mode; only the local
 dashboard can.
 
-
 ## Build from source
+
+Requires Rust with the `x86_64-pc-windows-msvc` target.
 
 ```powershell
 cd agent
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
+## Contributing
+
+Issues and pull requests are welcome. Start with the
+[good first issues](https://github.com/n3vzery/muse-pc-use/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22):
+exe signing, multi-monitor scaling checks, capture backends, a Linux
+spike and the relay design. Never paste a pairing key into an issue.
+
 ## Donations
 
 If this project helped you, you can support its development:
 
-- **Solana**: `E61oCnHN6LX6C8sperR9qwTnfV4LNVAikeUDgduo5fTz`
-- **Ethereum**: `0xE842619E0AfF13F6440d6a2813a36273265fd7C8`
-- **Bitcoin**: `bc1qajqs67eut9zjm2s07rpxkp0xqynchmhuu4vprs`
-- **TON**: `UQBj3WVzC-SpWNS1vVeEk8HTo9m_ZpgQ0aVdHB5CQLRtjYLr`
-- **USDT (TRC20)**: `TBDtLigEyPxVyRsbPvbS3Wpq33ZQ3ErrcQ`
+- Solana: `E61oCnHN6LX6C8sperR9qwTnfV4LNVAikeUDgduo5fTz`
+- Ethereum: `0xE842619E0AfF13F6440d6a2813a36273265fd7C8`
+- Bitcoin: `bc1qajqs67eut9zjm2s07rpxkp0xqynchmhuu4vprs`
+- TON: `UQBj3WVzC-SpWNS1vVeEk8HTo9m_ZpgQ0aVdHB5CQLRtjYLr`
+- USDT (TRC20): `TBDtLigEyPxVyRsbPvbS3Wpq33ZQ3ErrcQ`
 
 ## License
 
-MIT
+[MIT](LICENSE)
