@@ -1,0 +1,41 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release
+        working-directory: agent
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package artifact and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item agent/target/x86_64-pc-windows-msvc/release/muse-host-agent.exe dist/
+          $hash = (Get-FileHash dist/muse-host-agent.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  muse-host-agent.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-host-agent
+          path: dist/
+          if-no-files-found: error

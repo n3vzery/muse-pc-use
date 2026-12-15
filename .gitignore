@@ -1,5 +1,8 @@
 /target
+agent/target
 *.exe
 *.log
+config.json
 config.toml
 pairing-key.txt
+dist/
