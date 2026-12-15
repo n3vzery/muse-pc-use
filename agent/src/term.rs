@@ -330,6 +330,15 @@ impl Backend {
             let mut startup = STARTUPINFOEXW::default();
             startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
             startup.lpAttributeList = attr_list;
+            // Force the pseudo console as the child's console: without
+            // invalid std handles the shell inherits the agent's
+            // handles instead and exits immediately with no output
+            // (seen in Windows CI, exit before first prompt).
+            startup.StartupInfo.dwFlags =
+                windows::Win32::System::Threading::STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = HANDLE(-1isize as *mut core::ffi::c_void);
+            startup.StartupInfo.hStdOutput = HANDLE(-1isize as *mut core::ffi::c_void);
+            startup.StartupInfo.hStdError = HANDLE(-1isize as *mut core::ffi::c_void);
 
             let mut cmdline: Vec<u16> = "powershell.exe -NoLogo -NoProfile"
                 .encode_utf16()
