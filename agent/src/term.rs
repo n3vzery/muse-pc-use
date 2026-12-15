@@ -613,7 +613,6 @@ mod tests {
         let _guard = SESSION_TEST_LOCK.lock().unwrap();
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        eprintln!("::error::stage start {:?}", manager.start(&cwd));
         // Wait for the shell to be ready before typing: input sent
         // during PowerShell startup can be dropped by ConPTY.
         #[cfg(windows)]
@@ -622,10 +621,8 @@ mod tests {
         let mut offset = 0;
         #[cfg(windows)]
         {
-            eprintln!("::error::stage send1 {:?}", manager.send("$x = 41", true));
             let (next, _) = wait_for(&manager, offset, "PS ");
             offset = next;
-            eprintln!("::error::stage send2 {:?}", manager.send("Write-Output ($x + 1)", true));
         }
         #[cfg(not(windows))]
         {
@@ -633,7 +630,6 @@ mod tests {
             manager.send("echo $((x + 1))", true).unwrap();
         }
         let (_, seen) = wait_for(&manager, offset, "42");
-        eprintln!("::error::session42 seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("42"), "session output: {seen}");
         manager.stop();
         assert!(!manager.is_running());
@@ -641,7 +637,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "bisecting CI failure"]
     fn conpty_prompt_and_interrupt() {
         let _guard = SESSION_TEST_LOCK.lock().unwrap();
         let manager = SessionManager::new();
@@ -657,7 +652,6 @@ mod tests {
         assert!(seen.contains("answer"), "prompt output: {seen}");
         manager.send("yes", true).unwrap();
         let (offset, seen) = wait_for(&manager, offset, "got:yes");
-        eprintln!("::error::gotyes seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
         manager.send("Start-Sleep -Seconds 30", true).unwrap();
@@ -666,7 +660,6 @@ mod tests {
         let (offset, _) = wait_for(&manager, offset, "PS ");
         manager.send("Write-Output ('al' + 'ive')", true).unwrap();
         let (_, seen) = wait_for(&manager, offset, "alive");
-        eprintln!("::error::alive seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("alive"), "after interrupt: {seen}");
         manager.stop();
     }
