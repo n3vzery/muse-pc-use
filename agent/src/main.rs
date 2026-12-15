@@ -55,6 +55,12 @@ struct Config {
     /// to Approve on restart. Dashboard only, never via the API.
     #[serde(default)]
     turbo_persistent: bool,
+    /// Explicit dashboard opt-in: run elevated so admin windows
+    /// accept input (UIPI). Default off. Ticking relaunches via
+    /// the UAC prompt; the flag alone never elevates silently and
+    /// startup does not prompt. Dashboard only, never via API.
+    #[serde(default)]
+    elevated_opt_in: bool,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     key_hash: String,
     /// Folders Muse may access. Hard deny rules apply inside them too.
@@ -412,6 +418,7 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         mode: default_mode(),
         turbo_until: None,
         turbo_persistent: false,
+        elevated_opt_in: false,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
@@ -1494,6 +1501,15 @@ fn set_autostart(_enabled: bool) -> Result<(), String> {
     Err("autostart is Windows only".to_string())
 }
 
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    win::is_elevated()
+}
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    false
+}
+
 /// Lucide icon, inline SVG, one stroke system for the whole page.
 /// Paths from lucide.dev (ISC), no emoji, no external assets.
 fn icon(name: &str) -> String {
@@ -1709,6 +1725,21 @@ fn dashboard_html(state: &mut State) -> String {
             ""
         }
     );
+    let elevated_html = format!(
+        "<form method=\"post\" action=\"/dashboard/elevated\" class=\"persist-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
+         onchange=\"this.form.submit()\"> I understand what I am doing: run elevated \
+         so admin windows accept input</label>\
+         <p class=\"muted\">Off by default. Admin windows ignore input from a \
+         normal agent (Windows UIPI). On: the agent relaunches through the \
+         UAC prompt you approve, and Muse then runs with admin rights, \
+         shell included. Hard deny on sensitive paths stays. Currently \
+         elevated: <strong>{}</strong>. Unticking relaunches without \
+         elevation. Startup never prompts by itself.</p></form>",
+        if is_elevated() { "yes" } else { "no" },
+        checked = if state.config.elevated_opt_in { " checked" } else { "" }
+    );
     let pending_cards: String = state
         .pending
         .iter()
@@ -1912,7 +1943,7 @@ fn dashboard_html(state: &mut State) -> String {
          <div class=\"grid\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
-         <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}\
+         <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}{elevated_html}\
          <p class=\"muted\">Observe is read only. Approve asks before every \
          mutating call. Auto runs inside the allowlist, deletes and dangerous \
          shell commands still ask. Turbo is bypass permissions: it never \
@@ -2443,6 +2474,48 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     "ok",
                 );
             }
+            "/dashboard/elevated" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                state.config.elevated_opt_in = enabled;
+                let path = state.config_path.clone();
+                let config = state.config.clone();
+                let _ = save_config(&path, &config);
+                state.log(
+                    "dashboard",
+                    &format!("elevated-opt-in={}", if enabled { "on" } else { "off" }),
+                    "ok",
+                );
+                // Relaunch only when the current token does not match
+                // the choice. UAC cancel keeps this agent running and
+                // the flag stays as the recorded opt-in.
+                #[cfg(windows)]
+                {
+                    let want = enabled;
+                    if want != win::is_elevated() {
+                        let result = if want {
+                            win::relaunch_elevated()
+                        } else {
+                            win::relaunch_normal()
+                        };
+                        match result {
+                            Ok(()) => {
+                                state.log("dashboard", "elevated relaunch started, exiting", "ok");
+                                std::thread::spawn(|| {
+                                    std::thread::sleep(Duration::from_millis(700));
+                                    std::process::exit(0);
+                                });
+                            }
+                            Err(message) => {
+                                state.log(
+                                    "dashboard",
+                                    "elevated relaunch",
+                                    &format!("error {message}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             "/dashboard/approve" => {
                 let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
                 let decision = form_value(&body_text, "decision").unwrap_or_default();
@@ -2643,6 +2716,9 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 "pc_name": pc,
                 "mode": mode,
                 "turbo_persistent": state.config.turbo_persistent,
+                "elevated": is_elevated(),
+                "elevated_opt_in": state.config.elevated_opt_in,
+                "autostart": autostart_enabled(),
                 "tunnel_enabled": state.config.tunnel_enabled,
                 "tunnel_url": state.tunnel_url,
             });
@@ -3081,11 +3157,22 @@ fn main() {
     // Loopback only. Remote access arrives through the Cloudflare Quick
     // Tunnel, which proxies to this address from the same machine, and
     // the host guard keeps tunnel traffic on /v1/* only.
-    let server = match tiny_http::Server::http(("127.0.0.1", port)) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("muse-host-agent: cannot bind 127.0.0.1:{port}: {e}");
-            std::process::exit(1);
+    // Elevated relaunch: the old agent still holds the port while
+    // the UAC prompt was approved, so wait for it to exit.
+    let wait_port = std::env::args().any(|a| a == "--wait-port");
+    let mut bind_tries = 0;
+    let server = loop {
+        match tiny_http::Server::http(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) => {
+                bind_tries += 1;
+                if wait_port && bind_tries < 120 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                eprintln!("muse-host-agent: cannot bind 127.0.0.1:{port}: {e}");
+                std::process::exit(1);
+            }
         }
     };
     let server = std::sync::Arc::new(server);
@@ -3125,6 +3212,35 @@ fn main() {
         });
     }
 
+    #[cfg(windows)]
+    {
+        let mode_state = state.clone();
+        let kill_state = state.clone();
+        win::spawn_tray(
+            port,
+            move || mode_state.lock().unwrap().effective_mode(),
+            move || {
+                let mut state = kill_state.lock().unwrap();
+                bump_batch_epoch();
+                state.term_session.stop_all();
+                state.jobs.cancel_all();
+                state.watchers.stop_all();
+                state.config.mode = "observe".to_string();
+                state.config.turbo_until = None;
+                state.session_approved_tools.clear();
+                for pending in state.pending.iter_mut() {
+                    if pending.decision.is_none() {
+                        pending.decision = Some(false);
+                    }
+                }
+                let path = state.config_path.clone();
+                let config = state.config.clone();
+                let _ = save_config(&path, &config);
+                state.log("tray", "kill switch to observe", "ok");
+            },
+        );
+    }
+
     for request in server.incoming_requests() {
         let state = state.clone();
         std::thread::spawn(move || handle(&state, request));
@@ -3139,6 +3255,7 @@ mod tests {
         Config {
             port: DEFAULT_PORT,
             mode: default_mode(),
+            elevated_opt_in: false,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("old-key"),

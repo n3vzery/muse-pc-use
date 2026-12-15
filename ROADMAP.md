@@ -218,19 +218,30 @@ Honest split, so nobody waits for a fix that cannot exist:
   this project will not try. Permanent limit, not a TODO: when a UAC
   prompt appears, the user clicks it.
 
-## v0.6.0 Polish
+## v0.6.0 Polish (shipped)
 
-- [ ] Tray icon with mode indicator
-- [ ] Autostart toggle
+- [x] Tray icon with mode indicator: mode-colored dot, tooltip,
+      menu with open dashboard, kill switch to Observe, quit
+- [x] Autostart toggle: per-user HKCU Run key, off by default,
+      dashboard asks once and keeps the toggle; health reports it
 - [x] Self-update from GitHub releases with hash verification
       (shipped early in v0.4.1)
-- [ ] Code signing
-- [ ] Optional elevated agent mode, opt-in, after its own audit
-      (see Windows boundaries)
+- [ ] Code signing: not shipped. A self-signed certificate does
+      not remove SmartScreen, so shipping one would be theater.
+      The free route is SignPath Foundation for open source
+      projects: application, build provenance review, reputation
+      still builds over downloads. Until accepted, releases are
+      unsigned and SHA-256 verified, README says so plainly
+- [x] Optional elevated agent mode, opt-in, after its own audit:
+      dashboard checkbox, off by default, relaunch through the UAC
+      prompt the user approves, health reports elevated state,
+      hard deny unchanged, startup never prompts by itself
 - [x] Dashboard design pass (v0.2.1, more polish welcome)
 
-Exit criterion: install and update need no manual steps and no
-SmartScreen warning.
+Exit criterion: install and update need no manual steps. Met for
+updates with persistent Turbo. No SmartScreen warning is NOT met:
+that waits on SignPath acceptance or a paid certificate, and this
+roadmap will not pretend otherwise.
 
 ## v0.7.0 Own relay
 

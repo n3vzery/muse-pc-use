@@ -590,3 +590,389 @@ pub fn assign_kill_on_close(pid: u32) {
         let _ = job;
     }
 }
+
+// ---- Tray icon with mode indicator (v0.6.0) ----
+
+/// Mode colors for the tray dot: Observe slate, Approve teal,
+/// Auto blue, Turbo amber. Pure, so the mapping is testable.
+pub fn tray_mode_color(mode: &str) -> (u8, u8, u8) {
+    match mode {
+        "observe" => (100, 116, 139),
+        "approve" => (20, 184, 166),
+        "auto" => (59, 130, 246),
+        "turbo" => (245, 158, 11),
+        _ => (100, 116, 139),
+    }
+}
+
+pub fn tray_tooltip(mode: &str, elevated: bool) -> String {
+    let label = match mode {
+        "observe" => "Observe",
+        "approve" => "Approve",
+        "auto" => "Auto",
+        "turbo" => "Turbo",
+        other => other,
+    };
+    if elevated {
+        format!("muse-pc-use: {label} (elevated)")
+    } else {
+        format!("muse-pc-use: {label}")
+    }
+}
+
+struct TrayCallbacks {
+    mode: Box<dyn Fn() -> String + Send>,
+    kill: Box<dyn Fn() + Send>,
+    port: u16,
+}
+
+const TRAY_MSG: u32 = 0x8000 + 1; // WM_APP + 1
+const TRAY_TIMER: usize = 1;
+const MENU_OPEN: usize = 101;
+const MENU_KILL: usize = 102;
+const MENU_QUIT: usize = 103;
+
+fn make_dot_icon(mode: &str) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, SetPixel,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    let (r, g, b) = tray_mode_color(mode);
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let color_bmp = CreateCompatibleBitmap(screen_dc, 32, 32);
+        let old = SelectObject(mem_dc, color_bmp.into());
+        // Transparent corners via mask; filled circle in mode color.
+        for y in 0..32 {
+            for x in 0..32 {
+                let dx = x as f32 - 15.5;
+                let dy = y as f32 - 15.5;
+                let inside = dx * dx + dy * dy <= 15.0 * 15.0;
+                let color = if inside {
+                    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+                } else {
+                    COLORREF(0)
+                };
+                let _ = SetPixel(mem_dc, x, y, color);
+            }
+        }
+        SelectObject(mem_dc, old);
+        // Mask: 1 = transparent. Build monochrome bitmap rows.
+        let mut mask_bits = [0u8; 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let dx = x as f32 - 15.5;
+                let dy = y as f32 - 15.5;
+                if dx * dx + dy * dy > 15.0 * 15.0 {
+                    mask_bits[y * 4 + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        let mask_bmp = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color_bmp.into());
+        let _ = DeleteObject(mask_bmp.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        icon
+    }
+}
+
+fn tray_notify(hwnd: HWND, message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, mode: &str) {
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW,
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY_MSG,
+        hIcon: make_dot_icon(mode),
+        ..Default::default()
+    };
+    let tip = tray_tooltip(mode, is_elevated());
+    for (i, unit) in tip.encode_utf16().take(127).enumerate() {
+        data.szTip[i] = unit;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(message, &data);
+        if !data.hIcon.is_invalid() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(data.hIcon);
+        }
+    }
+}
+
+extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LRESULT, POINT};
+    use windows::Win32::UI::Shell::{NIM_DELETE, NIM_MODIFY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos, PostQuitMessage,
+        SetForegroundWindow, TrackPopupMenu, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_COMMAND,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER,
+    };
+    unsafe {
+        let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+        ) as *mut TrayCallbacks;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let cb = &*ptr;
+        match msg {
+            WM_TIMER => {
+                tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
+                LRESULT(0)
+            }
+            TRAY_MSG => {
+                let event = (lparam.0 & 0xffff) as u32;
+                if event == WM_RBUTTONUP {
+                    let menu = CreatePopupMenu().unwrap_or_default();
+                    let mode = (cb.mode)();
+                    let header = wide(&tray_tooltip(&mode, is_elevated()));
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_GRAYED,
+                        100,
+                        windows::core::PCWSTR(header.as_ptr()),
+                    );
+                    let open = wide("Open dashboard");
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_OPEN,
+                        windows::core::PCWSTR(open.as_ptr()),
+                    );
+                    let kill = wide("Kill switch: Observe");
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_KILL,
+                        windows::core::PCWSTR(kill.as_ptr()),
+                    );
+                    let quit = wide("Quit muse-pc-use");
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_QUIT,
+                        windows::core::PCWSTR(quit.as_ptr()),
+                    );
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                        pt.x,
+                        pt.y,
+                        Some(0),
+                        hwnd,
+                        None,
+                    );
+                    let _ = DestroyMenu(menu);
+                } else if event == WM_LBUTTONDBLCLK {
+                    open_dashboard(cb.port);
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                match wparam.0 & 0xffff {
+                    MENU_OPEN => open_dashboard(cb.port),
+                    MENU_KILL => {
+                        (cb.kill)();
+                        tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
+                    }
+                    MENU_QUIT => {
+                        tray_notify(hwnd, NIM_DELETE, &(cb.mode)());
+                        PostQuitMessage(0);
+                        std::process::exit(0);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn open_dashboard(port: u16) {
+    let url = wide(&format!("http://127.0.0.1:{port}/"));
+    let verb = wide("open");
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::PCWSTR(verb.as_ptr()),
+            windows::core::PCWSTR(url.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Spawn the tray thread: hidden window, Shell_NotifyIcon, mode
+/// polled every 2 seconds so dashboard changes recolor the dot.
+/// Menu: open dashboard, kill switch to Observe, quit. The tray
+/// is local UI only; it never touches the API surface.
+pub fn spawn_tray(
+    port: u16,
+    mode: impl Fn() -> String + Send + 'static,
+    kill: impl Fn() + Send + 'static,
+) {
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Shell::NIM_ADD;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, SetTimer,
+            SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WNDCLASSW,
+        };
+        let class_name = wide("muse-pc-use-tray");
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(tray_wndproc),
+            hInstance: instance.into(),
+            lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return;
+        }
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows::core::PCWSTR(class_name.as_ptr()),
+            windows::core::PCWSTR(class_name.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(_) => return,
+        };
+        let callbacks = Box::into_raw(Box::new(TrayCallbacks {
+            mode: Box::new(mode),
+            kill: Box::new(kill),
+            port,
+        }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, callbacks as isize);
+        tray_notify(hwnd, NIM_ADD, &((*callbacks).mode)());
+        let _ = SetTimer(Some(hwnd), TRAY_TIMER, 2000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+// ---- Elevated mode (v0.6.0, opt-in) ----
+
+/// True when this process token is elevated (admin). Read-only.
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Relaunch this exe elevated through the UAC prompt (verb runas).
+/// The user approves or cancels in the prompt; cancel returns Err
+/// and the current agent keeps running. The child gets
+/// --wait-port so it binds after this process exits.
+pub fn relaunch_elevated() -> Result<(), String> {
+    relaunch(true)
+}
+
+/// Relaunch this exe without elevation (opt-out from elevated).
+pub fn relaunch_normal() -> Result<(), String> {
+    relaunch(false)
+}
+
+fn relaunch(elevated: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let verb = wide(if elevated { "runas" } else { "open" });
+    let file = wide(&exe.to_string_lossy());
+    let params = wide("--wait-port");
+    let result = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::PCWSTR(verb.as_ptr()),
+            windows::core::PCWSTR(file.as_ptr()),
+            windows::core::PCWSTR(params.as_ptr()),
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns > 32 on success, an error code otherwise
+    // (1223 when the user cancels the UAC prompt).
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "relaunch refused or cancelled (ShellExecute {})",
+            result.0 as isize
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::{tray_mode_color, tray_tooltip};
+
+    #[test]
+    fn tray_colors_and_tooltip_per_mode() {
+        assert_ne!(tray_mode_color("turbo"), tray_mode_color("observe"));
+        assert_ne!(tray_mode_color("approve"), tray_mode_color("auto"));
+        assert_eq!(tray_tooltip("turbo", false), "muse-pc-use: Turbo");
+        assert_eq!(
+            tray_tooltip("observe", true),
+            "muse-pc-use: Observe (elevated)"
+        );
+    }
+}

@@ -161,3 +161,15 @@ shows only the character count, never the sent text.
   content is logged by character count only. Releases are full
   GitHub releases since v0.5.0; self-update and the installer already
   include them.
+
+## v0.6.0 notes
+
+- Tray icon dot color is the mode: Observe slate, Approve teal,
+  Auto blue, Turbo amber. Menu: open dashboard, kill switch, quit.
+- Health reports `elevated`, `elevated_opt_in` and `autostart`.
+- Elevated mode is a dashboard opt-in checkbox, off by default.
+  Ticking relaunches through the UAC prompt; only the user can
+  approve it, never promise to click it. Startup never prompts.
+- The exe is unsigned. Self-signing would not remove SmartScreen;
+  SignPath Foundation is the planned free route. Tell the user to
+  click through SmartScreen and that SHA-256 is verified.

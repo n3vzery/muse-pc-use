@@ -33,7 +33,11 @@ cannot do for you:
 - give Muse the ts.net address and paste the pairing key into the Muse
   custom connector card (never paste the key in chat). Exact steps:
   [docs/CONNECT.md](docs/CONNECT.md);
-- click through SmartScreen, the binary is not signed yet.
+- click through SmartScreen, the binary is not signed yet. A self-signed
+  certificate would not remove the warning, so none is shipped. The free
+  route is SignPath Foundation signing for open source projects, which
+  needs an application and reputation; until then releases stay unsigned
+  and SHA-256 verified.
 
 Why not a public tunnel: v0.2.0 tried a Cloudflare Quick Tunnel first.
 Verified live on 2026-12-15, Cloudflare answers Muse cloud requests to
@@ -48,7 +52,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.5.3. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.6.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -96,6 +100,14 @@ Prototype v0.5.3. v0.3.0 was verified live from the Muse cloud on a real Windows
 - internal screen frame buffer: watch turns on by itself with GUI
   activity, keeps the latest frame fresh for fast screenshots and stops
   after 60 seconds idle. No live view or streaming endpoint, by design;
+- tray icon with a mode-colored dot (Observe slate, Approve teal, Auto
+  blue, Turbo amber), tooltip with mode and elevation, menu to open the
+  dashboard, kill switch to Observe, or quit;
+- optional elevated mode (v0.6.0): a dashboard checkbox, off by default,
+  relaunches the agent through the UAC prompt you approve so admin
+  windows accept input. Health reports `elevated` and `elevated_opt_in`.
+  Startup never prompts by itself, hard deny stays, and shell then runs
+  with admin rights, which is exactly why it is opt-in;
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`;
@@ -161,13 +173,12 @@ release of any kind, so full releases need no change there.
 
 What does not work yet:
 
-- no tray icon;
 - multi-monitor and 125/150 percent scaling are handled in physical
   pixels with per-monitor DPI reported, but mixed-scaling click
   accuracy still needs verification on real two-monitor hardware.
   Rotated monitors capture through the GDI fallback. Elevated
-  windows and the UAC screen are unreachable by design, the agent runs
-  with normal user rights.
+  windows need the opt-in elevated mode above; the UAC prompt and
+  sign-in screen stay unreachable by design.
 
 ## How it works
 
