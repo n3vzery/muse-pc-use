@@ -1,5 +1,5 @@
 # muse-pc-use installer
-# Usage: irm https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
+# Usage: irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
 # Downloads the latest release, verifies SHA-256, installs per-user, starts the agent.
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +18,7 @@ Write-Host 'muse-pc-use installer' -ForegroundColor Cyan
 try {
     # Not /releases/latest: that endpoint skips prereleases, and every
     # release so far is a prerelease. Take the newest release of any kind.
-    $releases = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
+    $releases = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
     $release = $releases | Select-Object -First 1
     if (-not $release) { throw 'no releases' }
 } catch {
@@ -38,9 +38,17 @@ $tempDir = Join-Path $env:TEMP ("muse-pc-use-" + [guid]::NewGuid().ToString('N')
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 try {
     $tempExe = Join-Path $tempDir $ExeName
-    Invoke-WebRequest $asset.browser_download_url -OutFile $tempExe
-    $sumsText = (Invoke-WebRequest $sums.browser_download_url).Content
-    $expected = ($sumsText -split "`n" | Where-Object { $_ -match [regex]::Escape($ExeName) } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+    Invoke-WebRequest -UseBasicParsing $asset.browser_download_url -OutFile $tempExe
+    # Windows PowerShell 5.1 without -UseBasicParsing returns parsed content
+    # or raw bytes for text files, which broke the hash parse. Download the
+    # sums file and read it as text instead.
+    $tempSums = Join-Path $tempDir 'SHA256SUMS.txt'
+    Invoke-WebRequest -UseBasicParsing $sums.browser_download_url -OutFile $tempSums
+    $sumsText = Get-Content $tempSums -Raw
+    $expected = $null
+    if ($sumsText -match ('(?m)^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($ExeName) + '\s*$')) {
+        $expected = $Matches[1]
+    }
     $actual = (Get-FileHash $tempExe -Algorithm SHA256).Hash
     if (-not $expected -or $actual -ne $expected.ToUpper()) {
         Fail "SHA-256 mismatch. Expected $expected, got $actual. Nothing was installed."

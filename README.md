@@ -12,7 +12,7 @@ control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Road
 One command in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
+irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
 ```
 
 The installer downloads the latest release, verifies its SHA-256 against

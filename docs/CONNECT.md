@@ -8,7 +8,7 @@ itself. No Cloudflare account, no Tailscale, no open ports.
 1. Install or update the agent:
 
    ```powershell
-   irm https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
+   irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
    ```
 
    Click through SmartScreen if it appears, the binary is not signed yet.

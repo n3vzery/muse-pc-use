@@ -279,7 +279,7 @@ config.json, никогда через API. Текущий режим отдае
 в PowerShell, как у BoneroomsSpeedrunMod:
 
 ```powershell
-irm https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
+irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
 ```
 
 `install.ps1` делает сам:
