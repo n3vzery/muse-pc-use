@@ -2109,7 +2109,7 @@ button.danger:hover{border-color:var(--danger)}
 button.small{min-height:30px;padding:3px 10px;font-size:13px}
 .turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
 .turbo-note .ic{width:16px;height:16px;flex:none}
-.persist-row{margin-top:10px;border:1px solid var(--amber-line);border-radius:10px;padding:10px 12px}
+.persist-row{display:block;margin-top:10px;border:1px solid var(--amber-line);border-radius:10px;padding:10px 12px}
 .persist-label{display:flex;gap:8px;align-items:flex-start;font-weight:600;cursor:pointer}
 .persist-label input{width:18px;height:18px;margin-top:1px;accent-color:var(--turbo);flex:none}
 .ok-line{color:var(--accent);font-weight:600;display:flex;gap:8px;align-items:center}
@@ -3244,6 +3244,13 @@ mod tests {
         let mut state = test_state();
         let html = dashboard_html(&mut state);
         assert!(!html.contains("http-equiv=\"refresh\""), "no full reload");
+        // Regression: the persistent Turbo form inherited the global
+        // form{display:inline}, so its amber border rendered as stray
+        // bracket fragments on the left edge of the Mode panel.
+        assert!(
+            html.contains(".persist-row{display:block;"),
+            "persistent Turbo block must be block, not inline form"
+        );
         assert!(!html.contains("location.reload"), "no full reload");
         // Polling swaps only dynamic fragments.
         for id in [
