@@ -22,7 +22,7 @@ jobs:
 
       - name: Run tests
         working-directory: agent
-        run: cargo test --locked
+        run: cargo test --locked -- --nocapture
 
       - name: Build release
         working-directory: agent
