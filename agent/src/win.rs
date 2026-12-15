@@ -138,7 +138,7 @@ pub fn capture_gdi() -> Result<crate::gui::RawFrame, String> {
             return Err("screen capture failed".to_string());
         }
         // GDI gives BGRA, PNG wants RGBA.
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }
@@ -523,7 +523,11 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         .map_err(|e| format!("open Run key: {e}"))?;
         let result = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let value = wide(&format!("\"{}\"", exe.display()));
+            // Autostart launches the watchdog, which starts the
+            // agent and revives it if it dies. Older entries
+            // without the flag still work: the agent spawns a
+            // watchdog at startup either way.
+            let value = wide(&format!("\"{}\" --watchdog", exe.display()));
             let bytes: &[u8] =
                 std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
             RegSetValueExW(
@@ -623,6 +627,7 @@ pub fn tray_tooltip(mode: &str, elevated: bool) -> String {
 struct TrayCallbacks {
     mode: Box<dyn Fn() -> String + Send>,
     kill: Box<dyn Fn() + Send>,
+    quit: Box<dyn Fn() + Send>,
     port: u16,
 }
 
@@ -799,6 +804,9 @@ extern "system" fn tray_wndproc(
                         tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
                     }
                     MENU_QUIT => {
+                        // Intentional stop: let the watchdog know
+                        // before exiting, or it would revive us.
+                        (cb.quit)();
                         tray_notify(hwnd, NIM_DELETE, &(cb.mode)());
                         PostQuitMessage(0);
                         std::process::exit(0);
@@ -839,6 +847,7 @@ pub fn spawn_tray(
     port: u16,
     mode: impl Fn() -> String + Send + 'static,
     kill: impl Fn() + Send + 'static,
+    quit: impl Fn() + Send + 'static,
 ) {
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -879,6 +888,7 @@ pub fn spawn_tray(
         let callbacks = Box::into_raw(Box::new(TrayCallbacks {
             mode: Box::new(mode),
             kill: Box::new(kill),
+            quit: Box::new(quit),
             port,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, callbacks as isize);

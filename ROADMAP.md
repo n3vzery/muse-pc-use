@@ -288,6 +288,28 @@ pqc-anything scan found no quantum-vulnerable crypto in the agent.
 Exit criterion: a fullscreen or borderless game screenshots
 through WGC on a real PC, with the desktop path unchanged.
 
+## v0.8.1 Self-reviving watchdog (shipped)
+
+- [x] Same exe as supervisor (`--watchdog`): agent spawns it at
+      startup, autostart starts it first, single instance by named
+      mutex, polls the dashboard on 127.0.0.1 every 15 s
+- [x] Dead or hung agent restarts after three failed polls, hung
+      pid killed only when its image is the same exe, backoff and
+      a cap of 10 restarts per hour, every restart logged to
+      `watchdog.log` in the agent folder
+- [x] Intentional stop stays stopped: tray Quit and the dashboard
+      stop button write `watchdog-stop.flag`; manual launch
+      re-arms; kill switch to Observe never stops the watchdog
+- [x] Self-update coordination: pause flag before the swap, update
+      watchdog keeps owning that restart, supervision hands over
+      to the new exe after the update
+- [x] Dashboard Watchdog section and health `watchdog` field:
+      running, pid, restart count, last restart
+
+Exit criterion: kill the agent on a real PC with nobody present
+and health answers again within about a minute, in the same mode
+(persistent Turbo included), with the restart in `watchdog.log`.
+
 ## v1.0.0
 
 - [ ] Public tunnel or relay mode hardened after a separate security audit

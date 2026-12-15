@@ -74,10 +74,35 @@ later ideas as a self-host design (issue #5); see [ROADMAP.md](ROADMAP.md).
 
 Autostart with Windows is off by default and the installer does not
 enable it. The dashboard asks once on first launch and keeps a toggle.
+Autostart launches the watchdog, which starts the agent.
+
+## Watchdog: the agent revives itself
+
+Since v0.8.1 the same exe also runs as a watchdog supervisor
+(`muse-host-agent.exe --watchdog`). The agent spawns it detached at
+startup, autostart starts it first, and it polls the dashboard on
+127.0.0.1 every 15 seconds. If the agent dies or hangs, the watchdog
+restarts it after three failed polls, so a dead agent is back in
+about a minute with nobody at the PC; persistent Turbo then applies
+again by itself. Restarts back off and cap at 10 per hour so a crash
+loop cannot spin the CPU. Every restart is logged with its reason to
+`watchdog.log` in the agent folder (`%LOCALAPPDATA%\muse-pc-use`),
+and the dashboard Watchdog section shows status, restart count and
+last restart; health reports the same under `watchdog`.
+
+Stopping for good stays possible: tray Quit or the dashboard
+"Stop agent and watchdog" button stops both, and the watchdog does
+not revive an intentional stop. Starting the agent by hand re-arms
+supervision. The kill switch to Observe is only a mode change and
+never stops the watchdog. During a self-update the watchdog pauses
+and the update restart works as before; afterwards supervision
+hands over to the new exe. The watchdog binds nothing and adds no
+endpoints. It is crash recovery, not tamper resistance: a local
+process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.8.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.8.1. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;

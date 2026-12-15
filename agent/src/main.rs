@@ -17,6 +17,7 @@ mod term;
 mod tunnel;
 mod update;
 mod watch;
+mod watchdog;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -31,14 +32,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Shell-spawning tests (ConPTY sessions, background jobs, process
 /// list) share one machine; run them one at a time so parallel
 /// PowerShells do not starve each other on the Windows runner.
 #[cfg(test)]
 pub(crate) static SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
-const DEFAULT_PORT: u16 = 8765;
+pub(crate) const DEFAULT_PORT: u16 = 8765;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const AUTH_FAIL_LIMIT: u32 = 5;
 const AUTH_LOCKOUT: Duration = Duration::from_secs(30);
@@ -1060,6 +1061,7 @@ fn run_file_tool(
     Some(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tool(
     tool: &str,
     body: &serde_json::Value,
@@ -1775,7 +1777,8 @@ fn dashboard_html(state: &mut State) -> String {
         .collect();
     let autostart_html = if !state.config.autostart_asked {
         format!(
-            "<p>Start muse-pc-use with Windows? Off by default, the installer \
+            "<p>Start muse-pc-use with Windows? Autostart launches the \
+             watchdog, which starts the agent. Off by default, the installer \
              does not enable it.</p><div class=\"row\">\
              <form method=\"post\" action=\"/dashboard/autostart\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -1785,7 +1788,8 @@ fn dashboard_html(state: &mut State) -> String {
     } else {
         let enabled = autostart_enabled();
         format!(
-            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin).</p>\
+            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin; \
+             it launches the watchdog, which starts the agent).</p>\
              <div class=\"row\"><form method=\"post\" action=\"/dashboard/autostart\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
              <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div>",
@@ -1874,6 +1878,36 @@ fn dashboard_html(state: &mut State) -> String {
             if enabled { "Turn tunnel off" } else { "Turn tunnel on" }
         )
     };
+    let watchdog_html = {
+        let status = watchdog::read_status(&state.agent_dir);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = match status.last_restart {
+            Some(unix) => format!("last restart at unix time {unix}"),
+            None => "no restarts yet".to_string(),
+        };
+        format!(
+            "<p>Watchdog is <strong>{}</strong>{}. It polls this dashboard \
+             every {} seconds and restarts the agent if it dies or hangs, \
+             {} restarts so far, {last}. Log: <code>watchdog.log</code> in \
+             the agent folder.</p>\
+             <div class=\"row\"><form method=\"post\" action=\"/dashboard/stop\" \
+             onsubmit=\"return confirm('Stop the agent and the watchdog? Muse loses access until you start the agent again.')\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"danger\">{} Stop agent and watchdog</button></form></div>",
+            if status.running(now) { "running" } else { "not running" },
+            if status.running(now) {
+                format!(" (pid {})", status.pid)
+            } else {
+                String::new()
+            },
+            watchdog::POLL_SECS,
+            status.restart_count,
+            icon("power")
+        )
+    };
     let rotate_html = format!(
         "<p class=\"muted\">Rotate if the key ever leaked. The old key stops \
          working immediately, the new one is shown once here.</p>\
@@ -1958,7 +1992,8 @@ fn dashboard_html(state: &mut State) -> String {
          <section class=\"panel\" id=\"conn-panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
          <section class=\"panel\" id=\"pair-panel\"><h2>{} Pairing key</h2>{rotate_html}\
-         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section></div></div>\
+         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}\
+         <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section></div></div>\
          {terminal_html_section}\
          <div class=\"grid\">{update_html}\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
@@ -1973,6 +2008,7 @@ fn dashboard_html(state: &mut State) -> String {
         icon("plug"),
         icon("key"),
         icon("power"),
+        icon("activity"),
         icon("activity")
     )
 }
@@ -2390,6 +2426,11 @@ fn health_value(state: &mut State) -> serde_json::Value {
     let pc = win::computer_name();
     #[cfg(not(windows))]
     let pc = "unknown".to_string();
+    let watchdog_status = watchdog::read_status(&state.agent_dir);
+    let watchdog_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     serde_json::json!({
         "ok": true,
         "version": VERSION,
@@ -2399,6 +2440,12 @@ fn health_value(state: &mut State) -> serde_json::Value {
         "elevated": is_elevated(),
         "elevated_opt_in": state.config.elevated_opt_in,
         "autostart": autostart_enabled(),
+        "watchdog": {
+            "running": watchdog_status.running(watchdog_now),
+            "pid": watchdog_status.pid,
+            "restart_count": watchdog_status.restart_count,
+            "last_restart": watchdog_status.last_restart,
+        },
         "tunnel_enabled": state.config.tunnel_enabled,
         "tunnel_url": state.tunnel_url,
     })
@@ -2983,6 +3030,9 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 {
                     let want = enabled;
                     if want != win::is_elevated() {
+                        // Pause the watchdog across the relaunch so
+                        // it does not race the new agent for the port.
+                        watchdog::request_grace(&state.agent_dir);
                         let result = if want {
                             win::relaunch_elevated()
                         } else {
@@ -3151,6 +3201,16 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     }
                 });
             }
+            "/dashboard/stop" => {
+                // Intentional stop: flag first so the watchdog
+                // exits instead of reviving the agent, then exit.
+                watchdog::request_stop(&state.agent_dir);
+                state.log("dashboard", "stop agent and watchdog", "ok");
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(700));
+                    std::process::exit(0);
+                });
+            }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
             }
@@ -3310,6 +3370,20 @@ fn apply_startup_mode(config: &mut Config) {
 }
 
 fn main() {
+    // Watchdog supervisor mode: same exe, no server, no tray.
+    // Checked before config load so autostart can start the
+    // watchdog first and let it bring the agent up.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--watchdog") {
+        let port = args
+            .iter()
+            .position(|a| a == "--port")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u16>().ok());
+        let wait = args.iter().any(|a| a == "--watchdog-wait");
+        watchdog::run(&config_dir(), port, wait);
+    }
+
     #[cfg(windows)]
     win::init_dpi();
 
@@ -3393,6 +3467,9 @@ fn main() {
         }
     };
     let server = std::sync::Arc::new(server);
+    // Port bound, this process is the agent: clear stop and
+    // coordination flags, record the pid, ensure a watchdog.
+    watchdog::agent_startup(&dir, port);
     println!("muse-host-agent {VERSION} on http://127.0.0.1:{port}/ (dashboard)");
     println!("API needs Authorization: Bearer <pairing key>");
     {
@@ -3433,6 +3510,7 @@ fn main() {
     {
         let mode_state = state.clone();
         let kill_state = state.clone();
+        let quit_dir = dir.clone();
         win::spawn_tray(
             port,
             move || mode_state.lock().unwrap().effective_mode(),
@@ -3454,6 +3532,11 @@ fn main() {
                 let config = state.config.clone();
                 let _ = save_config(&path, &config);
                 state.log("tray", "kill switch to observe", "ok");
+            },
+            move || {
+                // Tray Quit is an intentional stop: flag it so
+                // the watchdog exits instead of reviving us.
+                watchdog::request_stop(&quit_dir);
             },
         );
     }

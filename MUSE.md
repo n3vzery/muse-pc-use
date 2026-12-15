@@ -219,6 +219,31 @@ shows only the character count, never the sent text.
 - Stateless endpoint, Origin validation against DNS rebinding,
   screenshots come back as MCP image content.
 
+## v0.8.1 notes: self-reviving watchdog
+
+- The same exe run with `--watchdog` is a supervisor: the agent
+  spawns it detached at startup, autostart starts it first, it
+  polls the dashboard on 127.0.0.1 every 15 s and restarts a dead
+  or hung agent after three failed polls (about a minute), with
+  backoff and a cap of 10 restarts per hour. Log:
+  `watchdog.log` in the agent folder; dashboard Watchdog section
+  and health `watchdog` field report status and restart count.
+- Intentional stop stays stopped: tray Quit or the dashboard
+  stop button writes `watchdog-stop.flag` and the watchdog exits.
+  A manual agent launch clears the flag and re-arms supervision.
+  Kill switch to Observe never stops the watchdog.
+- Self-update pauses the watchdog via
+  `update/update-in-flight.flag`; the update PowerShell watchdog
+  owns that restart as before, and supervision hands over to the
+  new exe once the agent answers. Do not confuse the two
+  watchdogs when diagnosing: update restart evidence is
+  `update/watchdog.log`, crash revival evidence is
+  `watchdog.log` in the agent folder.
+- If health returns 502 through Tailscale while the PC is awake,
+  the agent or the watchdog is dead; on v0.8.1 that should
+  self-heal within about a minute. If it does not, the user
+  relaunches the agent once and Muse reads `watchdog.log` first.
+
 ## v0.8.0 notes: WGC capture
 
 - Screenshot capture chain is Windows Graphics Capture first, then

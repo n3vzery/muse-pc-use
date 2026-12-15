@@ -249,12 +249,14 @@ fn download(url: &str, target: &Path) -> Result<(), String> {
 /// scope only, which changes nothing on the machine. The script
 /// also logs each step to watchdog.log so a future failure leaves
 /// evidence instead of silence.
+#[allow(clippy::too_many_arguments)]
 fn watchdog_script(
     pid: u32,
     exe: &Path,
     old: &Path,
     failed: &Path,
     log: &Path,
+    flag: &Path,
     port: u16,
     version: &str,
 ) -> String {
@@ -270,7 +272,7 @@ fn watchdog_script(
          \x20 Start-Sleep -Milliseconds 500\n\
          \x20 try {{ $html=(Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:{port}/').Content; if ($html -match 'Agent {version}') {{ $ok=$true; break }} }} catch {{}}\n\
          }}\n\
-         if ($ok) {{ Log 'new agent answering, update ok'; Remove-Item -Force {old}; Remove-Item -Force $MyInvocation.MyCommand.Path; exit 0 }}\n\
+         if ($ok) {{ Log 'new agent answering, update ok'; Remove-Item -Force {flag}; Remove-Item -Force {old}; Remove-Item -Force $MyInvocation.MyCommand.Path; exit 0 }}\n\
          Log 'new agent did not answer, rolling back'\n\
          Get-Process | Where-Object {{ $_.Path -eq {exe} }} | Stop-Process -Force\n\
          Start-Sleep -Milliseconds 500\n\
@@ -278,12 +280,14 @@ fn watchdog_script(
          Move-Item -Force {old} {exe}\n\
          Start-Process -FilePath {exe}\n\
          Log 'rollback started'\n\
+         Remove-Item -Force {flag}\n\
          Remove-Item -Force $MyInvocation.MyCommand.Path\n",
         pid = pid,
         exe = ps_quote(exe),
         old = ps_quote(old),
         failed = ps_quote(failed),
         log = ps_quote(log),
+        flag = ps_quote(flag),
         port = port,
         version = version,
     )
@@ -406,6 +410,12 @@ pub fn perform_update(
     verify_download(&bytes, &sums)?;
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Pause the supervisor watchdog before the swap: the update
+    // watchdog below owns this restart, and a supervisor restart
+    // mid-swap would race it. The flag is fresh-checked by the
+    // supervisor, removed by the update script, and cleared by
+    // the new agent at startup, so it cannot stick.
+    crate::watchdog::write_flag(&crate::watchdog::update_flag(agent_dir));
     let old_exe = current_exe.with_extension(format!("exe.old-{}", std::process::id()));
     // Rename the running image aside, move the verified one in.
     std::fs::rename(&current_exe, &old_exe)
@@ -414,9 +424,9 @@ pub fn perform_update(
         // Cross-volume rename can fail; copy, then verify size.
         let copied = std::fs::copy(&new_exe, &current_exe)
             .map_err(|copy_err| format!("update: install failed: {e} / {copy_err}"));
-        if copied.is_err() {
+        if let Err(message) = copied {
             let _ = std::fs::rename(&old_exe, &current_exe);
-            return Err(copied.unwrap_err());
+            return Err(message);
         }
         let _ = std::fs::remove_file(&new_exe);
     }
@@ -429,6 +439,7 @@ pub fn perform_update(
         &old_exe,
         &dir.join("muse-host-agent.exe.failed"),
         &dir.join("watchdog.log"),
+        &crate::watchdog::update_flag(agent_dir),
         port,
         &version_text,
     );
@@ -568,6 +579,7 @@ mod tests {
             Path::new("C:\\agent\\muse-host-agent.exe.old-1234"),
             Path::new("C:\\agent\\update\\muse-host-agent.exe.failed"),
             Path::new("C:\\agent\\update\\watchdog.log"),
+            Path::new("C:\\agent\\update\\update-in-flight.flag"),
             8765,
             "0.4.5",
         );
@@ -575,6 +587,9 @@ mod tests {
         assert!(script.contains("Agent 0.4.5"));
         assert!(script.contains("watchdog.log"));
         assert!(script.contains("rolling back"));
+        // The supervisor pause flag must be cleared on both the
+        // success and the rollback path.
+        assert_eq!(script.matches("update-in-flight.flag").count(), 2);
         // Windows CI checks out with CRLF, normalize before matching.
         let source = include_str!("update.rs").replace("\r\n", "\n");
         assert!(
