@@ -282,6 +282,16 @@ Issues and pull requests are welcome. Start with the
 exe signing, multi-monitor scaling checks, capture backends, a Linux
 spike and the relay design. Never paste a pairing key into an issue.
 
+## Code signing policy
+
+Releases are unsigned today and SHA-256 verified; SmartScreen
+will warn. A SignPath Foundation application package is prepared
+in [docs/signing.md](docs/signing.md). Policy: only binaries built
+by this repository's GitHub Actions release workflow from tagged
+source are submitted for signing, locally built binaries never
+are. Roles: n3vzery is author, reviewer and approver, and
+contributions from non-committers need review before merge.
+
 ## Donations
 
 If this project helped you, you can support its development:

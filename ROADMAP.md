@@ -230,7 +230,11 @@ Honest split, so nobody waits for a fix that cannot exist:
       The free route is SignPath Foundation for open source
       projects: application, build provenance review, reputation
       still builds over downloads. Until accepted, releases are
-      unsigned and SHA-256 verified, README says so plainly
+      unsigned and SHA-256 verified, README says so plainly.
+      Application package prepared 2026-12-15 in docs/signing.md
+      with a disabled signing workflow skeleton; submission needs
+      the owner, and the remote-control nature of the agent is an
+      honest eligibility risk (issue #1)
 - [x] Optional elevated agent mode, opt-in, after its own audit:
       dashboard checkbox, off by default, relaunch through the UAC
       prompt the user approves, health reports elevated state,
