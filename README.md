@@ -5,7 +5,7 @@ Unofficial project, not affiliated with Meta. Muse is a product of Meta.
 Give your Muse a harness on your Windows PC: see the screen, click and
 type, read and change files, run builds and git, inside limits you set. Muse itself stays in its cloud VM.
 This project is the host agent on your PC plus a local dashboard where you
-control permissions and see every action. Architecture: [SPEC.md](SPEC.md).
+control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Roadmap: [ROADMAP.md](ROADMAP.md).
 
 ## Install
 
