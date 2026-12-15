@@ -25,15 +25,45 @@ true before the next version starts.
 Exit criterion: the agent installs with one command and answers health,
 file and screenshot calls on a real PC.
 
-## v0.2.0 Connection
+## v0.2.0 Connection (Cloudflare Quick Tunnel)
 
-- [ ] Tailscale Serve setup helper in the dashboard
-- [ ] Muse custom connector helper and skill
+Decision 2026-12-15: Cloudflare now, own relay later. No accounts for
+the user, one-command install stays one command.
+
+- [x] Agent runs cloudflared itself: pinned official release 2026.12.0,
+      SHA-256 verified before execution, stored next to the agent
+- [x] Quick tunnel exposes only the /v1/ API. Requests with a non-local
+      Host or Cloudflare headers get 404 outside /v1/, so the dashboard
+      stays localhost-only. Proven by local test
+- [x] Dashboard shows tunnel status and URL with copy buttons, tunnel
+      toggle, on by default, restart with backoff, killed with the agent
+- [x] Pairing walkthrough in the README and docs/CONNECT.md, connector
+      helper prepared on the Muse side
 - [ ] End-to-end test from the Muse cloud VM to the PC
-- [ ] Pairing walkthrough in the README
 
 Exit criterion: Muse in the cloud reads a file and takes a screenshot on
-the PC through the tailnet, with Approve mode asking first.
+the PC through the tunnel, with Approve mode asking first.
+
+Known Quick Tunnel limits: the URL changes on every tunnel restart, so
+the connector host must be re-registered after a restart, and there is
+no uptime guarantee. That is accepted for now.
+
+## Later transport: own relay
+
+- [ ] Own relay server: agent holds an outbound WebSocket to the relay,
+      Muse calls the relay over HTTPS, stable address, no third-party
+      tunnel account
+- [ ] Payload encryption between Muse and the agent so the relay is a
+      blind pipe: AES-256-GCM on the pairing key, hybrid X25519MLKEM768
+      (ML-KEM, FIPS 203) at pairing time
+- [ ] Tailscale Serve as an optional transport for users who prefer
+      their own tailnet over a public tunnel or relay
+
+Crypto agility: algorithm choices are named in one place, the `crypto`
+block of config.json (key_hash_alg, payload_alg, kex_alg), so the next
+migration is a config change. pqc-anything scan 2026-12-15: no
+quantum-vulnerable crypto in the agent, only false positives from the
+deny-list filenames id_rsa and id_ed25519.
 
 ## v0.3.0 GUI reliability
 
@@ -71,7 +101,7 @@ SmartScreen warning.
 ## v1.0.0
 
 - [ ] MCP Streamable HTTP adapter for other clients
-- [ ] Optional public tunnel mode after a separate security audit
+- [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs
 - [ ] Stable API promise
 
