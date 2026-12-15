@@ -187,6 +187,13 @@ one retry. Screenshots also report `capture_fallback_reason`
 when DXGI falls back to GDI, and the DXGI acquire retries once
 on a static desktop.
 
+v0.5.2 fixes DXGI capture never engaging: D3D11CreateDevice was
+called with an explicit adapter plus HARDWARE/WARP driver type,
+which is E_INVALIDARG; with an adapter the type must be UNKNOWN
+(proven live 2026-12-15 on Intel UHD, duplicate and acquire then
+succeed). Device failures now name the adapter in
+`capture_fallback_reason` instead of a bare no-outputs message.
+
 Releases are full GitHub releases since v0.5.0, no longer
 prereleases. The installer and self-update already read the release
 list, so they include full releases unchanged.

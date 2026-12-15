@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use windows::core::{Interface, BOOL, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
@@ -78,6 +78,7 @@ fn capture_dxgi() -> Result<RawFrame, String> {
         px[3] = 255;
     }
     let mut covered = 0usize;
+    let mut last_reason = "dxgi: no outputs captured".to_string();
 
     unsafe {
         let factory: IDXGIFactory1 =
@@ -91,11 +92,15 @@ fn capture_dxgi() -> Result<RawFrame, String> {
             adapter_index += 1;
 
             // One D3D11 device per adapter; outputs duplicate on it.
+            // With an explicit adapter the driver type must be
+            // UNKNOWN: HARDWARE or WARP next to an adapter is
+            // E_INVALIDARG (proven live 2026-12-15, Intel UHD:
+            // both refused, UNKNOWN created and duplicated fine).
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             let created = D3D11CreateDevice(
                 &adapter,
-                D3D_DRIVER_TYPE_HARDWARE,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 windows::Win32::Foundation::HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -104,20 +109,12 @@ fn capture_dxgi() -> Result<RawFrame, String> {
                 None,
                 Some(&mut context),
             );
-            if created.is_err() {
-                let _ = D3D11CreateDevice(
-                    &adapter,
-                    D3D_DRIVER_TYPE_WARP,
-                    windows::Win32::Foundation::HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                );
+            if let Err(e) = created {
+                last_reason = format!("dxgi device on adapter {}: {e}", adapter_index - 1);
+                continue;
             }
             let (Some(device), Some(context)) = (device, context) else {
+                last_reason = format!("dxgi device on adapter {}: no device", adapter_index - 1);
                 continue;
             };
 
@@ -222,7 +219,7 @@ fn capture_dxgi() -> Result<RawFrame, String> {
         }
     }
     if covered == 0 {
-        return Err("dxgi: no outputs captured".to_string());
+        return Err(last_reason);
     }
     Ok(RawFrame {
         rgba: canvas,
