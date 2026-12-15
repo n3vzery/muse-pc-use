@@ -1679,15 +1679,13 @@ fn dashboard_html(state: &mut State) -> String {
     let turbo_note = if mode == "turbo" {
         match state.config.turbo_until {
             Some(until) => format!(
-                "<p class=\"turbo-note\">{} Turbo bypass permissions is on until unix time {until}, \
-                 then it falls back to Approve: no approvals, whole disk \
-                 except sensitive paths. It does not survive a restart unless persistent Turbo below is on.</p>",
+                "<p class=\"turbo-note\">{} Turbo bypass is on until unix time {until}, \
+                 then back to Approve. No approvals, whole disk except sensitive paths.</p>",
                 icon("zap")
             ),
             None => format!(
-                "<p class=\"turbo-note\">{} Turbo bypass permissions is on until you turn it off: no \
-                 approvals, whole disk except sensitive paths. It does \
-                 not survive a restart unless persistent Turbo below is on.</p>",
+                "<p class=\"turbo-note\">{} Turbo bypass is on: no approvals, whole \
+                 disk except sensitive paths.</p>",
                 icon("zap")
             ),
         }
@@ -1716,11 +1714,13 @@ fn dashboard_html(state: &mut State) -> String {
          <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
          onchange=\"this.form.submit()\"> I understand what I am doing: keep Turbo on \
          after restarts and updates</label>\
-         <p class=\"muted\">Off by default: Turbo resets to Approve when the agent \
-         restarts. On: every start begins in Turbo, no approvals, whole disk \
-         except sensitive paths. The kill switch still drops to Observe at \
-         once for this run; persistent Turbo re-applies on the next start. \
-         Untick to return to the default.</p></form>",
+         <p class=\"muted\">Every start begins in Turbo. Kill switch still \
+         drops to Observe for this run.</p>\
+         <details class=\"fine\"><summary>Details</summary><p>Off by default: \
+         Turbo resets to Approve when the agent restarts. On: no approvals, \
+         whole disk except sensitive paths, and persistent Turbo re-applies \
+         on the next start after a kill switch. Untick to return to the \
+         default.</p></details></form>",
         checked = if state.config.turbo_persistent {
             " checked"
         } else {
@@ -1733,12 +1733,12 @@ fn dashboard_html(state: &mut State) -> String {
          <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
          onchange=\"this.form.submit()\"> I understand what I am doing: run elevated \
          so admin windows accept input</label>\
-         <p class=\"muted\">Off by default. Admin windows ignore input from a \
-         normal agent (Windows UIPI). On: the agent relaunches through the \
-         UAC prompt you approve, and Muse then runs with admin rights, \
-         shell included. Hard deny on sensitive paths stays. Currently \
-         elevated: <strong>{}</strong>. Unticking relaunches without \
-         elevation. Startup never prompts by itself.</p></form>",
+         <p class=\"muted\">Relaunches through the UAC prompt you approve. \
+         Currently elevated: <strong>{}</strong>. Hard deny stays.</p>\
+         <details class=\"fine\"><summary>Details</summary><p>Off by default. \
+         Admin windows ignore input from a normal agent (Windows UIPI). On: \
+         Muse then runs with admin rights, shell included. Unticking \
+         relaunches without elevation. Startup never prompts by itself.</p></details></form>",
         if is_elevated() { "yes" } else { "no" },
         checked = if state.config.elevated_opt_in { " checked" } else { "" }
     );
@@ -1823,8 +1823,7 @@ fn dashboard_html(state: &mut State) -> String {
             "<p class=\"ok-line\">{} Tailscale detected ({})</p>\
              <div class=\"code-row\"><code id=\"ts-url\">https://{}</code>\
              <button type=\"button\" onclick=\"copyText('ts-url',this)\">{} Copy URL</button></div>\
-             <p class=\"muted\">Give this URL to Muse. It registers the connector \
-             host and opens the card for the pairing key. If Serve is not on yet, \
+             <p class=\"muted\">Give this URL to Muse. If Serve is not on yet, \
              run the command below once.</p>\
              <code class=\"block\">tailscale serve --bg http://127.0.0.1:{}</code>",
             icon("check"),
@@ -1876,9 +1875,8 @@ fn dashboard_html(state: &mut State) -> String {
         )
     };
     let rotate_html = format!(
-        "<p>Rotate if the key ever leaked, for example in a screenshot. The old \
-         key stops working immediately and the new one is shown once here. \
-         Muse will need it in the connector card again.</p>\
+        "<p class=\"muted\">Rotate if the key ever leaked. The old key stops \
+         working immediately, the new one is shown once here.</p>\
          <div class=\"row\"><form method=\"post\" action=\"/dashboard/rotate-key\" \
          onsubmit=\"return confirm('Rotate the pairing key? The old key stops working now.')\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -1899,11 +1897,9 @@ fn dashboard_html(state: &mut State) -> String {
     let update_html = format!(
         "<section class=\"panel\"><h2>{} Agent update</h2>\
          <p>Current version <strong>{VERSION}</strong>. {}</p>\
-         <p class=\"muted\">Updates download from GitHub releases of \
-         n3vzery/muse-pc-use and install only after SHA-256 verification. \
-         Nothing installs by itself. Updating restarts the agent: Turbo \
-         resets to Approve and the terminal session ends. If the new \
-         agent does not answer, the old one is restored automatically.</p>\
+         <p class=\"muted\">From GitHub releases, SHA-256 verified, nothing \
+         installs by itself. Updating restarts the agent and ends the \
+         terminal session; a failed update restores the old agent.</p>\
          <div class=\"row\"><form method=\"post\" action=\"/dashboard/update-check\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <button type=\"submit\">{} Check for updates</button></form>{update_button}</div></section>",
@@ -1946,28 +1942,28 @@ fn dashboard_html(state: &mut State) -> String {
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
          <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}{elevated_html}\
-         <p class=\"muted\">Observe is read only. Approve asks before every \
-         mutating call. Auto runs inside the allowlist, deletes and dangerous \
-         shell commands still ask. Turbo is bypass permissions: it never \
-         asks and the allowlist does not confine it, the whole disk is \
-         reachable. Sensitive paths (.ssh, .gnupg, AppData, credential \
-         and key files, the agent config) stay denied in every mode, \
-         Turbo included. The mode changes only here or in config.json, \
-         never through the API.</p></section>\
+         <details class=\"fine\"><summary>How modes work</summary><p>Observe is \
+         read only. Approve asks before every mutating call. Auto runs \
+         inside the allowlist, deletes and dangerous shell commands still \
+         ask. Turbo is bypass permissions: it never asks and the allowlist \
+         does not confine it, the whole disk is reachable. Sensitive paths \
+         (.ssh, .gnupg, AppData, credential and key files, the agent \
+         config) stay denied in every mode, Turbo included. The mode \
+         changes only here or in config.json, never through the API.</p></details></section>\
          <section class=\"panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
          </div>{terminal_html_section}\
          <div class=\"grid\">\
          <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
-         <p class=\"muted\">The allowlist confines Observe, Approve and Auto. Always denied in every mode, Turbo included: .ssh, \
-         .gnupg, AppData, browser credential files, key files and the agent \
-         config directory.</p></section>\
+         <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
+         Turbo included: .ssh, .gnupg, AppData, credential and key files, \
+         the agent config.</p></section>\
          <section class=\"panel\"><h2>{} Pairing key</h2>{rotate_html}\
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section>\
-         {update_html}\
          </div>\
+         <div class=\"grid\">{update_html}\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
-         <div class=\"log\" id=\"recent-log\">{log_lines}</div></section>\
+         <div class=\"log\" id=\"recent-log\">{log_lines}</div></section></div>\
          </main>\
          <script>{DASHBOARD_JS}</script></body></html>",
         icon("monitor"),
@@ -2005,7 +2001,12 @@ function swapFragment(id, doc) {
   var nxt = doc.getElementById(id);
   if (!cur || !nxt) { return; }
   if (cur.contains(document.activeElement)) { return; }
-  if (cur.innerHTML !== nxt.innerHTML) { cur.innerHTML = nxt.innerHTML; }
+  if (cur.innerHTML !== nxt.innerHTML) {
+    var open = [];
+    cur.querySelectorAll('details').forEach(function (d, i) { if (d.open) { open.push(i); } });
+    cur.innerHTML = nxt.innerHTML;
+    cur.querySelectorAll('details').forEach(function (d, i) { if (open.indexOf(i) >= 0) { d.open = true; } });
+  }
 }
 function syncText(id, doc) {
   var cur = document.getElementById(id);
@@ -2093,24 +2094,24 @@ const DASHBOARD_CSS: &str = r#"
 body{font-family:system-ui,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);
 margin:0;padding:20px 16px 40px;font-size:15px;line-height:1.45}
 ::selection{background:var(--accent);color:var(--accent-ink)}
-.top{max-width:920px;margin:0 auto 16px;display:flex;align-items:center;
+.top{max-width:1040px;margin:0 auto 16px;display:flex;align-items:center;
 justify-content:space-between;gap:16px}
 .brand{display:flex;align-items:center;gap:12px}
 .brand .ic{width:28px;height:28px;color:var(--accent)}
 h1{font-size:20px;margin:0;letter-spacing:-.01em}
 .sub{margin:2px 0 0;color:var(--muted);font-size:13px}
-main{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
 #pending-approvals{display:flex;flex-direction:column;gap:14px}
 #pending-approvals:empty{display:none}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid{display:grid;grid-template-columns:1.08fr .92fr;gap:12px;align-items:start}
 @media (max-width:720px){.grid{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);
-border-radius:var(--radius);padding:16px}
+border-radius:var(--radius);padding:14px 16px}
 .panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
 .panel h2 .ic{width:17px;height:17px;color:var(--accent)}
 .sub-h{margin-top:18px}
 .panel p{margin:8px 0}
-.muted{color:var(--muted);font-size:13.5px}
+.muted{color:var(--muted);font-size:13px}
 .approval,.alert{background:var(--amber-bg);border-color:var(--amber-line)}
 .mode-pill{font-weight:650;font-size:13px;padding:5px 12px;border-radius:999px;
 border:1px solid var(--line);background:var(--panel);white-space:nowrap}
@@ -2142,8 +2143,13 @@ button.danger:hover{border-color:var(--danger)}
 button.small{min-height:30px;padding:3px 10px;font-size:13px}
 .turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
 .turbo-note .ic{width:16px;height:16px;flex:none}
-.persist-row{display:block;margin-top:10px;border:1px solid var(--amber-line);border-radius:10px;padding:10px 12px}
-.persist-label{display:flex;gap:8px;align-items:flex-start;font-weight:600;cursor:pointer}
+.persist-row{display:block;margin-top:8px;border:1px solid var(--amber-line);border-radius:10px;padding:8px 10px}
+.persist-row .muted{margin:4px 0 0 26px}
+.fine{margin-top:6px}
+.persist-row .fine{margin-left:26px}
+.fine summary{cursor:pointer;font-size:12.5px;color:var(--muted);min-height:22px}
+.fine p{font-size:12.5px;color:var(--muted);margin:4px 0 2px}
+.persist-label{display:flex;gap:8px;align-items:flex-start;font-weight:600;font-size:14px;cursor:pointer}
 .persist-label input{width:18px;height:18px;margin-top:1px;accent-color:var(--turbo);flex:none}
 .ok-line{color:var(--accent);font-weight:600;display:flex;gap:8px;align-items:center}
 .ok-line .ic{width:16px;height:16px}
@@ -2166,7 +2172,7 @@ padding:6px 0;border-bottom:1px solid var(--line)}
 padding:8px 12px;border-radius:var(--radius);border:1px solid var(--line);
 background:var(--panel);color:var(--ink)}
 .log{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;
-white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;
+white-space:pre-wrap;word-break:break-word;max-height:190px;overflow:auto;
 scrollbar-width:thin}
 .log div{padding:2px 0;border-bottom:1px solid var(--line)}
 .log div:last-child{border-bottom:0}
@@ -2181,7 +2187,7 @@ color:var(--muted);font-weight:600}
 .term-live.on .term-dot{background:var(--accent);animation:term-pulse 1.2s ease-in-out infinite}
 @keyframes term-pulse{50%{opacity:.35}}
 .term{background:#0c0e12;border:1px solid #23262e;border-radius:var(--radius);
-padding:14px 16px;height:420px;overflow:auto;scrollbar-width:thin;
+padding:14px 16px;height:360px;overflow:auto;scrollbar-width:thin;
 scrollbar-color:#3a3f4b transparent;
 font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:13px;
 line-height:1.55;color:#d6d9e0}
