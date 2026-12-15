@@ -4,13 +4,14 @@
 //! - binds 127.0.0.1 only, never a LAN or public interface;
 //! - every /v1/* call needs Authorization: Bearer <api key>;
 //! - only the SHA-256 hash of the key is stored on disk;
-//! - permission level 0 off, 1 observe, 2 GUI input, changed only locally
+//! - modes Observe, Approve, Auto, Turbo, changed only locally
 //!   through the dashboard or the config file, never through the API;
 //! - dashboard changes need a per-run CSRF token and a same-origin check,
 //!   and no CORS headers are ever sent.
 
 #[cfg(windows)]
 mod win;
+mod files;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -29,9 +30,17 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(30);
 #[derive(Serialize, Deserialize, Clone)]
 struct Config {
     port: u16,
-    level: u8,
+    /// User-facing mode: observe, approve, auto or turbo.
+    #[serde(default = "default_mode")]
+    mode: String,
+    /// Unix seconds when Turbo falls back to Approve, None means until off.
+    #[serde(default)]
+    turbo_until: Option<u64>,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     key_hash: String,
+    /// Folders Muse may access. Hard deny rules apply inside them too.
+    #[serde(default = "files::default_allowlist")]
+    allowlist: Vec<String>,
 }
 
 struct State {
@@ -40,6 +49,7 @@ struct State {
     port: u16,
     config_path: PathBuf,
     log_path: PathBuf,
+    agent_dir: PathBuf,
     /// Per-run dashboard CSRF token, embedded in the dashboard page only.
     csrf_token: String,
     /// Pairing key, present only in the run that generated it, cleared once
@@ -48,6 +58,21 @@ struct State {
     auth_failures: u32,
     auth_locked_until: Option<Instant>,
     recent_log: Vec<String>,
+    pending: Vec<PendingApproval>,
+    session_approved_tools: std::collections::HashSet<String>,
+    next_approval_id: u64,
+}
+
+struct PendingApproval {
+    id: u64,
+    tool: String,
+    summary: String,
+    /// None while waiting, Some(true) approved, Some(false) rejected.
+    decision: Option<bool>,
+}
+
+fn default_mode() -> String {
+    "approve".to_string()
 }
 
 fn config_dir() -> PathBuf {
@@ -114,8 +139,10 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
     let key = random_hex(32)?;
     let config = Config {
         port: DEFAULT_PORT,
-        level: 1,
+        mode: default_mode(),
+        turbo_until: None,
         key_hash: sha256_hex(&key),
+        allowlist: files::default_allowlist(),
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -136,6 +163,26 @@ fn timestamp() -> String {
 }
 
 impl State {
+    fn effective_mode(&mut self) -> String {
+        if self.config.mode == "turbo" {
+            if let Some(until) = self.config.turbo_until {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if now >= until {
+                    self.config.mode = "approve".to_string();
+                    self.config.turbo_until = None;
+                    let path = self.config_path.clone();
+                    let config = self.config.clone();
+                    let _ = save_config(&path, &config);
+                    self.log("mode", "turbo expired, back to approve", "ok");
+                }
+            }
+        }
+        self.config.mode.clone()
+    }
+
     fn log(&mut self, tool: &str, params: &str, result: &str) {
         let line = format!("{} {} {} {}", timestamp(), tool, params, result);
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -255,13 +302,50 @@ struct KeyParams {
     combo: String,
 }
 
-/// Required permission level per tool. None means the tool does not exist.
-fn tool_level(tool: &str) -> Option<u8> {
+/// Read tools never wait for approval. Mutating tools follow the mode.
+fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
-        "screenshot" | "list_windows" => Some(1),
-        "click" | "type_text" | "key" | "move_mouse" | "scroll" => Some(2),
+        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
+        | "search_files" => Some(true),
+        "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file"
+        | "create_dir" | "delete_file" | "run_command" => Some(false),
         _ => None,
     }
+}
+
+/// Destructive calls that need approval even in Auto mode.
+fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
+    if tool == "delete_file" {
+        return true;
+    }
+    if tool != "run_command" {
+        return false;
+    }
+    let command = body
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "remove-item",
+        "rm -rf",
+        "rm -r ",
+        "del /s",
+        "rmdir /s",
+        "format ",
+        "format-volume",
+        "shutdown",
+        "restart-computer",
+        "stop-computer",
+        "reg add",
+        "reg delete",
+        "diskpart",
+        "cipher /w",
+        "clear-disk",
+        "hklm:",
+        "hkcu:",
+    ];
+    PATTERNS.iter().any(|p| command.contains(p))
 }
 
 /// Short parameter summary for the log. Typed text is logged by length only.
@@ -284,12 +368,96 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             body.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
             body.get("y").and_then(|v| v.as_i64()).unwrap_or(0)
         ),
-        _ => "-".to_string(),
+        "run_command" => format!(
+            "cwd={} cmd={}",
+            body.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("command").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "write_file" => format!(
+            "path={} chars={}",
+            body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("text")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        ),
+        _ => body
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| format!("path={p}"))
+            .unwrap_or_else(|| "-".to_string()),
     }
 }
 
+fn run_file_tool(
+    tool: &str,
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+) -> Option<Result<serde_json::Value, String>> {
+    let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let checked = |for_create: bool| files::check_path(allowlist, agent_dir, raw_path, for_create);
+    let result = match tool {
+        "list_dir" => checked(false)
+            .and_then(|p| files::list_dir(&p))
+            .map(|entries| serde_json::json!({"entries": entries})),
+        "read_file" => checked(false).and_then(|p| files::read_file(&p)),
+        "stat" => checked(false).and_then(|p| files::stat(&p)),
+        "write_file" => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            checked(true)
+                .and_then(|p| files::write_file(&p, text))
+                .map(|_| serde_json::json!({"ok": true}))
+        }
+        "create_dir" => checked(true)
+            .and_then(|p| files::create_dir(&p))
+            .map(|_| serde_json::json!({"ok": true})),
+        "delete_file" => checked(false)
+            .and_then(|p| files::delete_file(&p))
+            .map(|_| serde_json::json!({"ok": true})),
+        "search_files" => {
+            let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            if query.is_empty() {
+                Err("empty query".to_string())
+            } else {
+                checked(false).map(|p| {
+                    serde_json::json!({"entries": files::search_files(&p, query)})
+                })
+            }
+        }
+        "run_command" => {
+            let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let timeout = body
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60);
+            if command.trim().is_empty() {
+                Err("empty command".to_string())
+            } else {
+                files::check_path(allowlist, agent_dir, cwd_raw, false)
+                    .and_then(|cwd| files::run_command(command, &cwd, timeout))
+            }
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn run_tool(
+    tool: &str,
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir) {
+        return result;
+    }
+    run_gui_tool(tool, body)
+}
+
 #[cfg(windows)]
-fn run_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     match tool {
         "screenshot" => {
             let (png, screen) = win::screenshot_png()?;
@@ -337,11 +505,11 @@ fn run_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Value, S
 }
 
 #[cfg(not(windows))]
-fn run_tool(_tool: &str, _body: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn run_gui_tool(_tool: &str, _body: &serde_json::Value) -> Result<serde_json::Value, String> {
     Err("muse-host-agent runs on Windows only".to_string())
 }
 
-fn dashboard_html(state: &State) -> String {
+fn dashboard_html(state: &mut State) -> String {
     let pairing = match &state.pairing_key {
         Some(key) => format!(
             "<section class=\"pairing\"><h2>Pairing key, shown once</h2>\
@@ -356,27 +524,97 @@ fn dashboard_html(state: &State) -> String {
         ),
         None => String::new(),
     };
-    let level_buttons: String = (0u8..=2)
-        .map(|level| {
-            let label = match level {
-                0 => "0 off",
-                1 => "1 observe",
-                _ => "2 GUI input",
+    let mode = state.effective_mode();
+    let mode_buttons: String = ["observe", "approve", "auto", "turbo"]
+        .iter()
+        .map(|name| {
+            let label = match *name {
+                "observe" => "Observe",
+                "approve" => "Approve",
+                "auto" => "Auto",
+                _ => "Turbo",
             };
-            let active = if level == state.config.level {
-                " class=\"active\""
-            } else {
-                ""
-            };
+            let active = if *name == mode { " class=\"active\"" } else { "" };
             format!(
-                "<form method=\"post\" action=\"/dashboard/level\">\
+                "<form method=\"post\" action=\"/dashboard/mode\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-                 <input type=\"hidden\" name=\"level\" value=\"{level}\">\
+                 <input type=\"hidden\" name=\"mode\" value=\"{name}\">\
                  <button type=\"submit\"{active}>{label}</button></form>",
                 state.csrf_token
             )
         })
         .collect();
+    let turbo_note = if mode == "turbo" {
+        match state.config.turbo_until {
+            Some(until) => format!(
+                "<p><strong>Turbo is ON</strong> until unix time {until}, then it falls back to Approve.</p>"
+            ),
+            None => "<p><strong>Turbo is ON</strong> until you turn it off.</p>".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    let turbo_buttons = format!(
+        "<form method=\"post\" action=\"/dashboard/mode\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
+         <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
+         <input type=\"hidden\" name=\"turbo_minutes\" value=\"15\">\
+         <button type=\"submit\">Turbo 15 min</button></form>\
+         <form method=\"post\" action=\"/dashboard/mode\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
+         <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
+         <input type=\"hidden\" name=\"turbo_minutes\" value=\"60\">\
+         <button type=\"submit\">Turbo 1 hour</button></form>\
+         <form method=\"post\" action=\"/dashboard/kill\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
+         <button type=\"submit\">Kill switch: back to Observe</button></form>",
+        state.csrf_token
+    );
+    let pending_cards: String = state
+        .pending
+        .iter()
+        .filter(|p| p.decision.is_none())
+        .map(|p| {
+            format!(
+                "<section class=\"pairing\"><h2>Approval needed: {}</h2><p><code>{}</code></p>\
+                 <form method=\"post\" action=\"/dashboard/approve\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 <button type=\"submit\" name=\"decision\" value=\"once\">Approve once</button>\
+                 <button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session for this tool</button>\
+                 <button type=\"submit\" name=\"decision\" value=\"reject\">Reject</button>\
+                 </form></section>",
+                escape_html(&p.tool),
+                escape_html(&p.summary),
+                state.csrf_token,
+                p.id
+            )
+        })
+        .collect();
+    let allowlist_items: String = state
+        .config
+        .allowlist
+        .iter()
+        .map(|folder| {
+            format!(
+                "<li><code>{}</code> <form method=\"post\" action=\"/dashboard/allowlist-remove\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"folder\" value=\"{}\">\
+                 <button type=\"submit\">remove</button></form></li>",
+                escape_html(folder),
+                state.csrf_token,
+                escape_html(folder)
+            )
+        })
+        .collect();
+    let allowlist_html = format!(
+        "<ul>{allowlist_items}</ul>\
+         <form method=\"post\" action=\"/dashboard/allowlist-add\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <input type=\"text\" name=\"folder\" size=\"48\" placeholder=\"C:\\Users\\you\\projects\">\
+         <button type=\"submit\">add folder</button></form>",
+        state.csrf_token
+    );
     let log_lines: String = state
         .recent_log
         .iter()
@@ -385,7 +623,7 @@ fn dashboard_html(state: &State) -> String {
         .collect();
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>muse-pc-use dashboard</title><style>\
+         <title>muse-pc-use dashboard</title><meta http-equiv=\"refresh\" content=\"3\"><style>\
          body{{font-family:system-ui,sans-serif;margin:2rem;max-width:44rem}}\
          button{{padding:.4rem .9rem;margin-right:.4rem;cursor:pointer}}\
          button.active{{font-weight:700;outline:2px solid currentColor}}\
@@ -395,15 +633,21 @@ fn dashboard_html(state: &State) -> String {
          </style></head><body>\
          <h1>muse-pc-use</h1>\
          <p>Agent version {VERSION}, listening on 127.0.0.1:{}, \
-         permission level {}.</p>\
-         {pairing}\
-         <h2>Permission level</h2><p>{level_buttons}</p>\
-         <p>Level 1 lets Muse see the screen. Level 2 also lets it click and \
-         type. Level 0 refuses every tool. The level can only be changed \
-         here or in config.json, never through the API.</p>\
+         mode <strong>{}</strong>.</p>\
+         {pairing}{pending_cards}\
+         <h2>Mode</h2><p>{mode_buttons}</p><p>{turbo_buttons}</p>{turbo_note}\
+         <p>Observe is read only. Approve asks you before every mutating \
+         call. Auto runs mutating calls inside the allowlist, but delete \
+         and dangerous shell commands still ask. Turbo never asks. \
+         Sensitive paths stay denied in every mode. The mode can only be \
+         changed here or in config.json, never through the API.</p>\
+         <h2>Allowlist folders</h2>{allowlist_html}\
+         <p>Always denied, even inside the allowlist: .ssh, .gnupg, \
+         AppData, browser credential files, key files and the agent \
+         config directory.</p>\
          <h2>Recent actions</h2><div class=\"log\">{log_lines}</div>\
          </body></html>",
-        state.port, state.config.level
+        state.port, mode
     )
 }
 
@@ -436,6 +680,26 @@ fn check_dashboard_write(
     Ok(())
 }
 
+fn url_decode(text: &str) -> String {
+    let bytes = text.replace('+', " ").into_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn form_value(form: &str, name: &str) -> Option<String> {
     form.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -462,12 +726,12 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
 
     // Dashboard, local browser only by bind address.
     if method == tiny_http::Method::Get && path == "/" {
-        let state = state_mutex.lock().unwrap();
+        let mut state = state_mutex.lock().unwrap();
         let header =
             tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
                 .unwrap();
         let _ = request.respond(
-            tiny_http::Response::from_string(dashboard_html(&state)).with_header(header),
+            tiny_http::Response::from_string(dashboard_html(&mut state)).with_header(header),
         );
         return;
     }
@@ -478,16 +742,86 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
             return;
         }
         match path.as_str() {
-            "/dashboard/level" => {
-                if let Some(level) = form_value(&body_text, "level")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .filter(|l| *l <= 2)
+            "/dashboard/mode" => {
+                if let Some(mode) = form_value(&body_text, "mode")
+                    .filter(|m| ["observe", "approve", "auto", "turbo"].contains(&m.as_str()))
                 {
-                    state.config.level = level;
+                    state.config.turbo_until = if mode == "turbo" {
+                        form_value(&body_text, "turbo_minutes")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map(|minutes| {
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs() + minutes * 60)
+                                    .unwrap_or(0)
+                            })
+                    } else {
+                        None
+                    };
+                    state.config.mode = mode.clone();
+                    if mode == "observe" {
+                        state.session_approved_tools.clear();
+                    }
                     let path = state.config_path.clone();
                     let config = state.config.clone();
                     let _ = save_config(&path, &config);
-                    state.log("dashboard", &format!("level={level}"), "ok");
+                    state.log("dashboard", &format!("mode={mode}"), "ok");
+                }
+            }
+            "/dashboard/kill" => {
+                state.config.mode = "observe".to_string();
+                state.config.turbo_until = None;
+                state.session_approved_tools.clear();
+                for pending in state.pending.iter_mut() {
+                    if pending.decision.is_none() {
+                        pending.decision = Some(false);
+                    }
+                }
+                let path = state.config_path.clone();
+                let config = state.config.clone();
+                let _ = save_config(&path, &config);
+                state.log("dashboard", "kill switch to observe", "ok");
+            }
+            "/dashboard/approve" => {
+                let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
+                let decision = form_value(&body_text, "decision").unwrap_or_default();
+                if let Some(id) = id {
+                    if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
+                        let tool = pending.tool.clone();
+                        match decision.as_str() {
+                            "once" => pending.decision = Some(true),
+                            "session" => {
+                                pending.decision = Some(true);
+                                state.session_approved_tools.insert(tool.clone());
+                            }
+                            _ => pending.decision = Some(false),
+                        }
+                        state.log("dashboard", &format!("approval {tool} {decision}"), "ok");
+                    }
+                }
+            }
+            "/dashboard/allowlist-add" => {
+                if let Some(folder) = form_value(&body_text, "folder") {
+                    let folder = url_decode(&folder);
+                    if !folder.trim().is_empty()
+                        && !state.config.allowlist.contains(&folder)
+                    {
+                        state.config.allowlist.push(folder.clone());
+                        let path = state.config_path.clone();
+                        let config = state.config.clone();
+                        let _ = save_config(&path, &config);
+                        state.log("dashboard", &format!("allowlist-add {folder}"), "ok");
+                    }
+                }
+            }
+            "/dashboard/allowlist-remove" => {
+                if let Some(folder) = form_value(&body_text, "folder") {
+                    let folder = url_decode(&folder);
+                    state.config.allowlist.retain(|f| f != &folder);
+                    let path = state.config_path.clone();
+                    let config = state.config.clone();
+                    let _ = save_config(&path, &config);
+                    state.log("dashboard", &format!("allowlist-remove {folder}"), "ok");
                 }
             }
             "/dashboard/dismiss-key" => {
@@ -518,11 +852,12 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
             let pc = win::computer_name();
             #[cfg(not(windows))]
             let pc = "unknown".to_string();
+            let mode = state.effective_mode();
             let body = serde_json::json!({
                 "ok": true,
                 "version": VERSION,
                 "pc_name": pc,
-                "level": state.config.level,
+                "mode": mode,
             });
             let _ = request.respond(json_response(200, body.to_string()));
             return;
@@ -531,28 +866,13 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
         if method == tiny_http::Method::Post {
             if let Some(tool) = path.strip_prefix("/v1/tools/") {
                 let tool = tool.to_string();
-                let Some(required) = tool_level(&tool) else {
+                let Some(is_read) = tool_is_read(&tool) else {
                     let _ = request.respond(json_response(
                         404,
                         error_json("unknown_tool", format!("unknown tool: {tool}"), false),
                     ));
                     return;
                 };
-                if state.config.level < required {
-                    state.log(&tool, "-", "denied level");
-                    let _ = request.respond(json_response(
-                        403,
-                        error_json(
-                            "level_too_low",
-                            format!(
-                                "tool {tool} needs level {required}, current level is {}",
-                                state.config.level
-                            ),
-                            false,
-                        ),
-                    ));
-                    return;
-                }
                 let body: serde_json::Value = if body_text.trim().is_empty() {
                     serde_json::json!({})
                 } else {
@@ -567,11 +887,114 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
                         }
                     }
                 };
+                let mode = state.effective_mode();
+                if mode == "observe" && !is_read {
+                    state.log(&tool, "-", "denied observe mode");
+                    let _ = request.respond(json_response(
+                        403,
+                        error_json(
+                            "observe_mode",
+                            "Observe mode is read only, switch mode in the dashboard",
+                            false,
+                        ),
+                    ));
+                    return;
+                }
+                let needs_approval = !is_read
+                    && !state.session_approved_tools.contains(&tool)
+                    && match mode.as_str() {
+                        "approve" => true,
+                        "auto" => is_destructive(&tool, &body),
+                        _ => false, // turbo
+                    };
+                if needs_approval {
+                    let summary = params_summary(&tool, &body);
+                    let id = state.next_approval_id;
+                    state.next_approval_id += 1;
+                    state.pending.push(PendingApproval {
+                        id,
+                        tool: tool.clone(),
+                        summary: summary.clone(),
+                        decision: None,
+                    });
+                    state.log(&tool, &summary, "waiting approval");
+                    let timeout_secs: u64 = std::env::var("MUSE_PC_USE_APPROVAL_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(120);
+                    drop(state);
+                    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+                    let decision = loop {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let mut state = state_mutex.lock().unwrap();
+                        if let Some(pos) = state.pending.iter().position(|p| p.id == id) {
+                            if let Some(decision) = state.pending[pos].decision {
+                                state.pending.remove(pos);
+                                break Some(decision);
+                            }
+                        } else {
+                            break Some(false);
+                        }
+                        if Instant::now() >= deadline {
+                            state.pending.retain(|p| p.id != id);
+                            break None;
+                        }
+                    };
+                    let mut state = state_mutex.lock().unwrap();
+                    match decision {
+                        Some(true) => {
+                            state.log(&tool, &summary, "approved");
+                        }
+                        Some(false) => {
+                            state.log(&tool, &summary, "rejected");
+                            let _ = request.respond(json_response(
+                                403,
+                                error_json("rejected", "the user rejected this call", false),
+                            ));
+                            return;
+                        }
+                        None => {
+                            state.log(&tool, &summary, "approval timeout");
+                            let _ = request.respond(json_response(
+                                403,
+                                error_json(
+                                    "approval_timeout",
+                                    "no approval within the timeout",
+                                    true,
+                                ),
+                            ));
+                            return;
+                        }
+                    }
+                    // Fall through with the lock held again.
+                    let summary2 = params_summary(&tool, &body);
+                    let allowlist = state.config.allowlist.clone();
+                    let agent_dir = state.agent_dir.clone();
+                    drop(state);
+                    let result = run_tool(&tool, &body, &allowlist, &agent_dir);
+                    let mut state = state_mutex.lock().unwrap();
+                    match result {
+                        Ok(value) => {
+                            state.log(&tool, &summary2, "ok");
+                            let _ = request.respond(json_response(200, value.to_string()));
+                        }
+                        Err(message) => {
+                            state.log(&tool, &summary2, "error");
+                            let _ = request.respond(json_response(
+                                500,
+                                error_json("tool_failed", message, true),
+                            ));
+                        }
+                    }
+                    return;
+                }
                 let summary = params_summary(&tool, &body);
                 // Release the lock while the tool runs so the dashboard and
                 // health checks stay responsive during a screenshot.
+                let allowlist = state.config.allowlist.clone();
+                let agent_dir = state.agent_dir.clone();
                 drop(state);
-                let result = run_tool(&tool, &body);
+                let result = run_tool(&tool, &body, &allowlist, &agent_dir);
                 let mut state = state_mutex.lock().unwrap();
                 match result {
                     Ok(value) => {
@@ -630,11 +1053,15 @@ fn main() {
         port,
         config_path,
         log_path: dir.join("actions.log"),
+        agent_dir: dir.clone(),
         csrf_token: random_hex(16).unwrap_or_else(|_| "csrf-unavailable".to_string()),
         pairing_key,
         auth_failures: 0,
         auth_locked_until: None,
         recent_log: Vec::new(),
+        pending: Vec::new(),
+        session_approved_tools: std::collections::HashSet::new(),
+        next_approval_id: 1,
     }));
 
     // Loopback only. Remote access arrives through Tailscale Serve, which

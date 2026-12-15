@@ -2,8 +2,8 @@
 
 Unofficial project, not affiliated with Meta. Muse is a product of Meta.
 
-Give your Muse hands on your Windows PC: see the screen, move the mouse,
-click and type, inside limits you set. Muse itself stays in its cloud VM.
+Give your Muse a harness on your Windows PC: see the screen, click and
+type, read and change files, run builds and git, inside limits you set. Muse itself stays in its cloud VM.
 This project is the host agent on your PC plus a local dashboard where you
 control permissions and see every action. Architecture: [SPEC.md](SPEC.md).
 
@@ -34,22 +34,31 @@ Prototype v0.1.0. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
-- `GET /v1/health`, screenshot of the whole virtual screen as base64 PNG,
-  list of visible windows with titles, processes and rectangles;
-- at permission level 2: click, move mouse, scroll, type Unicode text,
-  key combos like `ctrl+s`;
-- permission levels 0 off, 1 observe (default), 2 GUI input, changed only
-  in the local dashboard or `config.json`, never through the API;
-- local dashboard with level switch, pairing key display on first run and
-  the recent action log; every call is appended to `actions.log`.
+- modes like a normal harness, switched only in the local dashboard:
+  **Observe** read only, **Approve** (default) asks you in the dashboard
+  before every mutating call, **Auto** runs mutating calls inside the
+  allowlist but still asks for deletes and dangerous shell commands,
+  **Turbo** never asks and can be granted for 15 minutes or 1 hour;
+- read tools: screenshot of the virtual screen as base64 PNG, window list,
+  `list_dir`, `read_file`, `stat`, `search_files`;
+- mutating tools: click, move mouse, scroll, type Unicode text, key
+  combos, atomic `write_file`, `create_dir`, `delete_file`, and
+  `run_command` in PowerShell with timeout and output caps;
+- allowlist of folders, your user profile by default, editable in the
+  dashboard. Always denied even inside it, Turbo included: `.ssh`,
+  `.gnupg`, `AppData`, browser credential files, key files and the agent
+  config directory. Paths are canonicalized, so `..`, symlink, 8.3-name
+  and alternate-data-stream escapes are rejected;
+- local dashboard with mode switch, approval cards, allowlist editor,
+  kill switch back to Observe and the recent action log. Every call,
+  mode change and approval decision is appended to `actions.log`.
 
 What does not work yet:
 
 - no Tailscale Serve setup automation and no Muse connector helper, so
   Muse in the cloud cannot reach the agent until you wire that up;
 - no UI Automation tree, clicks are by coordinates from the screenshot;
-- no files or shell tools, no tray icon, no session grants;
-- screenshot uses GDI BitBlt, not DXGI Desktop Duplication;
+- no tray icon, screenshot uses GDI BitBlt, not DXGI Desktop Duplication;
 - not tested on a real Windows PC yet, scaling at 125 and 150 percent is
   unverified. Elevated windows and the UAC screen are unreachable by
   design, the agent runs with normal user rights.

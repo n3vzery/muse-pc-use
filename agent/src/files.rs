@@ -1,0 +1,409 @@
+//! File and shell tools, the harness core: Muse sees and changes files on
+//! the PC and runs builds there. Every path is canonicalized and checked
+//! against the allowlist plus a hard deny list before any access.
+
+use serde::Serialize;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const READ_CAP_BYTES: usize = 1024 * 1024;
+pub const WRITE_CAP_BYTES: usize = 8 * 1024 * 1024;
+pub const SEARCH_CAP: usize = 500;
+pub const OUTPUT_CAP_BYTES: usize = 256 * 1024;
+pub const COMMAND_TIMEOUT_CAP_SECS: u64 = 600;
+
+/// Directory names denied anywhere inside the allowlist.
+const DENY_DIRS: &[&str] = &[".ssh", ".gnupg", "appdata"];
+/// File names denied anywhere, browser and credential stores.
+const DENY_FILES: &[&str] = &[
+    "login data",
+    "cookies",
+    "key4.db",
+    "logins.json",
+    "web data",
+    "config.json", // only the agent one is special, handled by agent dir check
+];
+
+pub fn default_allowlist() -> Vec<String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if home.is_empty() {
+        Vec::new()
+    } else {
+        vec![home]
+    }
+}
+
+/// Strip the Windows verbatim prefix so paths compare in one form.
+fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let text = path.to_string_lossy().replace('/', "\\");
+    #[cfg(not(windows))]
+    let text = path.to_string_lossy().to_string();
+    let stripped = text
+        .strip_prefix("\\\\?\\UNC\\")
+        .map(|rest| format!("\\\\{rest}"))
+        .or_else(|| text.strip_prefix("\\\\?\\").map(|rest| rest.to_string()))
+        .unwrap_or(text);
+    PathBuf::from(stripped)
+}
+
+/// Reject alternate data streams, trailing dot or space tricks and empty
+/// components before the path ever reaches the filesystem.
+fn reject_tricky_components(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            let name = name.to_string_lossy();
+            if name.contains(':') {
+                return Err("alternate data streams are not allowed".to_string());
+            }
+            if name.ends_with('.') || name.ends_with(' ') {
+                return Err("path components must not end with a dot or space".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize a path that exists. Canonicalization resolves `..`,
+/// symlinks and 8.3 short names, so escapes show up in the final form.
+fn canonical_existing(path: &Path) -> Result<PathBuf, String> {
+    reject_tricky_components(path)?;
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("path does not exist or cannot be resolved: {e}"))?;
+    Ok(normalize(&canon))
+}
+
+/// Canonicalize a path that may not exist yet, through its parent. The
+/// final component must be a plain file name.
+fn canonical_for_create(path: &Path) -> Result<PathBuf, String> {
+    reject_tricky_components(path)?;
+    if path.exists() {
+        return canonical_existing(path);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "path has no parent".to_string())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "path has no file name".to_string())?;
+    let parent = canonical_existing(parent)?;
+    Ok(parent.join(name))
+}
+
+fn is_under(path: &Path, root: &Path) -> bool {
+    // Component-wise, case-insensitive: correct on Windows and in tests.
+    let path_parts: Vec<String> = normalize(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let root_parts: Vec<String> = normalize(root)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    path_parts.len() >= root_parts.len()
+        && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// The one gate every file and shell operation passes through.
+pub fn check_path(
+    allowlist: &[String],
+    agent_dir: &Path,
+    raw: &str,
+    for_create: bool,
+) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("empty path".to_string());
+    }
+    let path = PathBuf::from(raw);
+    let canon = if for_create {
+        canonical_for_create(&path)?
+    } else {
+        canonical_existing(&path)?
+    };
+
+    let allowed = allowlist.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|r| is_under(&canon, &normalize(&r)))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err(format!(
+            "path is outside the allowlist: {}",
+            canon.display()
+        ));
+    }
+
+    // Hard deny list, applies even inside the allowlist.
+    if is_under(&canon, agent_dir) {
+        return Err("the agent config directory is denied".to_string());
+    }
+    for component in canon.components() {
+        if let Component::Normal(name) = component {
+            let name = name.to_string_lossy().to_lowercase();
+            if DENY_DIRS.contains(&name.as_str()) {
+                return Err(format!("denied directory in path: {name}"));
+            }
+        }
+    }
+    if let Some(name) = canon.file_name() {
+        let name = name.to_string_lossy().to_lowercase();
+        // config.json is denied only in the agent dir, checked above, so
+        // project config files stay readable.
+        if name != "config.json" && DENY_FILES.contains(&name.as_str()) {
+            return Err(format!("denied credential file: {name}"));
+        }
+        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".pem") {
+            return Err(format!("denied key file: {name}"));
+        }
+    }
+    Ok(canon)
+}
+
+#[derive(Serialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub fn list_dir(path: &Path) -> Result<Vec<DirEntry>, String> {
+    let mut entries = Vec::new();
+    let read = std::fs::read_dir(path).map_err(|e| e.to_string())?;
+    for entry in read.flatten() {
+        let meta = entry.metadata().ok();
+        entries.push(DirEntry {
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: entry.path().to_string_lossy().to_string(),
+            is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+            size: meta.map(|m| m.len()).unwrap_or(0),
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+pub fn stat(path: &Path) -> Result<serde_json::Value, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "is_dir": meta.is_dir(),
+        "size": meta.len(),
+        "modified_unix": modified,
+        "readonly": meta.permissions().readonly(),
+    }))
+}
+
+/// Read a text file with a size cap. Binary content is reported, not dumped.
+pub fn read_file(path: &Path) -> Result<serde_json::Value, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        return Err("path is a directory, use list_dir".to_string());
+    }
+    let size = meta.len() as usize;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take((READ_CAP_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    let truncated = buf.len() > READ_CAP_BYTES;
+    if truncated {
+        buf.truncate(READ_CAP_BYTES);
+    }
+    if buf.contains(&0) {
+        return Ok(serde_json::json!({
+            "binary": true,
+            "size": size,
+            "message": "binary file, content not returned",
+        }));
+    }
+    // UTF-8 first, then Windows-1251 for legacy Russian text files, then lossy.
+    let (text, encoding) = match std::str::from_utf8(&buf) {
+        Ok(s) => (s.to_string(), "utf-8"),
+        Err(_) => (decode_windows1251(&buf), "windows-1251"),
+    };
+    Ok(serde_json::json!({
+        "binary": false,
+        "size": size,
+        "encoding": encoding,
+        "truncated": truncated,
+        "text": text,
+    }))
+}
+
+fn decode_windows1251(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x00..=0x7F => b as char,
+            0xC0..=0xFF => char::from_u32(0x0410 + (b as u32 - 0xC0)).unwrap_or('\u{fffd}'),
+            0xA8 => 'Ё',
+            0xB8 => 'ё',
+            _ => '\u{fffd}',
+        })
+        .collect()
+}
+
+/// Atomic write: temp file in the same directory, fsync, rename over target.
+pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    if text.len() > WRITE_CAP_BYTES {
+        return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
+    }
+    let parent = path.parent().ok_or("path has no parent")?;
+    let temp = parent.join(format!(
+        ".muse-pc-use-tmp-{}",
+        std::process::id()
+    ));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        e.to_string()
+    })
+}
+
+pub fn create_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
+pub fn delete_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        // Only empty directories, recursive delete is too destructive for v1.
+        std::fs::remove_dir(path).map_err(|e| e.to_string())
+    } else {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
+/// Name search under an allowlisted root, capped, deny dirs skipped.
+pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
+    let query = query.to_lowercase();
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if found.len() >= SEARCH_CAP {
+            break;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            if found.len() >= SEARCH_CAP {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir && DENY_DIRS.contains(&name.to_lowercase().as_str()) {
+                continue;
+            }
+            if name.to_lowercase().contains(&query) {
+                found.push(DirEntry {
+                    path: entry.path().to_string_lossy().to_string(),
+                    name: name.clone(),
+                    is_dir,
+                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                });
+            }
+            if is_dir {
+                stack.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < OUTPUT_CAP_BYTES {
+                        let take = (OUTPUT_CAP_BYTES - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    // Keep draining past the cap so the child never blocks.
+                }
+            }
+        }
+        buf
+    })
+}
+
+/// Run a PowerShell command in an allowlisted cwd with timeout and caps.
+pub fn run_command(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, COMMAND_TIMEOUT_CAP_SECS));
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let mut child = cmd
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+
+    let out_thread = child.stdout.take().map(read_capped);
+    let err_thread = child.stderr.take().map(read_capped);
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let stdout = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let stderr = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "exit_code": status.and_then(|s| s.code()),
+        "timed_out": timed_out,
+        "stdout": String::from_utf8_lossy(&stdout),
+        "stderr": String::from_utf8_lossy(&stderr),
+        "stdout_truncated": stdout.len() >= OUTPUT_CAP_BYTES,
+        "stderr_truncated": stderr.len() >= OUTPUT_CAP_BYTES,
+    }))
+}
