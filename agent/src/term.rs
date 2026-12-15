@@ -580,16 +580,42 @@ mod tests {
         assert_eq!(next, 13);
     }
 
+    /// Session tests share one machine and spawn real shells; run
+    /// them one at a time so two PowerShells do not race for CPU.
+    static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_for(manager: &SessionManager, mut offset: u64, needle: &str) -> (u64, String) {
+        let mut seen = String::new();
+        for _ in 0..150 {
+            let value = manager.read(offset, 200).unwrap();
+            offset = value["next_offset"].as_u64().unwrap();
+            seen.push_str(value["output"].as_str().unwrap());
+            if seen.contains(needle) {
+                break;
+            }
+        }
+        (offset, seen)
+    }
+
     #[test]
     fn session_persists_state_and_answers_prompt() {
         // Runs on the dev pipe backend locally and on ConPTY in
         // Windows CI: same assertions, shell syntax differs.
+        let _guard = SESSION_TEST_LOCK.lock().unwrap();
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
         manager.start(&cwd).unwrap();
+        // Wait for the shell to be ready before typing: input sent
+        // during PowerShell startup can be dropped by ConPTY.
+        #[cfg(windows)]
+        let (mut offset, _) = wait_for(&manager, 0, "PS ");
+        #[cfg(not(windows))]
+        let mut offset = 0;
         #[cfg(windows)]
         {
             manager.send("$x = 41", true).unwrap();
+            let (next, _) = wait_for(&manager, offset, "PS ");
+            offset = next;
             manager.send("Write-Output ($x + 1)", true).unwrap();
         }
         #[cfg(not(windows))]
@@ -597,16 +623,7 @@ mod tests {
             manager.send("x=41", true).unwrap();
             manager.send("echo $((x + 1))", true).unwrap();
         }
-        let mut offset = 0;
-        let mut seen = String::new();
-        for _ in 0..50 {
-            let value = manager.read(offset, 200).unwrap();
-            offset = value["next_offset"].as_u64().unwrap();
-            seen.push_str(value["output"].as_str().unwrap());
-            if seen.contains("42") {
-                break;
-            }
-        }
+        let (_, seen) = wait_for(&manager, offset, "42");
         assert!(seen.contains("42"), "session output: {seen}");
         manager.stop();
         assert!(!manager.is_running());
@@ -615,41 +632,28 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn conpty_prompt_and_interrupt() {
+        let _guard = SESSION_TEST_LOCK.lock().unwrap();
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
         manager.start(&cwd).unwrap();
-        // Interactive prompt answered through term_send.
+        let (offset, _) = wait_for(&manager, 0, "PS ");
+        // Interactive prompt answered through term_send. The marker
+        // is computed, so the echoed input line cannot fake success.
         manager
-            .send("$a = Read-Host 'answer'; Write-Output \"got:$a\"", true)
+            .send("$a = Read-Host 'answer'; Write-Output ('got:' + $a)", true)
             .unwrap();
-        std::thread::sleep(Duration::from_millis(800));
+        let (offset, seen) = wait_for(&manager, offset, "answer");
+        assert!(seen.contains("answer"), "prompt output: {seen}");
         manager.send("yes", true).unwrap();
-        let mut offset = 0;
-        let mut seen = String::new();
-        for _ in 0..50 {
-            let value = manager.read(offset, 200).unwrap();
-            offset = value["next_offset"].as_u64().unwrap();
-            seen.push_str(value["output"].as_str().unwrap());
-            if seen.contains("got:yes") {
-                break;
-            }
-        }
-        assert!(seen.contains("got:yes"), "prompt output: {seen}");
+        let (offset, seen) = wait_for(&manager, offset, "got:yes");
+        assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
         manager.send("Start-Sleep -Seconds 30", true).unwrap();
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(1000));
         manager.interrupt().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        manager.send("Write-Output alive", true).unwrap();
-        let mut seen = String::new();
-        for _ in 0..50 {
-            let value = manager.read(offset, 200).unwrap();
-            offset = value["next_offset"].as_u64().unwrap();
-            seen.push_str(value["output"].as_str().unwrap());
-            if seen.contains("alive") {
-                break;
-            }
-        }
+        let (offset, _) = wait_for(&manager, offset, "PS ");
+        manager.send("Write-Output ('al' + 'ive')", true).unwrap();
+        let (_, seen) = wait_for(&manager, offset, "alive");
         assert!(seen.contains("alive"), "after interrupt: {seen}");
         manager.stop();
     }
