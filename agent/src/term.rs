@@ -624,6 +624,7 @@ mod tests {
             manager.send("echo $((x + 1))", true).unwrap();
         }
         let (_, seen) = wait_for(&manager, offset, "42");
+        eprintln!("::error::session42 seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("42"), "session output: {seen}");
         manager.stop();
         assert!(!manager.is_running());
@@ -646,6 +647,7 @@ mod tests {
         assert!(seen.contains("answer"), "prompt output: {seen}");
         manager.send("yes", true).unwrap();
         let (offset, seen) = wait_for(&manager, offset, "got:yes");
+        eprintln!("::error::gotyes seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
         manager.send("Start-Sleep -Seconds 30", true).unwrap();
@@ -654,6 +656,7 @@ mod tests {
         let (offset, _) = wait_for(&manager, offset, "PS ");
         manager.send("Write-Output ('al' + 'ive')", true).unwrap();
         let (_, seen) = wait_for(&manager, offset, "alive");
+        eprintln!("::error::alive seen={:?}", seen.chars().take(400).collect::<String>());
         assert!(seen.contains("alive"), "after interrupt: {seen}");
         manager.stop();
     }
