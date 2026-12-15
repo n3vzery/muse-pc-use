@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release
+        working-directory: agent
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package asset and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item agent/target/x86_64-pc-windows-msvc/release/muse-host-agent.exe dist/
+          $hash = (Get-FileHash dist/muse-host-agent.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  muse-host-agent.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Create prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/muse-host-agent.exe
+            dist/SHA256SUMS.txt
