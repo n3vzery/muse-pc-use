@@ -47,7 +47,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.2.2, verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.2.3, verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -55,15 +55,18 @@ Prototype v0.2.2, verified live from the Muse cloud on a real Windows PC on 2026
   **Observe** read only, **Approve** (default) asks you in the dashboard
   before every mutating call, **Auto** runs mutating calls inside the
   allowlist but still asks for deletes and dangerous shell commands,
-  **Turbo** never asks, can be granted for 15 minutes or 1 hour,
-  and never survives an agent restart;
+  **Turbo** is bypass permissions: never asks and the allowlist does
+  not confine it, so files and shell reach the whole disk. It can be
+  granted for 15 minutes or 1 hour, and never survives an agent
+  restart;
 - read tools: screenshot of the virtual screen as base64 PNG, window list,
   `list_dir`, `read_file`, `stat`, `search_files`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key
   combos, atomic `write_file`, `create_dir`, `delete_file`, and
   `run_command` in PowerShell with timeout and output caps;
 - allowlist of folders, your user profile by default, editable in the
-  dashboard. Always denied even inside it, Turbo included: `.ssh`,
+  dashboard. It confines Observe, Approve and Auto; Turbo bypasses it.
+  Always denied in every mode, Turbo included: `.ssh`,
   `.gnupg`, `AppData`, browser credential files, key files and the agent
   config directory. Paths are canonicalized, so `..`, symlink, 8.3-name
   and alternate-data-stream escapes are rejected;

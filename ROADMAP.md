@@ -54,6 +54,9 @@ browser. Tailscale Serve is the working transport, verified live.
 - [x] v0.2.2 dashboard refresh fix: dynamic fragments poll in place
       instead of a full page reload, so open sections, typed input and
       a freshly rotated pairing key survive the refresh cycle
+- [x] v0.2.3 Turbo is bypass permissions: no approvals and no
+      allowlist confinement, whole disk reachable, hard deny on
+      sensitive paths stays in every mode
 
 Exit criterion met: Muse in the cloud reads and writes a file and
 takes a screenshot on the PC, with Approve mode asking first.

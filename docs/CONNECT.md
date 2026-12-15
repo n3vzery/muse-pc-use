@@ -49,7 +49,10 @@ clients.
    dashboard section that shows it.
 
 6. Approve the first mutating calls in the dashboard. Mode Approve is
-   the default; switch to Auto or Turbo only when you mean it.
+   the default; switch to Auto or Turbo only when you mean it. Turbo is
+   bypass permissions: no approvals and no allowlist confinement, the
+   whole disk except sensitive paths (.ssh, .gnupg, AppData, credential
+   and key files, the agent config), which stay denied in every mode.
 
 ## What Muse does with the address and key
 

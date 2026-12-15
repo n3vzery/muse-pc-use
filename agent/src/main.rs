@@ -503,9 +503,11 @@ fn run_file_tool(
     body: &serde_json::Value,
     allowlist: &[String],
     agent_dir: &std::path::Path,
+    bypass: bool,
 ) -> Option<Result<serde_json::Value, String>> {
     let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let checked = |for_create: bool| files::check_path(allowlist, agent_dir, raw_path, for_create);
+    let checked =
+        |for_create: bool| files::check_path(allowlist, agent_dir, raw_path, for_create, bypass);
     let result = match tool {
         "list_dir" => checked(false)
             .and_then(|p| files::list_dir(&p))
@@ -548,7 +550,7 @@ fn run_file_tool(
             if command.trim().is_empty() {
                 Err("bad_request: empty command".to_string())
             } else {
-                files::check_path(allowlist, agent_dir, cwd_raw, false)
+                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)
                     .and_then(|cwd| files::run_command(command, &cwd, timeout))
             }
         }
@@ -562,8 +564,9 @@ fn run_tool(
     body: &serde_json::Value,
     allowlist: &[String],
     agent_dir: &std::path::Path,
+    bypass: bool,
 ) -> Result<serde_json::Value, String> {
-    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir) {
+    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass) {
         return result;
     }
     run_gui_tool(tool, body)
@@ -714,13 +717,15 @@ fn dashboard_html(state: &mut State) -> String {
     let turbo_note = if mode == "turbo" {
         match state.config.turbo_until {
             Some(until) => format!(
-                "<p class=\"turbo-note\">{} Turbo is on until unix time {until}, \
-                 then it falls back to Approve. It never survives a restart.</p>",
+                "<p class=\"turbo-note\">{} Turbo bypass permissions is on until unix time {until}, \
+                 then it falls back to Approve: no approvals, whole disk \
+                 except sensitive paths. It never survives a restart.</p>",
                 icon("zap")
             ),
             None => format!(
-                "<p class=\"turbo-note\">{} Turbo is on until you turn it off. \
-                 It never survives a restart.</p>",
+                "<p class=\"turbo-note\">{} Turbo bypass permissions is on until you turn it off: no \
+                 approvals, whole disk except sensitive paths. It never \
+                 survives a restart.</p>",
                 icon("zap")
             ),
         }
@@ -906,15 +911,18 @@ fn dashboard_html(state: &mut State) -> String {
          <div class=\"row\">{turbo_buttons}</div>{turbo_note}\
          <p class=\"muted\">Observe is read only. Approve asks before every \
          mutating call. Auto runs inside the allowlist, deletes and dangerous \
-         shell commands still ask. Turbo never asks. Sensitive paths stay \
-         denied in every mode. The mode changes only here or in config.json, \
+         shell commands still ask. Turbo is bypass permissions: it never \
+         asks and the allowlist does not confine it, the whole disk is \
+         reachable. Sensitive paths (.ssh, .gnupg, AppData, credential \
+         and key files, the agent config) stay denied in every mode, \
+         Turbo included. The mode changes only here or in config.json, \
          never through the API.</p></section>\
          <section class=\"panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
          </div>\
          <div class=\"grid\">\
          <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
-         <p class=\"muted\">Always denied, even inside the allowlist: .ssh, \
+         <p class=\"muted\">The allowlist confines Observe, Approve and Auto. Always denied in every mode, Turbo included: .ssh, \
          .gnupg, AppData, browser credential files, key files and the agent \
          config directory.</p></section>\
          <section class=\"panel\"><h2>{} Pairing key</h2>{rotate_html}\
@@ -1591,7 +1599,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 if is_gui_tool(&tool) {
                     touch_watch(state_mutex);
                 }
-                let result = run_tool(&tool, &body, &allowlist, &agent_dir);
+                let result = run_tool(&tool, &body, &allowlist, &agent_dir, mode == "turbo");
                     let mut state = state_mutex.lock().unwrap();
                     match result {
                         Ok(value) => {
@@ -1644,7 +1652,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 if is_gui_tool(&tool) {
                     touch_watch(state_mutex);
                 }
-                let result = run_tool(&tool, &body, &allowlist, &agent_dir);
+                let result = run_tool(&tool, &body, &allowlist, &agent_dir, mode == "turbo");
                 let mut state = state_mutex.lock().unwrap();
                 match result {
                     Ok(value) => {

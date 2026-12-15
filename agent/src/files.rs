@@ -1,6 +1,8 @@
 //! File and shell tools, the harness core: Muse sees and changes files on
 //! the PC and runs builds there. Every path is canonicalized and checked
-//! against the allowlist plus a hard deny list before any access.
+//! before any access: against the allowlist in Observe, Approve and
+//! Auto, and against the hard deny list in every mode. Turbo is bypass
+//! permissions, so it skips the allowlist, never the hard deny list.
 
 use serde::Serialize;
 use std::io::Read;
@@ -14,7 +16,7 @@ pub const SEARCH_CAP: usize = 500;
 pub const OUTPUT_CAP_BYTES: usize = 256 * 1024;
 pub const COMMAND_TIMEOUT_CAP_SECS: u64 = 600;
 
-/// Directory names denied anywhere inside the allowlist.
+/// Directory names denied anywhere, in every mode including Turbo.
 const DENY_DIRS: &[&str] = &[".ssh", ".gnupg", "appdata"];
 /// File names denied anywhere, browser and credential stores.
 const DENY_FILES: &[&str] = &[
@@ -109,11 +111,16 @@ fn is_under(path: &Path, root: &Path) -> bool {
 }
 
 /// The one gate every file and shell operation passes through.
+/// `bypass` is Turbo mode: the allowlist confinement is skipped and
+/// the whole disk is reachable, but the hard deny list below still
+/// applies. Canonicalization runs first either way, so symlink, `..`
+/// and ADS escapes land in the deny check in their final form.
 pub fn check_path(
     allowlist: &[String],
     agent_dir: &Path,
     raw: &str,
     for_create: bool,
+    bypass: bool,
 ) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("bad_request: empty path".to_string());
@@ -125,11 +132,12 @@ pub fn check_path(
         canonical_existing(&path)?
     };
 
-    let allowed = allowlist.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .map(|r| is_under(&canon, &normalize(&r)))
-            .unwrap_or(false)
-    });
+    let allowed = bypass
+        || allowlist.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|r| is_under(&canon, &normalize(&r)))
+                .unwrap_or(false)
+        });
     if !allowed {
         return Err(format!(
             "forbidden: path is outside the allowlist: {}",
@@ -137,7 +145,7 @@ pub fn check_path(
         ));
     }
 
-    // Hard deny list, applies even inside the allowlist.
+    // Hard deny list, applies in every mode, Turbo included.
     if is_under(&canon, agent_dir) {
         return Err("forbidden: the agent config directory is denied".to_string());
     }
@@ -290,7 +298,7 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Name search under an allowlisted root, capped, deny dirs skipped.
+/// Name search under a checked root, capped, deny dirs skipped.
 pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
     let query = query.to_lowercase();
     let mut found = Vec::new();
@@ -347,7 +355,7 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<
     })
 }
 
-/// Run a PowerShell command in an allowlisted cwd with timeout and caps.
+/// Run a PowerShell command in a checked cwd with timeout and caps.
 pub fn run_command(
     command: &str,
     cwd: &Path,
@@ -437,14 +445,14 @@ mod tests {
         let allowlist = vec![root.to_string_lossy().to_string()];
         let agent_dir = root.join("agent-config");
         let ssh = root.join(".ssh").to_string_lossy().to_string();
-        let err = check_path(&allowlist, &agent_dir, &ssh, false).unwrap_err();
+        let err = check_path(&allowlist, &agent_dir, &ssh, false, false).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
         let key = root
             .join(".ssh")
             .join("id_ed25519")
             .to_string_lossy()
             .to_string();
-        let err = check_path(&allowlist, &agent_dir, &key, false).unwrap_err();
+        let err = check_path(&allowlist, &agent_dir, &key, false, false).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -455,13 +463,79 @@ mod tests {
         let allowlist = vec![root.to_string_lossy().to_string()];
         let agent_dir = root.join("agent-config");
         let notes = root.join("notes.txt").to_string_lossy().to_string();
-        assert!(check_path(&allowlist, &agent_dir, &notes, false).is_ok());
+        assert!(check_path(&allowlist, &agent_dir, &notes, false, false).is_ok());
         let outside = root
             .parent()
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let err = check_path(&allowlist, &agent_dir, &outside, false).unwrap_err();
+        let err = check_path(&allowlist, &agent_dir, &outside, false, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn turbo_bypass_reaches_outside_allowlist_but_not_deny_list() {
+        let root = temp_root("bypass");
+        // Allowlist points elsewhere: only bypass can reach root.
+        let elsewhere = root.join("AppData");
+        let allowlist = vec![elsewhere.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("config.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("AppData")).unwrap();
+        std::fs::write(root.join("AppData").join("x.txt"), "x").unwrap();
+        std::fs::write(root.join("server.pem"), "key").unwrap();
+
+        // Outside the allowlist: denied without bypass, allowed with.
+        let notes = root.join("notes.txt").to_string_lossy().to_string();
+        let err = check_path(&allowlist, &agent_dir, &notes, false, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        assert!(check_path(&allowlist, &agent_dir, &notes, false, true).is_ok());
+
+        // Hard deny holds under bypass: .ssh, key files, AppData,
+        // and the agent config directory.
+        for denied in [
+            root.join(".ssh"),
+            root.join(".ssh").join("id_ed25519"),
+            root.join("server.pem"),
+            root.join("AppData").join("x.txt"),
+            agent_dir.join("config.json"),
+        ] {
+            let raw = denied.to_string_lossy().to_string();
+            let err = check_path(&allowlist, &agent_dir, &raw, false, true).unwrap_err();
+            assert!(err.starts_with("forbidden: "), "{raw} got: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn turbo_bypass_create_outside_allowlist_still_denies_ssh() {
+        let root = temp_root("bypass-create");
+        let allowlist: Vec<String> = Vec::new();
+        let agent_dir = root.join("agent-config");
+        let new_file = root.join("cloned.txt").to_string_lossy().to_string();
+        assert!(check_path(&allowlist, &agent_dir, &new_file, true, true).is_ok());
+        let err = check_path(&allowlist, &agent_dir, &new_file, true, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let in_ssh = root
+            .join(".ssh")
+            .join("new_key")
+            .to_string_lossy()
+            .to_string();
+        let err = check_path(&allowlist, &agent_dir, &in_ssh, true, true).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn turbo_bypass_symlink_into_ssh_still_denied() {
+        let root = temp_root("bypass-symlink");
+        let allowlist: Vec<String> = Vec::new();
+        let agent_dir = root.join("agent-config");
+        let link = root.join("innocent-link");
+        std::os::unix::fs::symlink(root.join(".ssh"), &link).unwrap();
+        let raw = link.join("id_ed25519").to_string_lossy().to_string();
+        let err = check_path(&allowlist, &agent_dir, &raw, false, true).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);
     }
