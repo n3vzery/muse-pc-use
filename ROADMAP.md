@@ -51,6 +51,9 @@ browser. Tailscale Serve is the working transport, verified live.
       and verifies the dashboard, hard-deny returns clean 403, pairing
       key rotation in the dashboard, write_file content alias,
       dashboard design pass
+- [x] v0.2.2 dashboard refresh fix: dynamic fragments poll in place
+      instead of a full page reload, so open sections, typed input and
+      a freshly rotated pairing key survive the refresh cycle
 
 Exit criterion met: Muse in the cloud reads and writes a file and
 takes a screenshot on the PC, with Approve mode asking first.

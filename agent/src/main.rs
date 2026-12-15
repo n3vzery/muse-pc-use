@@ -668,7 +668,7 @@ fn dashboard_html(state: &mut State) -> String {
     let csrf = state.csrf_token.clone();
     let pairing = match &state.pairing_key {
         Some(key) => format!(
-            "<section class=\"panel alert\"><h2>{} Pairing key, shown once</h2>\
+            "<section class=\"panel alert\" id=\"pairing-panel\"><h2>{} Pairing key, shown once</h2>\
              <p>Copy it into the Muse custom connector card. Only its hash is \
              stored on disk. Hide it once saved; rotate it below if it ever \
              leaks.</p>\
@@ -853,7 +853,9 @@ fn dashboard_html(state: &mut State) -> String {
         };
         let enabled = state.config.tunnel_enabled;
         format!(
-            "<details class=\"experimental\"><summary>Experimental: Cloudflare Quick Tunnel ({})</summary>\
+            "<details class=\"experimental\" id=\"tunnel-details\">\
+             <summary id=\"tunnel-summary\">Experimental: Cloudflare Quick Tunnel ({})</summary>\
+             <div id=\"tunnel-body\">\
              <p class=\"muted\">Off by default. Verified 2026-12-15: Cloudflare blocks \
              Muse cloud requests to quick tunnels with 403, so Muse cannot reach \
              the agent this way. Kept for other clients. It exposes only the /v1/ \
@@ -861,7 +863,7 @@ fn dashboard_html(state: &mut State) -> String {
              {url_part}<div class=\"row\">\
              <form method=\"post\" action=\"/dashboard/tunnel\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div></details>",
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div></div></details>",
             escape_html(&state.tunnel_status),
             if enabled { "0" } else { "1" },
             if enabled { "Turn tunnel off" } else { "Turn tunnel on" }
@@ -891,16 +893,15 @@ fn dashboard_html(state: &mut State) -> String {
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>muse-pc-use dashboard</title>\
-         <meta http-equiv=\"refresh\" content=\"3\" id=\"auto-refresh\">\
          <style>{DASHBOARD_CSS}</style></head><body>\
          <header class=\"top\">\
          <div class=\"brand\">{}<div><h1>muse-pc-use</h1>\
-         <p class=\"sub\">Agent {VERSION} on 127.0.0.1:{} &middot; screen watch {}</p></div></div>\
-         <span class=\"mode-pill m-{mode}\">{mode_label}</span></header>\
+         <p class=\"sub\" id=\"agent-sub\">Agent {VERSION} on 127.0.0.1:{} &middot; screen watch {}</p></div></div>\
+         <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
          <main>\
-         {pending_cards}{pairing}\
+         <div id=\"pending-approvals\">{pending_cards}</div>{pairing}\
          <div class=\"grid\">\
-         <section class=\"panel\"><h2>{} Mode</h2>\
+         <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
          <div class=\"row\">{turbo_buttons}</div>{turbo_note}\
          <p class=\"muted\">Observe is read only. Approve asks before every \
@@ -908,7 +909,8 @@ fn dashboard_html(state: &mut State) -> String {
          shell commands still ask. Turbo never asks. Sensitive paths stay \
          denied in every mode. The mode changes only here or in config.json, \
          never through the API.</p></section>\
-         <section class=\"panel\"><h2>{} Connection</h2>{tailscale_html}{tunnel_html}</section>\
+         <section class=\"panel\"><h2>{} Connection</h2>\
+         <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
          </div>\
          <div class=\"grid\">\
          <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
@@ -919,17 +921,9 @@ fn dashboard_html(state: &mut State) -> String {
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section>\
          </div>\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
-         <div class=\"log\">{log_lines}</div></section>\
+         <div class=\"log\" id=\"recent-log\">{log_lines}</div></section>\
          </main>\
-         <script>\
-         function copyText(id,btn){{var t=document.getElementById(id).textContent;\
-         if(navigator.clipboard){{navigator.clipboard.writeText(t).then(function(){{\
-         var old=btn.textContent;btn.textContent='Copied';\
-         setTimeout(function(){{btn.textContent=old;}},1200);}});}}}}\
-         document.addEventListener('focusin',function(e){{\
-         if(e.target.tagName==='INPUT'){{var m=document.getElementById('auto-refresh');\
-         if(m){{m.remove();}}}}}});\
-         </script></body></html>",
+         <script>{DASHBOARD_JS}</script></body></html>",
         icon("monitor"),
         state.port,
         if state.watch_active() { "on" } else { "off" },
@@ -941,6 +935,64 @@ fn dashboard_html(state: &mut State) -> String {
         icon("activity")
     )
 }
+
+/// Dashboard polling. Dynamic fragments are fetched and swapped in place
+/// instead of reloading the page: a full reload closed open details
+/// sections, wiped typed form input and could hide a freshly rotated
+/// pairing key. Only changed fragments are swapped, and never the
+/// pairing panel, the allowlist form or the details element itself, so
+/// open sections, typed text and the shown-once key survive every cycle.
+/// A fragment holding the focused element is left alone until blur.
+const DASHBOARD_JS: &str = r#"
+function copyText(id, btn) {
+  var t = document.getElementById(id).textContent;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(t).then(function () {
+      var old = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = old; }, 1200);
+    });
+  }
+}
+function swapFragment(id, doc) {
+  var cur = document.getElementById(id);
+  var nxt = doc.getElementById(id);
+  if (!cur || !nxt) { return; }
+  if (cur.contains(document.activeElement)) { return; }
+  if (cur.innerHTML !== nxt.innerHTML) { cur.innerHTML = nxt.innerHTML; }
+}
+function syncText(id, doc) {
+  var cur = document.getElementById(id);
+  var nxt = doc.getElementById(id);
+  if (cur && nxt && cur.textContent !== nxt.textContent) {
+    cur.textContent = nxt.textContent;
+  }
+}
+function refreshDashboard() {
+  if (document.hidden) { return; }
+  fetch(window.location.pathname, { cache: 'no-store', credentials: 'same-origin' })
+    .then(function (r) { return r.ok ? r.text() : null; })
+    .then(function (html) {
+      if (!html) { return; }
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      swapFragment('agent-sub', doc);
+      var pill = document.getElementById('mode-pill');
+      var nextPill = doc.getElementById('mode-pill');
+      if (pill && nextPill) {
+        if (pill.className !== nextPill.className) { pill.className = nextPill.className; }
+        if (pill.textContent !== nextPill.textContent) { pill.textContent = nextPill.textContent; }
+      }
+      swapFragment('pending-approvals', doc);
+      swapFragment('mode-panel', doc);
+      swapFragment('tailscale-status', doc);
+      syncText('tunnel-summary', doc);
+      swapFragment('tunnel-body', doc);
+      swapFragment('recent-log', doc);
+    })
+    .catch(function () {});
+}
+setInterval(refreshDashboard, 3000);
+"#;
 
 const DASHBOARD_CSS: &str = r#"
 :root{color-scheme:light dark;
@@ -963,6 +1015,8 @@ justify-content:space-between;gap:16px}
 h1{font-size:20px;margin:0;letter-spacing:-.01em}
 .sub{margin:2px 0 0;color:var(--muted);font-size:13px}
 main{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+#pending-approvals{display:flex;flex-direction:column;gap:14px}
+#pending-approvals:empty{display:none}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 @media (max-width:720px){.grid{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);
@@ -1796,6 +1850,74 @@ mod tests {
         assert_eq!((status, code), (400, "bad_request"));
         let (status, code, _) = tool_error("disk on fire");
         assert_eq!((status, code), (500, "tool_failed"));
+    }
+
+    fn test_state() -> State {
+        State {
+            config: test_config(),
+            port: DEFAULT_PORT,
+            config_path: PathBuf::from("config.json"),
+            log_path: PathBuf::from("agent.log"),
+            agent_dir: PathBuf::from("."),
+            csrf_token: "test-csrf".to_string(),
+            pairing_key: Some("shown-once-key".to_string()),
+            auth_failures: 0,
+            auth_locked_until: None,
+            recent_log: Vec::new(),
+            pending: Vec::new(),
+            frame_buffer: None,
+            watch_until: None,
+            watch_running: false,
+            session_approved_tools: std::collections::HashSet::new(),
+            next_approval_id: 1,
+            tunnel_url: None,
+            tunnel_status: "off".to_string(),
+            tunnel_child: std::sync::Arc::new(Mutex::new(None)),
+            tailscale_dns: None,
+            tailscale_state: "not detected".to_string(),
+        }
+    }
+
+    #[test]
+    fn dashboard_refresh_preserves_ui_state() {
+        // Regression: a meta refresh reloaded the page every 3 seconds,
+        // closing the open Experimental details section, wiping typed
+        // allowlist input and hiding a freshly rotated pairing key.
+        let mut state = test_state();
+        let html = dashboard_html(&mut state);
+        assert!(!html.contains("http-equiv=\"refresh\""), "no full reload");
+        assert!(!html.contains("location.reload"), "no full reload");
+        // Polling swaps only dynamic fragments.
+        for id in [
+            "agent-sub",
+            "mode-pill",
+            "pending-approvals",
+            "mode-panel",
+            "tailscale-status",
+            "tunnel-summary",
+            "tunnel-body",
+            "recent-log",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "missing {id}");
+            assert!(
+                DASHBOARD_JS.contains(&format!("'{id}'")),
+                "poll does not update {id}"
+            );
+        }
+        // The details element, the shown-once key panel and the allowlist
+        // form are never swapped, so their state survives polling.
+        assert!(html.contains("id=\"tunnel-details\""));
+        assert!(html.contains("id=\"pairing-panel\""));
+        assert!(html.contains("shown-once-key"));
+        for untouched in ["tunnel-details", "pairing-panel", "pairing-key"] {
+            assert!(
+                !DASHBOARD_JS.contains(&format!("swapFragment('{untouched}'")),
+                "poll must not swap {untouched}"
+            );
+        }
+        // A fragment holding focus is left alone until blur.
+        assert!(DASHBOARD_JS.contains("cur.contains(document.activeElement)"));
+        assert!(DASHBOARD_JS.contains("setInterval(refreshDashboard, 3000)"));
     }
 
     #[test]
