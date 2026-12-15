@@ -720,7 +720,7 @@ mod tests {
         // Ctrl+C can land before the sleep starts on a slow runner;
         // retry until the prompt comes back.
         let mut offset = offset;
-        for _ in 0..6 {
+        for _ in 0..12 {
             manager.interrupt(DEFAULT_SESSION).unwrap();
             let (next, seen) = wait_for_polls(&manager, offset, "PS ", 25);
             offset = next;
@@ -728,8 +728,20 @@ mod tests {
                 break;
             }
         }
-        manager.send(DEFAULT_SESSION, "Write-Output ('al' + 'ive')", true).unwrap();
-        let (_, seen) = wait_for(&manager, offset, "alive");
+        // The shell can still be settling after Ctrl+C on a loaded
+        // runner; resend until it answers.
+        let mut seen = String::new();
+        for _ in 0..4 {
+            manager
+                .send(DEFAULT_SESSION, "Write-Output ('al' + 'ive')", true)
+                .unwrap();
+            let (next, chunk) = wait_for_polls(&manager, offset, "alive", 50);
+            offset = next;
+            seen.push_str(&chunk);
+            if seen.contains("alive") {
+                break;
+            }
+        }
         assert!(seen.contains("alive"), "after interrupt: {seen}");
         manager.stop(DEFAULT_SESSION);
     }

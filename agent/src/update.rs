@@ -510,7 +510,8 @@ mod tests {
         assert!(script.contains("Agent 0.4.5"));
         assert!(script.contains("watchdog.log"));
         assert!(script.contains("rolling back"));
-        let source = include_str!("update.rs");
+        // Windows CI checks out with CRLF, normalize before matching.
+        let source = include_str!("update.rs").replace("\r\n", "\n");
         assert!(
             source.contains("\"-ExecutionPolicy\",\n            \"Bypass\""),
             "watchdog spawn lost -ExecutionPolicy Bypass"
