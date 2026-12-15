@@ -589,9 +589,6 @@ mod tests {
         assert_eq!(next, 13);
     }
 
-    /// Session tests share one machine and spawn real shells; run
-    /// them one at a time so two PowerShells do not race for CPU.
-    static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn wait_for(manager: &SessionManager, offset: u64, needle: &str) -> (u64, String) {
         wait_for_polls(manager, offset, needle, 150)
@@ -619,7 +616,7 @@ mod tests {
     fn session_persists_state_and_answers_prompt() {
         // Runs on the dev pipe backend locally and on ConPTY in
         // Windows CI: same assertions, shell syntax differs.
-        let _guard = SESSION_TEST_LOCK.lock().unwrap();
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
         manager.start(&cwd).unwrap();
@@ -650,7 +647,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn conpty_prompt_and_interrupt() {
-        let _guard = SESSION_TEST_LOCK.lock().unwrap();
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
         manager.start(&cwd).unwrap();

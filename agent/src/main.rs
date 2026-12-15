@@ -26,6 +26,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Shell-spawning tests (ConPTY sessions, background jobs, process
+/// list) share one machine; run them one at a time so parallel
+/// PowerShells do not starve each other on the Windows runner.
+#[cfg(test)]
+pub(crate) static SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
 const DEFAULT_PORT: u16 = 8765;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const AUTH_FAIL_LIMIT: u32 = 5;

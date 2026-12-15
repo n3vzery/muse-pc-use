@@ -458,6 +458,7 @@ mod tests {
 
     #[test]
     fn job_lifecycle_output_paging() {
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = JobManager::new();
         let cwd = std::env::current_dir().unwrap();
         #[cfg(windows)]
@@ -482,6 +483,7 @@ mod tests {
 
     #[test]
     fn job_cancel_kills_tree() {
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = JobManager::new();
         let cwd = std::env::current_dir().unwrap();
         #[cfg(windows)]
@@ -499,6 +501,7 @@ mod tests {
 
     #[test]
     fn process_list_shape_and_filter() {
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let all = list_processes("", 5).unwrap();
         assert!(all["total"].as_u64().unwrap() > 0);
         let first = &all["processes"][0];
