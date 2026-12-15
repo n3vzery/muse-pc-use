@@ -138,7 +138,6 @@ struct TermSession {
     id: u64,
     command: String,
     cwd: String,
-    started_unix: u64,
     started: Instant,
     /// None while running, Some(duration) once finished.
     duration: Option<Duration>,
@@ -174,10 +173,6 @@ impl Terminal {
             id,
             command: command.to_string(),
             cwd: cwd.to_string(),
-            started_unix: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
             started: Instant::now(),
             duration: None,
             exit_code: None,
