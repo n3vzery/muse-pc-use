@@ -67,6 +67,11 @@ Only these steps, in order, one at a time. Everything else is yours.
    immediately. Dashboard screenshots must exclude the Pairing
    section.
 
+The dashboard has a live Terminal panel (v0.3.0): every run_command
+streams there while it runs, so tell the user they can watch builds
+and their output in the dashboard. The scrollback is memory only and
+localhost only; the API response shape did not change.
+
 ## Known traps, learned live on 2026-12-15
 
 - Cloudflare Quick Tunnel does not work as transport for Muse:

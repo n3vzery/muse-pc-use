@@ -63,7 +63,9 @@ fn reject_tricky_components(path: &Path) -> Result<(), String> {
                 return Err("forbidden: alternate data streams are not allowed".to_string());
             }
             if name.ends_with('.') || name.ends_with(' ') {
-                return Err("forbidden: path components must not end with a dot or space".to_string());
+                return Err(
+                    "forbidden: path components must not end with a dot or space".to_string(),
+                );
             }
         }
     }
@@ -75,7 +77,7 @@ fn reject_tricky_components(path: &Path) -> Result<(), String> {
 fn canonical_existing(path: &Path) -> Result<PathBuf, String> {
     reject_tricky_components(path)?;
     let canon = std::fs::canonicalize(path)
-        .map_err(|e| format!("path does not exist or cannot be resolved: {e}"))?;
+        .map_err(|e| format!("bad_request: path does not exist or cannot be resolved: {e}"))?;
     Ok(normalize(&canon))
 }
 
@@ -106,8 +108,36 @@ fn is_under(path: &Path, root: &Path) -> bool {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
         .collect();
-    path_parts.len() >= root_parts.len()
-        && path_parts[..root_parts.len()] == root_parts[..]
+    path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// Deny check on the raw path components, before canonicalization.
+/// A denied path that does not exist (for example a profile with no
+/// .ssh folder) must still answer forbidden, not a resolve error:
+/// live on v0.2.4 list_dir on a missing .ssh returned HTTP 500
+/// because canonicalize failed before the deny list ever ran.
+fn lexical_deny(path: &Path, agent_dir: &Path) -> Option<String> {
+    if is_under(path, agent_dir) {
+        return Some("forbidden: the agent config directory is denied".to_string());
+    }
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            let name = name.to_string_lossy().to_lowercase();
+            if DENY_DIRS.contains(&name.as_str()) {
+                return Some(format!("forbidden: denied directory in path: {name}"));
+            }
+        }
+    }
+    if let Some(name) = path.file_name() {
+        let name = name.to_string_lossy().to_lowercase();
+        if name != "config.json" && DENY_FILES.contains(&name.as_str()) {
+            return Some(format!("forbidden: denied credential file: {name}"));
+        }
+        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".pem") {
+            return Some(format!("forbidden: denied key file: {name}"));
+        }
+    }
+    None
 }
 
 /// The one gate every file and shell operation passes through.
@@ -126,6 +156,9 @@ pub fn check_path(
         return Err("bad_request: empty path".to_string());
     }
     let path = PathBuf::from(raw);
+    if let Some(denied) = lexical_deny(&path, agent_dir) {
+        return Err(denied);
+    }
     let canon = if for_create {
         canonical_for_create(&path)?
     } else {
@@ -268,10 +301,7 @@ pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
         return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
     }
     let parent = path.parent().ok_or("path has no parent")?;
-    let temp = parent.join(format!(
-        ".muse-pc-use-tmp-{}",
-        std::process::id()
-    ));
+    let temp = parent.join(format!(".muse-pc-use-tmp-{}", std::process::id()));
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
@@ -335,7 +365,15 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
     found
 }
 
-fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+/// Live output sink for the dashboard Terminal: called with
+/// (is_stderr, chunk) as bytes arrive, before the command finishes.
+pub type OutputSink = std::sync::Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+
+fn read_capped(
+    mut pipe: impl Read + Send + 'static,
+    is_stderr: bool,
+    sink: Option<OutputSink>,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -343,6 +381,9 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(sink) = &sink {
+                        sink(is_stderr, &chunk[..n]);
+                    }
                     if buf.len() < OUTPUT_CAP_BYTES {
                         let take = (OUTPUT_CAP_BYTES - buf.len()).min(n);
                         buf.extend_from_slice(&chunk[..take]);
@@ -360,6 +401,7 @@ pub fn run_command(
     command: &str,
     cwd: &Path,
     timeout_secs: u64,
+    sink: Option<OutputSink>,
 ) -> Result<serde_json::Value, String> {
     let timeout = Duration::from_secs(timeout_secs.clamp(1, COMMAND_TIMEOUT_CAP_SECS));
     #[cfg(windows)]
@@ -382,8 +424,14 @@ pub fn run_command(
         .spawn()
         .map_err(|e| format!("spawn failed: {e}"))?;
 
-    let out_thread = child.stdout.take().map(read_capped);
-    let err_thread = child.stderr.take().map(read_capped);
+    let out_thread = child
+        .stdout
+        .take()
+        .map(|pipe| read_capped(pipe, false, sink.clone()));
+    let err_thread = child
+        .stderr
+        .take()
+        .map(|pipe| read_capped(pipe, true, sink));
     let start = Instant::now();
     let mut timed_out = false;
     let status = loop {
@@ -400,12 +448,8 @@ pub fn run_command(
             Err(e) => return Err(e.to_string()),
         }
     };
-    let stdout = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let stderr = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(serde_json::json!({
         "exit_code": status.and_then(|s| s.code()),
         "timed_out": timed_out,
@@ -458,17 +502,39 @@ mod tests {
     }
 
     #[test]
+    fn denied_root_that_does_not_exist_is_forbidden() {
+        // Regression, live v0.2.4: list_dir on C:\Users\Administrator\.ssh
+        // returned HTTP 500 when the folder did not exist, because
+        // canonicalize failed before the deny check. Deny must win
+        // over existence, in Turbo bypass too.
+        let root = temp_root("deny-missing");
+        let missing_ssh = root.join("profile").join(".ssh");
+        assert!(!missing_ssh.exists());
+        let raw = missing_ssh.to_string_lossy().to_string();
+        let agent_dir = root.join("agent-config");
+        for bypass in [false, true] {
+            let err = check_path(&[], &agent_dir, &raw, false, bypass).unwrap_err();
+            assert!(err.starts_with("forbidden: "), "bypass={bypass} got: {err}");
+        }
+        let missing_key = root.join("nope").join("id_ed25519");
+        let err =
+            check_path(&[], &agent_dir, &missing_key.to_string_lossy(), false, true).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        // A plain missing path is a caller error, never a 500 either.
+        let missing = root.join("nope.txt").to_string_lossy().to_string();
+        let err = check_path(&[], &agent_dir, &missing, false, true).unwrap_err();
+        assert!(err.starts_with("bad_request: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn allowed_file_passes_and_outside_is_forbidden() {
         let root = temp_root("allow");
         let allowlist = vec![root.to_string_lossy().to_string()];
         let agent_dir = root.join("agent-config");
         let notes = root.join("notes.txt").to_string_lossy().to_string();
         assert!(check_path(&allowlist, &agent_dir, &notes, false, false).is_ok());
-        let outside = root
-            .parent()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let outside = root.parent().unwrap().to_string_lossy().to_string();
         let err = check_path(&allowlist, &agent_dir, &outside, false, false).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);

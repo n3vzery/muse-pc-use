@@ -9,10 +9,10 @@
 //! - dashboard changes need a per-run CSRF token and a same-origin check,
 //!   and no CORS headers are ever sent.
 
-#[cfg(windows)]
-mod win;
 mod files;
 mod tunnel;
+#[cfg(windows)]
+mod win;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,145 @@ struct State {
     /// probe at startup: None while unknown or not installed.
     tailscale_dns: Option<String>,
     tailscale_state: String,
+    /// Live Terminal sessions for the dashboard. Memory only, capped,
+    /// never persisted and never exposed on /v1/*: command output can
+    /// contain anything Muse printed, so it stays on localhost.
+    terminal: std::sync::Arc<Mutex<Terminal>>,
+}
+
+/// One run_command session in the dashboard Terminal.
+struct TermSession {
+    id: u64,
+    command: String,
+    cwd: String,
+    started_unix: u64,
+    started: Instant,
+    /// None while running, Some(duration) once finished.
+    duration: Option<Duration>,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    spawn_error: bool,
+    /// Output chunks in arrival order: (is_stderr, bytes).
+    chunks: Vec<(bool, Vec<u8>)>,
+    output_bytes: usize,
+    truncated: bool,
+}
+
+struct Terminal {
+    sessions: Vec<TermSession>,
+    next_id: u64,
+}
+
+const TERMINAL_MAX_SESSIONS: usize = 20;
+const TERMINAL_OUTPUT_CAP: usize = 256 * 1024;
+
+impl Terminal {
+    fn new() -> Self {
+        Terminal {
+            sessions: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn start(&mut self, command: &str, cwd: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sessions.push(TermSession {
+            id,
+            command: command.to_string(),
+            cwd: cwd.to_string(),
+            started_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            started: Instant::now(),
+            duration: None,
+            exit_code: None,
+            timed_out: false,
+            spawn_error: false,
+            chunks: Vec::new(),
+            output_bytes: 0,
+            truncated: false,
+        });
+        while self.sessions.len() > TERMINAL_MAX_SESSIONS {
+            self.sessions.remove(0);
+        }
+        id
+    }
+
+    fn append(&mut self, id: u64, is_stderr: bool, bytes: &[u8]) {
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        if session.output_bytes >= TERMINAL_OUTPUT_CAP {
+            session.truncated = true;
+            return;
+        }
+        let take = (TERMINAL_OUTPUT_CAP - session.output_bytes).min(bytes.len());
+        if take < bytes.len() {
+            session.truncated = true;
+        }
+        // Merge into the last chunk when the stream matches, so a chatty
+        // command does not build thousands of tiny fragments.
+        match session.chunks.last_mut() {
+            Some((stderr, buf)) if *stderr == is_stderr => {
+                buf.extend_from_slice(&bytes[..take]);
+            }
+            _ => session.chunks.push((is_stderr, bytes[..take].to_vec())),
+        }
+        session.output_bytes += take;
+    }
+
+    fn finish(&mut self, id: u64, exit_code: Option<i32>, timed_out: bool, spawn_error: bool) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            session.duration = Some(session.started.elapsed());
+            session.exit_code = exit_code;
+            session.timed_out = timed_out;
+            session.spawn_error = spawn_error;
+        }
+    }
+
+    fn any_running(&self) -> bool {
+        self.sessions.iter().any(|s| s.duration.is_none())
+    }
+}
+
+/// Strip ANSI escape sequences and carriage returns for display:
+/// cargo and friends colorize, the dashboard renders plain text.
+fn clean_terminal_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // CSI sequence: ESC [ params final-byte, or a lone ESC x.
+                let mut peek = chars.clone();
+                if peek.next() == Some('[') {
+                    chars = peek;
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 10.0 {
+        format!("{secs:.1}s")
+    } else if secs < 60.0 {
+        format!("{:.0}s", secs)
+    } else {
+        format!("{}m {:02}s", d.as_secs() / 60, d.as_secs() % 60)
+    }
 }
 
 struct Frame {
@@ -256,7 +395,9 @@ impl State {
     }
 
     fn watch_active(&self) -> bool {
-        self.watch_until.map(|t| Instant::now() < t).unwrap_or(false)
+        self.watch_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
     }
 
     fn log(&mut self, tool: &str, params: &str, result: &str) {
@@ -340,7 +481,10 @@ fn check_auth(state: &mut State, request: &tiny_http::Request) -> Result<(), (u1
         state.auth_locked_until = Some(Instant::now() + AUTH_LOCKOUT);
     }
     std::thread::sleep(Duration::from_millis(200));
-    Err((401, error_json("unauthorized", "bad or missing API key", false)))
+    Err((
+        401,
+        error_json("unauthorized", "bad or missing API key", false),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -392,10 +536,11 @@ fn is_gui_tool(tool: &str) -> bool {
 
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
-        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
-        | "search_files" => Some(true),
-        "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file"
-        | "create_dir" | "delete_file" | "run_command" => Some(false),
+        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files" => {
+            Some(true)
+        }
+        "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "create_dir"
+        | "delete_file" | "run_command" => Some(false),
         _ => None,
     }
 }
@@ -504,6 +649,7 @@ fn run_file_tool(
     allowlist: &[String],
     agent_dir: &std::path::Path,
     bypass: bool,
+    terminal: &std::sync::Arc<Mutex<Terminal>>,
 ) -> Option<Result<serde_json::Value, String>> {
     let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let checked =
@@ -535,9 +681,8 @@ fn run_file_tool(
             if query.is_empty() {
                 Err("bad_request: empty query".to_string())
             } else {
-                checked(false).map(|p| {
-                    serde_json::json!({"entries": files::search_files(&p, query)})
-                })
+                checked(false)
+                    .map(|p| serde_json::json!({"entries": files::search_files(&p, query)}))
             }
         }
         "run_command" => {
@@ -550,8 +695,35 @@ fn run_file_tool(
             if command.trim().is_empty() {
                 Err("bad_request: empty command".to_string())
             } else {
-                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)
-                    .and_then(|cwd| files::run_command(command, &cwd, timeout))
+                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass).and_then(|cwd| {
+                    // Stream into the dashboard Terminal as output
+                    // arrives; the API response shape is unchanged.
+                    let id = terminal
+                        .lock()
+                        .unwrap()
+                        .start(command, &cwd.to_string_lossy());
+                    let store = terminal.clone();
+                    let sink: files::OutputSink = std::sync::Arc::new(move |is_stderr, bytes| {
+                        store.lock().unwrap().append(id, is_stderr, bytes);
+                    });
+                    let result = files::run_command(command, &cwd, timeout, Some(sink));
+                    match &result {
+                        Ok(value) => terminal.lock().unwrap().finish(
+                            id,
+                            value
+                                .get("exit_code")
+                                .and_then(|v| v.as_i64())
+                                .map(|c| c as i32),
+                            value
+                                .get("timed_out")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            false,
+                        ),
+                        Err(_) => terminal.lock().unwrap().finish(id, None, false, true),
+                    }
+                    result
+                })
             }
         }
         _ => return None,
@@ -565,8 +737,9 @@ fn run_tool(
     allowlist: &[String],
     agent_dir: &std::path::Path,
     bypass: bool,
+    terminal: &std::sync::Arc<Mutex<Terminal>>,
 ) -> Result<serde_json::Value, String> {
-    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass) {
+    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass, terminal) {
         return result;
     }
     run_gui_tool(tool, body)
@@ -587,14 +760,12 @@ fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Valu
         }
         "list_windows" => Ok(serde_json::json!({ "windows": win::list_windows() })),
         "click" => {
-            let p: ClickParams =
-                serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+            let p: ClickParams = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
             win::click(p.x, p.y, &p.button, p.double)?;
             Ok(serde_json::json!({"ok": true}))
         }
         "move_mouse" => {
-            let p: MoveParams =
-                serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+            let p: MoveParams = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
             win::move_mouse(p.x, p.y)?;
             Ok(serde_json::json!({"ok": true}))
         }
@@ -605,14 +776,12 @@ fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Valu
             Ok(serde_json::json!({"ok": true}))
         }
         "type_text" => {
-            let p: TypeParams =
-                serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+            let p: TypeParams = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
             win::type_text(&p.text)?;
             Ok(serde_json::json!({"ok": true}))
         }
         "key" => {
-            let p: KeyParams =
-                serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+            let p: KeyParams = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
             win::key_combo(&p.combo)?;
             Ok(serde_json::json!({"ok": true}))
         }
@@ -657,6 +826,8 @@ fn icon(name: &str) -> String {
         "refresh" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
         "eye" => "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>",
         "check" => "<path d=\"M20 6 9 17l-5-5\"/>",
+        "terminal" => "<path d=\"m4 17 6-6-6-6\"/><path d=\"M12 19h8\"/>",
+        "trash" => "<path d=\"M3 6h18\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/>",
         "plug" => "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
         _ => "",
     };
@@ -665,6 +836,68 @@ fn icon(name: &str) -> String {
          stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" \
          aria-hidden=\"true\">{paths}</svg>"
     )
+}
+
+/// The Terminal panel body: scrollback of run_command sessions,
+/// oldest first like a real terminal. Dashboard-only, escaped.
+fn terminal_html(state: &State) -> String {
+    let terminal = state.terminal.lock().unwrap();
+    if terminal.sessions.is_empty() {
+        return "<div class=\"term-empty\"><span class=\"term-prompt-sign\">PS&gt;</span>                 No commands yet. When Muse runs PowerShell, it streams here live,                 output and all. Kept in memory only, last 20 commands.</div>"
+            .to_string();
+    }
+    terminal
+        .sessions
+        .iter()
+        .map(|session| {
+            let (pill_class, pill_text) = if session.duration.is_none() {
+                ("running", "running".to_string())
+            } else if session.timed_out {
+                ("timeout", "timeout".to_string())
+            } else if session.spawn_error {
+                ("fail", "failed to start".to_string())
+            } else {
+                match session.exit_code {
+                    Some(0) => ("ok", "exit 0".to_string()),
+                    Some(code) => ("fail", format!("exit {code}")),
+                    None => ("fail", "killed".to_string()),
+                }
+            };
+            let elapsed = session
+                .duration
+                .unwrap_or_else(|| session.started.elapsed());
+            let output: String = session
+                .chunks
+                .iter()
+                .map(|(is_stderr, bytes)| {
+                    let text = escape_html(&clean_terminal_text(bytes));
+                    if *is_stderr {
+                        format!("<span class=\"term-err\">{text}</span>")
+                    } else {
+                        text
+                    }
+                })
+                .collect();
+            let truncated = if session.truncated {
+                "<div class=\"term-note\">output truncated at 256 KB</div>"
+            } else {
+                ""
+            };
+            let running_cursor = if session.duration.is_none() {
+                "<span class=\"term-cursor\" aria-hidden=\"true\"></span>"
+            } else {
+                ""
+            };
+            format!(
+                "<div class=\"term-session\">                 <div class=\"term-head\">                 <span class=\"term-prompt\"><span class=\"term-ps\">PS</span>                  <span class=\"term-cwd\">{cwd}</span><span class=\"term-gt\">&gt;</span>                  <span class=\"term-cmd\">{command}</span></span>                 <span class=\"term-meta\">                 <span class=\"term-pill {pill_class}\">{pill_text}</span>                 <span class=\"term-dur\">{duration}</span>                 <button type=\"button\" class=\"term-copy\"                  onclick=\"copyText('term-out-{id}',this)\"                  aria-label=\"Copy output\">{copy_icon}</button></span></div>                 <div class=\"term-out\" id=\"term-out-{id}\">{output}{running_cursor}</div>                 {truncated}</div>",
+                cwd = escape_html(&session.cwd),
+                command = escape_html(&session.command),
+                duration = format_duration(elapsed),
+                id = session.id,
+                copy_icon = icon("copy"),
+            )
+        })
+        .collect()
 }
 
 fn dashboard_html(state: &mut State) -> String {
@@ -894,6 +1127,15 @@ fn dashboard_html(state: &mut State) -> String {
             .map(|line| format!("<div>{}</div>", escape_html(line)))
             .collect()
     };
+    let terminal_body = terminal_html(state);
+    let terminal_running = state.terminal.lock().unwrap().any_running();
+    let terminal_html_section = format!(
+        "<section class=\"panel term-panel\">         <div class=\"term-title-row\"><h2>{} Terminal</h2>         <span class=\"term-live{live_class}\" id=\"term-live\">         <span class=\"term-dot\"></span>{live_text}</span>         <form method=\"post\" action=\"/dashboard/terminal-clear\"          onsubmit=\"return clearTerminal(event,this)\">         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">         <button type=\"submit\" class=\"small\">{} Clear</button></form></div>         <div class=\"term\" id=\"terminal\">{terminal_body}</div></section>",
+        icon("terminal"),
+        icon("trash"),
+        live_class = if terminal_running { " on" } else { "" },
+        live_text = if terminal_running { "live" } else { "idle" },
+    );
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -919,7 +1161,7 @@ fn dashboard_html(state: &mut State) -> String {
          never through the API.</p></section>\
          <section class=\"panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
-         </div>\
+         </div>{terminal_html_section}\
          <div class=\"grid\">\
          <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
          <p class=\"muted\">The allowlist confines Observe, Approve and Auto. Always denied in every mode, Turbo included: .ssh, \
@@ -976,8 +1218,39 @@ function syncText(id, doc) {
     cur.textContent = nxt.textContent;
   }
 }
+function swapTerminal(doc) {
+  var cur = document.getElementById('terminal');
+  var nxt = doc.getElementById('terminal');
+  if (!cur || !nxt || cur.innerHTML === nxt.innerHTML) { return; }
+  // Never yank a text selection the user is making in the scrollback.
+  var sel = window.getSelection();
+  if (sel && !sel.isCollapsed && cur.contains(sel.anchorNode)) { return; }
+  // Auto-scroll only when already at the bottom; scrolled up means
+  // reading history, keep the exact position.
+  var atBottom = cur.scrollHeight - cur.scrollTop - cur.clientHeight < 48;
+  var top = cur.scrollTop;
+  cur.innerHTML = nxt.innerHTML;
+  cur.scrollTop = atBottom ? cur.scrollHeight : top;
+  var live = document.getElementById('term-live');
+  var nextLive = doc.getElementById('term-live');
+  if (live && nextLive) {
+    live.className = nextLive.className;
+    live.innerHTML = nextLive.innerHTML;
+  }
+}
+function clearTerminal(event, form) {
+  event.preventDefault();
+  var csrf = form.querySelector('input[name=csrf]').value;
+  fetch('/dashboard/terminal-clear', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'csrf=' + encodeURIComponent(csrf)
+  }).then(function () { refreshDashboard(); }).catch(function () {});
+  return false;
+}
 function refreshDashboard() {
-  if (document.hidden) { return; }
+  if (document.hidden) { scheduleRefresh(); return; }
   fetch(window.location.pathname, { cache: 'no-store', credentials: 'same-origin' })
     .then(function (r) { return r.ok ? r.text() : null; })
     .then(function (html) {
@@ -996,10 +1269,18 @@ function refreshDashboard() {
       syncText('tunnel-summary', doc);
       swapFragment('tunnel-body', doc);
       swapFragment('recent-log', doc);
+      swapTerminal(doc);
     })
-    .catch(function () {});
+    .catch(function () {})
+    .then(scheduleRefresh);
 }
-setInterval(refreshDashboard, 3000);
+function scheduleRefresh() {
+  // One second while a command runs so the Terminal feels live,
+  // three seconds otherwise.
+  var running = document.querySelector('.term-pill.running');
+  setTimeout(refreshDashboard, running ? 1000 : 3000);
+}
+scheduleRefresh();
 "#;
 
 const DASHBOARD_CSS: &str = r#"
@@ -1090,6 +1371,53 @@ white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;
 scrollbar-width:thin}
 .log div{padding:2px 0;border-bottom:1px solid var(--line)}
 .log div:last-child{border-bottom:0}
+.term-panel{padding-bottom:14px}
+.term-title-row{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.term-title-row h2{margin:0}
+.term-title-row form{margin-left:auto}
+.term-live{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;
+color:var(--muted);font-weight:600}
+.term-dot{width:8px;height:8px;border-radius:50%;background:var(--line)}
+.term-live.on{color:var(--accent)}
+.term-live.on .term-dot{background:var(--accent);animation:term-pulse 1.2s ease-in-out infinite}
+@keyframes term-pulse{50%{opacity:.35}}
+.term{background:#0c0e12;border:1px solid #23262e;border-radius:var(--radius);
+padding:14px 16px;height:420px;overflow:auto;scrollbar-width:thin;
+scrollbar-color:#3a3f4b transparent;
+font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:13px;
+line-height:1.55;color:#d6d9e0}
+.term::-webkit-scrollbar{width:10px}
+.term::-webkit-scrollbar-thumb{background:#2c303a;border-radius:5px}
+.term-empty{color:#8b919e}
+.term-prompt-sign{color:#2dd4bf;font-weight:650}
+.term-session{padding:10px 0;border-bottom:1px solid #1c1f27}
+.term-session:first-child{padding-top:2px}
+.term-session:last-child{border-bottom:0;padding-bottom:2px}
+.term-head{display:flex;align-items:flex-start;gap:10px}
+.term-prompt{flex:1;min-width:0;word-break:break-word}
+.term-ps{color:#2dd4bf;font-weight:700}
+.term-cwd{color:#7dd3fc}
+.term-gt{color:#5b6270}
+.term-cmd{color:#f4f4f5;font-weight:600}
+.term-meta{display:inline-flex;align-items:center;gap:8px;flex:none}
+.term-pill{font-size:11.5px;font-weight:650;padding:2px 9px;border-radius:999px;
+border:1px solid #2c303a;color:#a1a8b5;white-space:nowrap}
+.term-pill.running{color:#2dd4bf;border-color:#134e4a}
+.term-pill.ok{color:#4ade80;border-color:#14532d}
+.term-pill.fail{color:#f87171;border-color:#5b2121}
+.term-pill.timeout{color:#fbbf24;border-color:#57430a}
+.term-dur{color:#5b6270;font-size:12px;white-space:nowrap}
+.term-copy{min-height:26px;width:26px;padding:0;border-radius:7px;
+background:transparent;border-color:transparent;color:#5b6270}
+.term-copy:hover{color:#d6d9e0;border-color:#2c303a}
+.term-copy .ic{width:13px;height:13px}
+.term-out{white-space:pre-wrap;word-break:break-word;margin-top:4px}
+.term-out:empty{display:none}
+.term-err{color:#fca5a5}
+.term-note{color:#fbbf24;font-size:12px;margin-top:4px}
+.term-cursor{display:inline-block;width:8px;height:15px;vertical-align:-2px;
+background:#2dd4bf;animation:term-pulse 1s steps(2) infinite}
+@media (max-width:720px){.term{height:340px;font-size:12.5px;padding:12px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
 button:active{transform:none}}
 "#;
@@ -1114,7 +1442,10 @@ fn check_dashboard_write(
             format!("http://localhost:{}", state.port),
         ];
         if !allowed.iter().any(|a| a == origin) {
-            return Err((403, error_json("forbidden", "cross-origin dashboard write", false)));
+            return Err((
+                403,
+                error_json("forbidden", "cross-origin dashboard write", false),
+            ));
         }
     }
     let csrf = form_value(form, "csrf").unwrap_or_default();
@@ -1353,9 +1684,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
             "/dashboard/allowlist-add" => {
                 if let Some(folder) = form_value(&body_text, "folder") {
                     let folder = url_decode(&folder);
-                    if !folder.trim().is_empty()
-                        && !state.config.allowlist.contains(&folder)
-                    {
+                    if !folder.trim().is_empty() && !state.config.allowlist.contains(&folder) {
                         state.config.allowlist.push(folder.clone());
                         let path = state.config_path.clone();
                         let config = state.config.clone();
@@ -1401,6 +1730,10 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let _ = save_config(&path, &config);
                 state.log("dashboard", "tunnel=on", "ok");
             }
+            "/dashboard/terminal-clear" => {
+                state.terminal.lock().unwrap().sessions.clear();
+                state.log("dashboard", "terminal cleared", "ok");
+            }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
             }
@@ -1417,7 +1750,11 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         state.log("dashboard", "pairing key rotated", "ok");
                     }
                     Err(message) => {
-                        state.log("dashboard", "pairing key rotation", &format!("error {message}"));
+                        state.log(
+                            "dashboard",
+                            "pairing key rotation",
+                            &format!("error {message}"),
+                        );
                     }
                 }
             }
@@ -1566,40 +1903,48 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     let summary2 = params_summary(&tool, &body);
                     let allowlist = state.config.allowlist.clone();
                     let agent_dir = state.agent_dir.clone();
+                    let terminal = state.terminal.clone();
                     drop(state);
                     if is_gui_tool(&tool) {
                         touch_watch(state_mutex);
                     }
                     if tool == "screenshot" {
-                    touch_watch(state_mutex);
-                    // Answer from the frame buffer when it is fresh.
-                    let fresh = {
-                        let state = state_mutex.lock().unwrap();
-                        state.frame_buffer.as_ref().and_then(|frame| {
-                            if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                                Some(serde_json::json!({
-                                    "format": "png",
-                                    "image_base64": frame.png_base64,
-                                    "screen": frame.screen,
-                                    "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
-                                    "from_buffer": true,
-                                }))
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    if let Some(value) = fresh {
-                        let mut state = state_mutex.lock().unwrap();
-                        state.log(&tool, &summary, "ok buffer");
-                        let _ = request.respond(json_response(200, value.to_string()));
-                        return;
+                        touch_watch(state_mutex);
+                        // Answer from the frame buffer when it is fresh.
+                        let fresh = {
+                            let state = state_mutex.lock().unwrap();
+                            state.frame_buffer.as_ref().and_then(|frame| {
+                                if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                                    Some(serde_json::json!({
+                                        "format": "png",
+                                        "image_base64": frame.png_base64,
+                                        "screen": frame.screen,
+                                        "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
+                                        "from_buffer": true,
+                                    }))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(value) = fresh {
+                            let mut state = state_mutex.lock().unwrap();
+                            state.log(&tool, &summary, "ok buffer");
+                            let _ = request.respond(json_response(200, value.to_string()));
+                            return;
+                        }
                     }
-                }
-                if is_gui_tool(&tool) {
-                    touch_watch(state_mutex);
-                }
-                let result = run_tool(&tool, &body, &allowlist, &agent_dir, mode == "turbo");
+                    if is_gui_tool(&tool) {
+                        touch_watch(state_mutex);
+                    }
+                    let result = run_tool(
+                        &tool,
+                        &body,
+                        &allowlist,
+                        &agent_dir,
+                        mode == "turbo",
+                        &terminal,
+                    );
                     let mut state = state_mutex.lock().unwrap();
                     match result {
                         Ok(value) => {
@@ -1622,6 +1967,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 // health checks stay responsive during a screenshot.
                 let allowlist = state.config.allowlist.clone();
                 let agent_dir = state.agent_dir.clone();
+                let terminal = state.terminal.clone();
                 drop(state);
                 if tool == "screenshot" {
                     touch_watch(state_mutex);
@@ -1652,7 +1998,14 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 if is_gui_tool(&tool) {
                     touch_watch(state_mutex);
                 }
-                let result = run_tool(&tool, &body, &allowlist, &agent_dir, mode == "turbo");
+                let result = run_tool(
+                    &tool,
+                    &body,
+                    &allowlist,
+                    &agent_dir,
+                    mode == "turbo",
+                    &terminal,
+                );
                 let mut state = state_mutex.lock().unwrap();
                 match result {
                     Ok(value) => {
@@ -1694,8 +2047,7 @@ fn probe_tailscale(state_mutex: std::sync::Arc<Mutex<State>>) {
         .output();
     let (dns, label) = match output {
         Ok(out) if out.status.success() => {
-            let parsed: Option<serde_json::Value> =
-                serde_json::from_slice(&out.stdout).ok();
+            let parsed: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
             let dns = parsed
                 .as_ref()
                 .and_then(|v| v.get("Self"))
@@ -1779,6 +2131,7 @@ fn main() {
         tunnel_child: std::sync::Arc::new(Mutex::new(None)),
         tailscale_dns: None,
         tailscale_state: "checking".to_string(),
+        terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -1883,6 +2236,7 @@ mod tests {
             tunnel_child: std::sync::Arc::new(Mutex::new(None)),
             tailscale_dns: None,
             tailscale_state: "not detected".to_string(),
+            terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         }
     }
 
@@ -1925,20 +2279,68 @@ mod tests {
         }
         // A fragment holding focus is left alone until blur.
         assert!(DASHBOARD_JS.contains("cur.contains(document.activeElement)"));
-        assert!(DASHBOARD_JS.contains("setInterval(refreshDashboard, 3000)"));
+        // Polling is a self-scheduling timeout: 1 s while a command
+        // runs (live Terminal), 3 s otherwise. Still no reload.
+        assert!(DASHBOARD_JS.contains("running ? 1000 : 3000"));
+        // Terminal swaps preserve scroll position and selections.
+        assert!(html.contains("id=\"terminal\""));
+        assert!(DASHBOARD_JS.contains("swapTerminal(doc)"));
+        assert!(DASHBOARD_JS.contains("atBottom"));
+        assert!(!DASHBOARD_JS.contains("swapFragment('terminal'"));
+    }
+
+    #[test]
+    fn terminal_buffer_caps_sessions_and_output() {
+        let mut terminal = Terminal::new();
+        for i in 0..25 {
+            let id = terminal.start(&format!("cmd {i}"), "C:\\dev");
+            terminal.append(id, false, b"hello\n");
+            terminal.append(id, true, b"warn\n");
+            terminal.finish(id, Some(0), false, false);
+        }
+        assert_eq!(terminal.sessions.len(), TERMINAL_MAX_SESSIONS);
+        assert_eq!(terminal.sessions[0].command, "cmd 5");
+        assert!(!terminal.any_running());
+        let id = terminal.start("big", "C:\\dev");
+        terminal.append(id, false, &vec![b'x'; TERMINAL_OUTPUT_CAP + 100]);
+        let session = terminal.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(session.output_bytes, TERMINAL_OUTPUT_CAP);
+        assert!(session.truncated);
+        assert!(terminal.any_running());
+    }
+
+    #[test]
+    fn terminal_text_strips_ansi_and_cr() {
+        let cleaned = clean_terminal_text(b"\x1b[32mCompiling\x1b[0m nztool\r\ndone\r\n");
+        assert_eq!(cleaned, "Compiling nztool\ndone\n");
+    }
+
+    #[test]
+    fn terminal_renders_escaped_with_status() {
+        let mut state = test_state();
+        {
+            let mut terminal = state.terminal.lock().unwrap();
+            let id = terminal.start("echo <script>", "C:\\dev");
+            terminal.append(id, false, b"<b>hi</b>\n");
+            terminal.append(id, true, b"oops\n");
+            terminal.finish(id, Some(1), false, false);
+        }
+        let html = dashboard_html(&mut state);
+        assert!(html.contains("Terminal"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&lt;b&gt;hi&lt;/b&gt;"));
+        assert!(!html.contains("<b>hi</b>"));
+        assert!(html.contains("term-pill fail"));
+        assert!(html.contains("exit 1"));
+        assert!(html.contains("term-err"));
     }
 
     #[test]
     fn tunnel_off_by_default_in_config() {
-        let config: Config = serde_json::from_str(
-            r#"{"port":8765,"key_hash":"x"}"#,
-        )
-        .unwrap();
+        let config: Config = serde_json::from_str(r#"{"port":8765,"key_hash":"x"}"#).unwrap();
         assert!(!config.tunnel_enabled);
-        let existing: Config = serde_json::from_str(
-            r#"{"port":8765,"key_hash":"x","tunnel_enabled":true}"#,
-        )
-        .unwrap();
+        let existing: Config =
+            serde_json::from_str(r#"{"port":8765,"key_hash":"x","tunnel_enabled":true}"#).unwrap();
         assert!(existing.tunnel_enabled);
     }
 }

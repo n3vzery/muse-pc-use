@@ -48,7 +48,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.2.4, verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.3.0, verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -77,6 +77,12 @@ Prototype v0.2.4, verified live from the Muse cloud on a real Windows PC on 2026
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`;
+- live Terminal in the dashboard: every `run_command` streams its
+  stdout and stderr there as it runs, with prompt line, status pill
+  (running, exit code, timeout), duration and copy-output button.
+  Last 20 commands, 256 KB of output each, memory only with a Clear
+  button, never persisted and never exposed on the API: the
+  scrollback stays on localhost;
 - Tailscale Serve transport with dashboard detection and setup steps;
   experimental Cloudflare Quick Tunnel run by the agent itself, off by
   default, marked with the Muse-cloud block warning. Either way only

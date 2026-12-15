@@ -83,7 +83,23 @@ migration is a config change. pqc-anything scan 2026-12-15: no
 quantum-vulnerable crypto in the agent, only false positives from the
 deny-list filenames id_rsa and id_ed25519.
 
-## v0.3.0 GUI reliability
+## v0.3.0 Terminal
+
+Pulled forward by the user on 2026-12-15: streamed command output was
+planned for v0.4.0, GUI reliability moves to v0.4.0.
+
+- [x] Live Terminal in the dashboard: run_command output streams in
+      as it runs, prompt line with cwd, status pill, duration,
+      copy-output, auto-scroll that pauses when reading history
+- [x] Terminal scrollback is memory only (last 20 commands, 256 KB
+      output each), Clear button, never on the API or in the log
+- [x] Hard deny answers clean 403 on every path, including a denied
+      folder that does not exist (live v0.2.4 returned 500 there)
+
+Exit criterion: the user watches a cargo build stream in the
+dashboard Terminal while Muse runs it from the cloud.
+
+## v0.4.0 GUI reliability
 
 - [ ] UI Automation tree with click by element id
 - [ ] DXGI Desktop Duplication capture instead of GDI BitBlt
@@ -94,11 +110,12 @@ deny-list filenames id_rsa and id_ed25519.
 Exit criterion: clicks land on the intended element on a two-monitor PC
 at mixed scaling, verified on real hardware.
 
-## v0.4.0 Harness depth
+## v0.4.x Harness depth
 
 - [ ] Patch-style edit_file with diff preview in Approve mode
 - [ ] Content grep inside the allowlist
-- [ ] Long-running commands with streaming output and cancel
+- [ ] Long-running commands with cancel (streaming output shipped in
+      v0.3.0 Terminal)
 - [ ] Process list and kill
 - [ ] File change watching
 
