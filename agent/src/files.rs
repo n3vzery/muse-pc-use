@@ -413,10 +413,17 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "muse-pc-use-test-{tag}-{}",
-            std::process::id()
-        ));
+        // Not std::env::temp_dir: on Windows that lives under AppData,
+        // which the hard-deny list correctly rejects.
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap()
+                    .join("target")
+                    .join("test-fixtures")
+            });
+        let dir = base.join(format!("muse-pc-use-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ssh")).unwrap();
         std::fs::write(dir.join(".ssh").join("id_ed25519"), "secret").unwrap();
@@ -449,7 +456,11 @@ mod tests {
         let agent_dir = root.join("agent-config");
         let notes = root.join("notes.txt").to_string_lossy().to_string();
         assert!(check_path(&allowlist, &agent_dir, &notes, false).is_ok());
-        let outside = std::env::temp_dir().to_string_lossy().to_string();
+        let outside = root
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let err = check_path(&allowlist, &agent_dir, &outside, false).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);
