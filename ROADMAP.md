@@ -67,7 +67,125 @@ Known Tailscale limit: the user needs a Tailscale account and the
 Muse device approved in the tailnet. That is accepted until the own
 relay exists.
 
-## Later transport: own relay
+## v0.3.0 Terminal (shipped)
+
+Pulled forward by the user on 2026-12-15: streamed command output was
+planned for v0.4.0. Terminal sessions take v0.4.0, GUI reliability
+moves to v0.5.0.
+
+- [x] Live Terminal in the dashboard: run_command output streams in
+      as it runs, prompt line with cwd, status pill, duration,
+      copy-output, auto-scroll that pauses when reading history
+- [x] Terminal scrollback is memory only (last 20 commands, 256 KB
+      output each), Clear button, never on the API or in the log
+- [x] Hard deny answers clean 403 on every path, including a denied
+      folder that does not exist (live v0.2.4 returned 500 there)
+
+Exit criterion: the user watches a cargo build stream in the
+dashboard Terminal while Muse runs it from the cloud.
+
+## v0.4.0 Terminal sessions
+
+Today every run_command is a fresh PowerShell: cwd and environment
+variables do not survive between calls, an interactive prompt (y/n)
+hangs until the timeout, and Muse gets output only after the command
+ends or by polling a log file. A native harness keeps one PTY session
+for the whole job. This release closes that gap.
+
+- [ ] One long-lived PowerShell session per agent over Windows
+      ConPTY (CreatePseudoConsole), cwd and env persist between calls
+- [ ] Send input to a running command, so interactive prompts can be
+      answered; input text is never written to the persisted log
+- [ ] Read output incrementally with a cursor/offset, so Muse polls
+      only new output instead of the whole scrollback
+- [ ] Ctrl+C and cancel for a running command, session restart when
+      the shell dies or wedges
+- [ ] Dashboard Terminal shows the same session live, not a replay
+- [ ] Approval modes apply to session start and to each input in
+      Approve mode; hard deny unchanged; run_command stays for
+      one-shot calls
+- [ ] Multiple named sessions later, once one session is solid
+
+Exit criterion: Muse sets a variable and changes directory in one
+call, answers a y/n prompt in the next, and interrupts a hung command
+without restarting the agent, all in the same session the user sees
+in the dashboard.
+
+## v0.4.x Harness depth: caps become paging, not walls
+
+Current caps, honest until this ships: read_file 1 MB, write_file
+8 MB, command output 256 KB, run_command timeout 600 s. Big logs
+and files get cut. The fix is paging and search, not bigger caps.
+
+- [ ] Chunked read_file with offset and length, total size reported
+- [ ] Chunked and append write_file, so files over 8 MB are written
+      in pieces, still atomic per chunk where it matters
+- [ ] Command output paging by offset with total size, for both
+      run_command results and terminal session scrollback
+- [ ] Content grep inside the allowlist, so big files are searched,
+      not dumped into context
+- [ ] Long commands as background jobs with poll and cancel,
+      replacing the 600 s ceiling as the only way to run them
+- [ ] Patch-style edit_file with diff preview in Approve mode
+- [ ] Process list and kill
+- [ ] File change watching
+
+Exit criterion: Muse can do a full edit, build and test loop on the PC
+without the user touching the keyboard, and a 50 MB log is paged or
+grepped, never truncated silently.
+
+## v0.5.0 GUI reliability: elements, not pixels
+
+Today clicks are by screenshot coordinates and capture is GDI BitBlt
+(a 1350x1080 PNG was 634 KB live). Each GUI step costs a screenshot,
+a think and a click, and lands where the pixels said, not where the
+control is.
+
+- [ ] UI Automation tree with element ids, click and type by element,
+      coordinates only as fallback
+- [ ] DXGI Desktop Duplication capture instead of GDI BitBlt, with
+      Windows Graphics Capture where it helps fullscreen apps
+- [ ] JPEG scaled screenshots, so a frame costs tens of KB, not
+      hundreds
+- [ ] Batch action sequences in one request
+- [ ] Clipboard read and write
+- [ ] Multi-monitor and DPI verification at 100, 125 and 150 percent
+
+Exit criterion: clicks land on the intended element on a two-monitor PC
+at mixed scaling, verified on real hardware.
+
+## Windows boundaries: fixable and not
+
+Honest split, so nobody waits for a fix that cannot exist:
+
+- Admin windows do not take input from a normal process (UIPI).
+  Fixable only by an optional elevated agent mode: user opt-in in
+  the dashboard, off by default, separate security audit before it
+  ships. Planned with v0.6.0 polish, not promised before the audit.
+- Fullscreen capture improves with DXGI/WGC in v0.5.0.
+  DRM-protected content stays black by design, on every capture API.
+- The UAC prompt, the login screen and Ctrl+Alt+Del live on the
+  secure desktop. No user-mode agent can see or automate them, and
+  this project will not try. Permanent limit, not a TODO: when a UAC
+  prompt appears, the user clicks it.
+
+## v0.6.0 Polish
+
+- [ ] Tray icon with mode indicator
+- [ ] Autostart toggle
+- [ ] Self-update from GitHub releases with hash verification
+- [ ] Code signing
+- [ ] Optional elevated agent mode, opt-in, after its own audit
+      (see Windows boundaries)
+- [x] Dashboard design pass (v0.2.1, more polish welcome)
+
+Exit criterion: install and update need no manual steps and no
+SmartScreen warning.
+
+## v0.7.0 Own relay
+
+Until then Tailscale Serve is the transport, and the user needs a
+Tailscale account with the Muse device approved in the tailnet.
 
 - [ ] Own relay server: agent holds an outbound WebSocket to the relay,
       Muse calls the relay over HTTPS, stable address, no third-party
@@ -82,56 +200,6 @@ block of config.json (key_hash_alg, payload_alg, kex_alg), so the next
 migration is a config change. pqc-anything scan 2026-12-15: no
 quantum-vulnerable crypto in the agent, only false positives from the
 deny-list filenames id_rsa and id_ed25519.
-
-## v0.3.0 Terminal
-
-Pulled forward by the user on 2026-12-15: streamed command output was
-planned for v0.4.0, GUI reliability moves to v0.4.0.
-
-- [x] Live Terminal in the dashboard: run_command output streams in
-      as it runs, prompt line with cwd, status pill, duration,
-      copy-output, auto-scroll that pauses when reading history
-- [x] Terminal scrollback is memory only (last 20 commands, 256 KB
-      output each), Clear button, never on the API or in the log
-- [x] Hard deny answers clean 403 on every path, including a denied
-      folder that does not exist (live v0.2.4 returned 500 there)
-
-Exit criterion: the user watches a cargo build stream in the
-dashboard Terminal while Muse runs it from the cloud.
-
-## v0.4.0 GUI reliability
-
-- [ ] UI Automation tree with click by element id
-- [ ] DXGI Desktop Duplication capture instead of GDI BitBlt
-- [ ] Multi-monitor and DPI verification at 100, 125 and 150 percent
-- [ ] Batch action sequences in one request
-- [ ] Clipboard read and write
-
-Exit criterion: clicks land on the intended element on a two-monitor PC
-at mixed scaling, verified on real hardware.
-
-## v0.4.x Harness depth
-
-- [ ] Patch-style edit_file with diff preview in Approve mode
-- [ ] Content grep inside the allowlist
-- [ ] Long-running commands with cancel (streaming output shipped in
-      v0.3.0 Terminal)
-- [ ] Process list and kill
-- [ ] File change watching
-
-Exit criterion: Muse can do a full edit, build and test loop on the PC
-without the user touching the keyboard.
-
-## v0.5.0 Polish
-
-- [ ] Tray icon with mode indicator
-- [ ] Autostart toggle
-- [ ] Self-update from GitHub releases with hash verification
-- [ ] Code signing
-- [x] Dashboard design pass (v0.2.1, more polish welcome)
-
-Exit criterion: install and update need no manual steps and no
-SmartScreen warning.
 
 ## v1.0.0
 
