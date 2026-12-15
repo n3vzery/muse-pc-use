@@ -72,6 +72,21 @@ streams there while it runs, so tell the user they can watch builds
 and their output in the dashboard. The scrollback is memory only and
 localhost only; the API response shape did not change.
 
+Since v0.4.0 there is also a persistent terminal session over ConPTY.
+Prefer it for multi-step work: `term_start` once (optional cwd), then
+`term_send` with `text` and `enter` (default true), and `term_read`
+with the `offset` cursor from the previous read's `next_offset`, so
+you only get new output. `wait_ms` on term_read waits for output
+instead of busy polling. cwd and environment variables persist in
+the session, interactive prompts are answered with another term_send,
+and a hung command gets `term_interrupt` (Ctrl+C), not a timeout
+wait. `term_status` reports running state and the next offset;
+`term_stop` ends the session. The session dies with the agent and
+never survives a restart, so after an update, start it again. Output
+text is ANSI-stripped; offsets count raw stream bytes. In Approve
+mode session start and each send ask first, and the approval card
+shows only the character count, never the sent text.
+
 ## Known traps, learned live on 2026-12-15
 
 - Cloudflare Quick Tunnel does not work as transport for Muse:

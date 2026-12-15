@@ -84,7 +84,7 @@ moves to v0.5.0.
 Exit criterion: the user watches a cargo build stream in the
 dashboard Terminal while Muse runs it from the cloud.
 
-## v0.4.0 Terminal sessions
+## v0.4.0 Terminal sessions (shipped)
 
 Today every run_command is a fresh PowerShell: cwd and environment
 variables do not survive between calls, an interactive prompt (y/n)
@@ -92,16 +92,16 @@ hangs until the timeout, and Muse gets output only after the command
 ends or by polling a log file. A native harness keeps one PTY session
 for the whole job. This release closes that gap.
 
-- [ ] One long-lived PowerShell session per agent over Windows
+- [x] One long-lived PowerShell session per agent over Windows
       ConPTY (CreatePseudoConsole), cwd and env persist between calls
-- [ ] Send input to a running command, so interactive prompts can be
+- [x] Send input to a running command, so interactive prompts can be
       answered; input text is never written to the persisted log
-- [ ] Read output incrementally with a cursor/offset, so Muse polls
+- [x] Read output incrementally with a cursor/offset, so Muse polls
       only new output instead of the whole scrollback
-- [ ] Ctrl+C and cancel for a running command, session restart when
+- [x] Ctrl+C and cancel for a running command, session restart when
       the shell dies or wedges
-- [ ] Dashboard Terminal shows the same session live, not a replay
-- [ ] Approval modes apply to session start and to each input in
+- [x] Dashboard Terminal shows the same session live, not a replay
+- [x] Approval modes apply to session start and to each input in
       Approve mode; hard deny unchanged; run_command stays for
       one-shot calls
 - [ ] Multiple named sessions later, once one session is solid

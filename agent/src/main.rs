@@ -10,6 +10,7 @@
 //!   and no CORS headers are ever sent.
 
 mod files;
+mod term;
 mod tunnel;
 #[cfg(windows)]
 mod win;
@@ -127,6 +128,9 @@ struct State {
     /// never persisted and never exposed on /v1/*: command output can
     /// contain anything Muse printed, so it stays on localhost.
     terminal: std::sync::Arc<Mutex<Terminal>>,
+    /// Persistent ConPTY terminal session (term_* tools). Memory
+    /// only, dies with the agent, output never persisted.
+    term_session: std::sync::Arc<term::SessionManager>,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -536,11 +540,11 @@ fn is_gui_tool(tool: &str) -> bool {
 
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
-        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files" => {
-            Some(true)
-        }
+        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
+        | "term_read" | "term_status" => Some(true),
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "create_dir"
-        | "delete_file" | "run_command" => Some(false),
+        | "delete_file" | "run_command" | "term_start" | "term_send" | "term_interrupt"
+        | "term_stop" => Some(false),
         _ => None,
     }
 }
@@ -550,11 +554,15 @@ fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
     if tool == "delete_file" {
         return true;
     }
-    if tool != "run_command" {
+    if tool != "run_command" && tool != "term_send" {
         return false;
     }
     let command = body
-        .get("command")
+        .get(if tool == "term_send" {
+            "text"
+        } else {
+            "command"
+        })
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -599,6 +607,23 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             "x={} y={}",
             body.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
             body.get("y").and_then(|v| v.as_i64()).unwrap_or(0)
+        ),
+        // Sent input is logged by length only, like typed text: it
+        // can be a prompt answer or a password.
+        "term_send" => format!(
+            "chars={}",
+            body.get("text")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        ),
+        "term_start" => format!(
+            "cwd={}",
+            body.get("cwd").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "term_read" => format!(
+            "offset={}",
+            body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "run_command" => format!(
             "cwd={} cmd={}",
@@ -738,11 +763,63 @@ fn run_tool(
     agent_dir: &std::path::Path,
     bypass: bool,
     terminal: &std::sync::Arc<Mutex<Terminal>>,
+    term_session: &std::sync::Arc<term::SessionManager>,
 ) -> Result<serde_json::Value, String> {
+    if tool.starts_with("term_") {
+        return run_term_tool(tool, body, allowlist, agent_dir, bypass, term_session);
+    }
     if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass, terminal) {
         return result;
     }
     run_gui_tool(tool, body)
+}
+
+/// Persistent terminal session tools. Mode gating (Observe, Approve,
+/// Auto dangerous patterns, Turbo) happens in the caller, exactly
+/// like run_command; cwd is allowlist-checked like run_command.
+fn run_term_tool(
+    tool: &str,
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+    bypass: bool,
+    term_session: &std::sync::Arc<term::SessionManager>,
+) -> Result<serde_json::Value, String> {
+    match tool {
+        "term_start" => {
+            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = if cwd_raw.trim().is_empty() {
+                let first = allowlist
+                    .first()
+                    .cloned()
+                    .or_else(|| files::default_allowlist().into_iter().next())
+                    .ok_or_else(|| {
+                        "bad_request: term_start needs a cwd, allowlist is empty".to_string()
+                    })?;
+                files::check_path(allowlist, agent_dir, &first, false, bypass)?
+            } else {
+                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?
+            };
+            term_session.start(&cwd)
+        }
+        "term_send" => {
+            let text = body
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "bad_request: term_send needs a text field".to_string())?;
+            let enter = body.get("enter").and_then(|v| v.as_bool()).unwrap_or(true);
+            term_session.send(text, enter)
+        }
+        "term_read" => {
+            let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let wait_ms = body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            term_session.read(offset, wait_ms)
+        }
+        "term_interrupt" => term_session.interrupt(),
+        "term_stop" => Ok(term_session.stop()),
+        "term_status" => Ok(term_session.status()),
+        _ => Err(format!("unknown tool: {tool}")),
+    }
 }
 
 #[cfg(windows)]
@@ -841,12 +918,35 @@ fn icon(name: &str) -> String {
 /// The Terminal panel body: scrollback of run_command sessions,
 /// oldest first like a real terminal. Dashboard-only, escaped.
 fn terminal_html(state: &State) -> String {
+    let live_session = state.term_session.dashboard_snapshot().map(|(cwd, running, output)| {
+        let (pill_class, pill_text) = if running {
+            ("running", "session live")
+        } else {
+            ("fail", "session exited")
+        };
+        let cursor = if running {
+            "<span class=\"term-cursor\" aria-hidden=\"true\"></span>"
+        } else {
+            ""
+        };
+        format!(
+            "<div class=\"term-session\">\
+             <div class=\"term-head\">\
+             <span class=\"term-prompt\"><span class=\"term-ps\">PS</span> \
+             <span class=\"term-cwd\">{}</span><span class=\"term-gt\">&gt;</span> \
+             <span class=\"term-cmd\">persistent session (ConPTY)</span></span>\
+             <span class=\"term-meta\"><span class=\"term-pill {pill_class}\">{pill_text}</span></span></div>\
+             <div class=\"term-out\">{}{cursor}</div></div>",
+            escape_html(&cwd),
+            escape_html(&output),
+        )
+    });
     let terminal = state.terminal.lock().unwrap();
-    if terminal.sessions.is_empty() {
+    if terminal.sessions.is_empty() && live_session.is_none() {
         return "<div class=\"term-empty\"><span class=\"term-prompt-sign\">PS&gt;</span>                 No commands yet. When Muse runs PowerShell, it streams here live,                 output and all. Kept in memory only, last 20 commands.</div>"
             .to_string();
     }
-    terminal
+    let sessions_html: String = terminal
         .sessions
         .iter()
         .map(|session| {
@@ -897,7 +997,11 @@ fn terminal_html(state: &State) -> String {
                 copy_icon = icon("copy"),
             )
         })
-        .collect()
+        .collect();
+    match live_session {
+        Some(live) => format!("{live}{sessions_html}"),
+        None => sessions_html,
+    }
 }
 
 fn dashboard_html(state: &mut State) -> String {
@@ -1128,7 +1232,8 @@ fn dashboard_html(state: &mut State) -> String {
             .collect()
     };
     let terminal_body = terminal_html(state);
-    let terminal_running = state.terminal.lock().unwrap().any_running();
+    let terminal_running =
+        state.terminal.lock().unwrap().any_running() || state.term_session.is_running();
     let terminal_html_section = format!(
         "<section class=\"panel term-panel\">         <div class=\"term-title-row\"><h2>{} Terminal</h2>         <span class=\"term-live{live_class}\" id=\"term-live\">         <span class=\"term-dot\"></span>{live_text}</span>         <form method=\"post\" action=\"/dashboard/terminal-clear\"          onsubmit=\"return clearTerminal(event,this)\">         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">         <button type=\"submit\" class=\"small\">{} Clear</button></form></div>         <div class=\"term\" id=\"terminal\">{terminal_body}</div></section>",
         icon("terminal"),
@@ -1623,6 +1728,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     state.config.mode = mode.clone();
                     if mode == "observe" {
                         state.session_approved_tools.clear();
+                        state.term_session.stop();
                     }
                     let path = state.config_path.clone();
                     let config = state.config.clone();
@@ -1631,6 +1737,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 }
             }
             "/dashboard/kill" => {
+                state.term_session.stop();
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
                 state.session_approved_tools.clear();
@@ -1731,6 +1838,8 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 state.log("dashboard", "tunnel=on", "ok");
             }
             "/dashboard/terminal-clear" => {
+                // Display clear only: the live session keeps running.
+                state.term_session.clear_display();
                 state.terminal.lock().unwrap().sessions.clear();
                 state.log("dashboard", "terminal cleared", "ok");
             }
@@ -1904,6 +2013,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     let allowlist = state.config.allowlist.clone();
                     let agent_dir = state.agent_dir.clone();
                     let terminal = state.terminal.clone();
+                    let term_session = state.term_session.clone();
                     drop(state);
                     if is_gui_tool(&tool) {
                         touch_watch(state_mutex);
@@ -1944,6 +2054,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         &agent_dir,
                         mode == "turbo",
                         &terminal,
+                        &term_session,
                     );
                     let mut state = state_mutex.lock().unwrap();
                     match result {
@@ -1968,6 +2079,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let allowlist = state.config.allowlist.clone();
                 let agent_dir = state.agent_dir.clone();
                 let terminal = state.terminal.clone();
+                let term_session = state.term_session.clone();
                 drop(state);
                 if tool == "screenshot" {
                     touch_watch(state_mutex);
@@ -2005,6 +2117,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     &agent_dir,
                     mode == "turbo",
                     &terminal,
+                    &term_session,
                 );
                 let mut state = state_mutex.lock().unwrap();
                 match result {
@@ -2132,6 +2245,7 @@ fn main() {
         tailscale_dns: None,
         tailscale_state: "checking".to_string(),
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
+        term_session: std::sync::Arc::new(term::SessionManager::new()),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -2237,6 +2351,7 @@ mod tests {
             tailscale_dns: None,
             tailscale_state: "not detected".to_string(),
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
+            term_session: std::sync::Arc::new(term::SessionManager::new()),
         }
     }
 

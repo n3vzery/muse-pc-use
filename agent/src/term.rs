@@ -1,0 +1,656 @@
+//! Persistent terminal session: one long-lived PowerShell per agent
+//! over Windows ConPTY, so cwd and environment variables survive
+//! between calls and interactive prompts can be answered, like a
+//! native harness PTY. Output is a capped in-memory ring buffer with
+//! absolute byte offsets; Muse reads only what is new. The session
+//! dies with the agent and never survives a restart. Sent input text
+//! is never logged by callers (char count only).
+//!
+//! On non-Windows (development and local tests only; the shipped
+//! binary is Windows) the same tool surface is backed by a plain
+//! pipe session running `sh`, so buffer, offset and approval logic
+//! is testable locally. ConPTY itself is exercised by the
+//! Windows-only integration test in CI.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Scrollback kept for the session. Older bytes fall off the front;
+/// reads behind the base offset report truncation honestly.
+pub const SESSION_BUFFER_CAP: usize = 1024 * 1024;
+/// One term_send call may not paste more than this.
+pub const SEND_CAP_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+pub struct OutputBuffer {
+    data: VecDeque<u8>,
+    /// Absolute offset of data[0].
+    base: u64,
+    /// Absolute offset one past the last byte ever appended.
+    total: u64,
+    cap: usize,
+    /// Reader thread saw EOF: the shell exited or was stopped.
+    eof: bool,
+}
+
+impl OutputBuffer {
+    fn new(cap: usize) -> Self {
+        OutputBuffer {
+            cap,
+            ..Default::default()
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        self.data.extend(bytes.iter().copied());
+        while self.data.len() > self.cap {
+            let drop = self.data.len() - self.cap;
+            self.data.drain(..drop);
+            self.base += drop as u64;
+        }
+    }
+
+    /// Bytes from `offset` to the end. Returns (bytes, next_offset,
+    /// truncated): truncated means offset had already fallen off the
+    /// ring, so the answer starts at the oldest byte still kept.
+    fn read(&self, offset: u64) -> (Vec<u8>, u64, bool) {
+        if offset >= self.total {
+            return (Vec::new(), self.total, false);
+        }
+        let truncated = offset < self.base;
+        let start = offset.max(self.base);
+        let skip = (start - self.base) as usize;
+        let bytes: Vec<u8> = self.data.iter().skip(skip).copied().collect();
+        (bytes, self.total, truncated)
+    }
+
+    /// Display clear: drop kept bytes, keep absolute offsets moving.
+    fn clear(&mut self) {
+        self.data.clear();
+        self.base = self.total;
+    }
+}
+
+struct Session {
+    buffer: Arc<Mutex<OutputBuffer>>,
+    backend: Option<Backend>,
+    cwd: String,
+    started: Instant,
+    pid: Option<u32>,
+}
+
+pub struct SessionManager {
+    session: Mutex<Option<Session>>,
+}
+
+impl SessionManager {
+    pub fn new() -> Self {
+        SessionManager {
+            session: Mutex::new(None),
+        }
+    }
+
+    fn running_locked(session: &Option<Session>) -> bool {
+        session
+            .as_ref()
+            .map(|s| s.backend.as_ref().map(|b| b.is_running()).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    pub fn is_running(&self) -> bool {
+        Self::running_locked(&self.session.lock().unwrap())
+    }
+
+    pub fn start(&self, cwd: &Path) -> Result<serde_json::Value, String> {
+        let mut slot = self.session.lock().unwrap();
+        if Self::running_locked(&slot) {
+            return Err(
+                "bad_request: terminal session already running, use term_stop first".to_string(),
+            );
+        }
+        let buffer = Arc::new(Mutex::new(OutputBuffer::new(SESSION_BUFFER_CAP)));
+        let (backend, pid) = Backend::spawn(cwd, buffer.clone())?;
+        *slot = Some(Session {
+            buffer,
+            backend: Some(backend),
+            cwd: cwd.to_string_lossy().to_string(),
+            started: Instant::now(),
+            pid,
+        });
+        Ok(serde_json::json!({
+            "running": true,
+            "cwd": cwd.to_string_lossy(),
+            "pid": pid,
+            "next_offset": 0,
+        }))
+    }
+
+    pub fn send(&self, text: &str, enter: bool) -> Result<serde_json::Value, String> {
+        if text.len() > SEND_CAP_BYTES {
+            return Err(format!(
+                "bad_request: term_send text over {SEND_CAP_BYTES} bytes"
+            ));
+        }
+        let mut slot = self.session.lock().unwrap();
+        let Some(session) = slot.as_mut() else {
+            return Err("bad_request: no terminal session, call term_start first".to_string());
+        };
+        let Some(backend) = session.backend.as_mut() else {
+            return Err("bad_request: terminal session stopped, call term_start".to_string());
+        };
+        if !backend.is_running() {
+            return Err("bad_request: terminal session exited, call term_start".to_string());
+        }
+        backend.write_input(text, enter)?;
+        Ok(serde_json::json!({"ok": true, "chars": text.chars().count()}))
+    }
+
+    pub fn read(&self, offset: u64, wait_ms: u64) -> Result<serde_json::Value, String> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(10_000));
+        loop {
+            let (value, has_new, running) = {
+                let slot = self.session.lock().unwrap();
+                let Some(session) = slot.as_ref() else {
+                    return Err(
+                        "bad_request: no terminal session, call term_start first".to_string()
+                    );
+                };
+                let buffer = session.buffer.lock().unwrap();
+                let (bytes, next, truncated) = buffer.read(offset);
+                let running = session
+                    .backend
+                    .as_ref()
+                    .map(|b| b.is_running())
+                    .unwrap_or(false);
+                let exit_code = session.backend.as_ref().and_then(|b| b.exit_code());
+                let value = serde_json::json!({
+                    // ANSI stripped consistently, same as the dashboard.
+                    // Offsets count raw stream bytes, so the cursor is
+                    // stable even though the text is cleaned.
+                    "output": crate::clean_terminal_text(&bytes),
+                    "next_offset": next,
+                    "base_offset": buffer.base,
+                    "truncated": truncated,
+                    "running": running,
+                    "exit_code": exit_code,
+                });
+                (value, !bytes.is_empty(), running)
+            };
+            if has_new || !running || Instant::now() >= deadline {
+                return Ok(value);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn interrupt(&self) -> Result<serde_json::Value, String> {
+        let mut slot = self.session.lock().unwrap();
+        let Some(session) = slot.as_mut() else {
+            return Err("bad_request: no terminal session".to_string());
+        };
+        let Some(backend) = session.backend.as_mut() else {
+            return Err("bad_request: terminal session stopped".to_string());
+        };
+        backend.interrupt()?;
+        Ok(serde_json::json!({"ok": true}))
+    }
+
+    pub fn stop(&self) -> serde_json::Value {
+        let mut slot = self.session.lock().unwrap();
+        if let Some(session) = slot.as_mut() {
+            if let Some(backend) = session.backend.take() {
+                backend.stop();
+            }
+        }
+        serde_json::json!({"ok": true, "running": false})
+    }
+
+    pub fn status(&self) -> serde_json::Value {
+        let slot = self.session.lock().unwrap();
+        match slot.as_ref() {
+            None => serde_json::json!({"running": false, "state": "none"}),
+            Some(session) => {
+                let running = session
+                    .backend
+                    .as_ref()
+                    .map(|b| b.is_running())
+                    .unwrap_or(false);
+                let buffer = session.buffer.lock().unwrap();
+                serde_json::json!({
+                    "running": running,
+                    "state": if running { "running" } else { "exited" },
+                    "cwd": session.cwd,
+                    "pid": session.pid,
+                    "exit_code": session.backend.as_ref().and_then(|b| b.exit_code()),
+                    "next_offset": buffer.total,
+                    "base_offset": buffer.base,
+                    "uptime_secs": session.started.elapsed().as_secs(),
+                })
+            }
+        }
+    }
+
+    /// Snapshot for the dashboard Terminal panel: (cwd, running,
+    /// cleaned output tail). Display only, never leaves localhost.
+    pub fn dashboard_snapshot(&self) -> Option<(String, bool, String)> {
+        let slot = self.session.lock().unwrap();
+        let session = slot.as_ref()?;
+        let running = session
+            .backend
+            .as_ref()
+            .map(|b| b.is_running())
+            .unwrap_or(false);
+        let buffer = session.buffer.lock().unwrap();
+        let tail_start = buffer.total.saturating_sub(64 * 1024);
+        let (bytes, _, _) = buffer.read(tail_start);
+        Some((
+            session.cwd.clone(),
+            running,
+            crate::clean_terminal_text(&bytes),
+        ))
+    }
+
+    /// Clear display scrollback without killing the session.
+    pub fn clear_display(&self) {
+        if let Some(session) = self.session.lock().unwrap().as_ref() {
+            session.buffer.lock().unwrap().clear();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Backends
+// ---------------------------------------------------------------------
+
+#[cfg(windows)]
+struct Backend {
+    hpcon: isize,
+    input_write: isize,
+    process: isize,
+}
+
+#[cfg(windows)]
+unsafe impl Send for Backend {}
+
+#[cfg(windows)]
+impl Backend {
+    fn spawn(
+        cwd: &Path,
+        buffer: Arc<Mutex<OutputBuffer>>,
+    ) -> Result<(Backend, Option<u32>), String> {
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        use windows::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD};
+        use windows::Win32::System::Pipes::CreatePipe;
+        use windows::Win32::System::Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+        };
+
+        unsafe {
+            let mut input_read = HANDLE::default();
+            let mut input_write = HANDLE::default();
+            CreatePipe(&mut input_read, &mut input_write, None, 0)
+                .map_err(|e| format!("CreatePipe input: {e}"))?;
+            let mut output_read = HANDLE::default();
+            let mut output_write = HANDLE::default();
+            CreatePipe(&mut output_read, &mut output_write, None, 0)
+                .map_err(|e| format!("CreatePipe output: {e}"))?;
+
+            let hpcon = CreatePseudoConsole(COORD { X: 120, Y: 30 }, input_read, output_write, 0)
+                .map_err(|e| format!("CreatePseudoConsole: {e}"))?;
+            // The pseudo console duplicates the pipe ends it needs.
+            let _ = CloseHandle(input_read);
+            let _ = CloseHandle(output_write);
+
+            // Attribute list carrying the pseudo console handle.
+            let mut attr_size: usize = 0;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+            let mut attr_storage = vec![0u8; attr_size];
+            let attr_list =
+                LPPROC_THREAD_ATTRIBUTE_LIST(attr_storage.as_mut_ptr() as *mut core::ffi::c_void);
+            InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size)
+                .map_err(|e| format!("InitializeProcThreadAttributeList: {e}"))?;
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                Some(hpcon.0 as *const core::ffi::c_void),
+                std::mem::size_of::<isize>(),
+                None,
+                None,
+            )
+            .map_err(|e| format!("UpdateProcThreadAttribute: {e}"))?;
+
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            startup.lpAttributeList = attr_list;
+
+            let mut cmdline: Vec<u16> = "powershell.exe -NoLogo -NoProfile"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let cwd_wide: Vec<u16> = cwd
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut process_info = PROCESS_INFORMATION::default();
+            let created = CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmdline.as_mut_ptr())),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                PCWSTR(cwd_wide.as_ptr()),
+                &startup.StartupInfo,
+                &mut process_info,
+            );
+            DeleteProcThreadAttributeList(attr_list);
+            if let Err(e) = created {
+                ClosePseudoConsole(hpcon);
+                let _ = CloseHandle(input_write);
+                let _ = CloseHandle(output_read);
+                return Err(format!("CreateProcessW powershell: {e}"));
+            }
+            let _ = CloseHandle(process_info.hThread);
+
+            // Reader thread: ConPTY output into the ring buffer.
+            let output_handle = output_read.0 as isize;
+            std::thread::spawn(move || {
+                let handle = HANDLE(output_handle as *mut core::ffi::c_void);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let mut read: u32 = 0;
+                    match ReadFile(handle, Some(&mut chunk), Some(&mut read), None) {
+                        Ok(()) if read > 0 => {
+                            buffer.lock().unwrap().append(&chunk[..read as usize]);
+                        }
+                        _ => break,
+                    }
+                }
+                buffer.lock().unwrap().eof = true;
+                let _ = CloseHandle(handle);
+            });
+
+            Ok((
+                Backend {
+                    hpcon: hpcon.0,
+                    input_write: input_write.0 as isize,
+                    process: process_info.hProcess.0 as isize,
+                },
+                Some(process_info.dwProcessId),
+            ))
+        }
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::WriteFile;
+        unsafe {
+            let handle = HANDLE(self.input_write as *mut core::ffi::c_void);
+            let mut written: u32 = 0;
+            WriteFile(handle, Some(bytes), Some(&mut written), None)
+                .map_err(|e| format!("terminal write: {e}"))
+        }
+    }
+
+    fn write_input(&mut self, text: &str, enter: bool) -> Result<(), String> {
+        self.write_raw(text.as_bytes())?;
+        if enter {
+            // ConPTY input expects carriage return for Enter.
+            self.write_raw(b"\r")?;
+        }
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> Result<(), String> {
+        // Ctrl+C as a console input byte; ConPTY turns it into the
+        // control event for the foreground command.
+        self.write_raw(&[0x03])
+    }
+
+    fn is_running(&self) -> bool {
+        self.exit_code().is_none()
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        unsafe {
+            let mut code: u32 = 0;
+            let handle = HANDLE(self.process as *mut core::ffi::c_void);
+            if GetExitCodeProcess(handle, &mut code).is_err() {
+                return Some(-1);
+            }
+            // STILL_ACTIVE is 259; a shell exiting with exactly 259
+            // would look alive, acceptable and standard.
+            if code == 259 {
+                None
+            } else {
+                Some(code as i32)
+            }
+        }
+    }
+
+    fn stop(self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Console::{ClosePseudoConsole, HPCON};
+        use windows::Win32::System::Threading::TerminateProcess;
+        unsafe {
+            let process = HANDLE(self.process as *mut core::ffi::c_void);
+            let _ = TerminateProcess(process, 1);
+            ClosePseudoConsole(HPCON(self.hpcon));
+            let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                self.input_write as *mut core::ffi::c_void,
+            ));
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct Backend {
+    child: Mutex<std::process::Child>,
+    stdin: std::process::ChildStdin,
+}
+
+#[cfg(not(windows))]
+impl Backend {
+    fn spawn(
+        cwd: &Path,
+        buffer: Arc<Mutex<OutputBuffer>>,
+    ) -> Result<(Backend, Option<u32>), String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn sh: {e}"))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let buffer = buffer.clone();
+            std::thread::spawn(move || {
+                let mut pipe = pipe;
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buffer.lock().unwrap().append(&chunk[..n]),
+                    }
+                }
+                buffer.lock().unwrap().eof = true;
+            });
+        }
+        Ok((
+            Backend {
+                child: Mutex::new(child),
+                stdin,
+            },
+            Some(pid),
+        ))
+    }
+
+    fn write_input(&mut self, text: &str, enter: bool) -> Result<(), String> {
+        use std::io::Write;
+        self.stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("terminal write: {e}"))?;
+        if enter {
+            self.stdin
+                .write_all(b"\n")
+                .map_err(|e| format!("terminal write: {e}"))?;
+        }
+        self.stdin.flush().map_err(|e| e.to_string())
+    }
+
+    fn interrupt(&mut self) -> Result<(), String> {
+        // Development backend only: SIGINT to the shell process.
+        let _ = std::process::Command::new("kill")
+            .args(["-INT", &self.child.lock().unwrap().id().to_string()])
+            .status();
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        match self.child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => status.code().or(Some(-1)),
+            _ => None,
+        }
+    }
+
+    fn stop(self) {
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_offsets_and_truncation() {
+        let mut buffer = OutputBuffer::new(8);
+        buffer.append(b"hello ");
+        let (bytes, next, truncated) = buffer.read(0);
+        assert_eq!(bytes, b"hello ");
+        assert_eq!(next, 6);
+        assert!(!truncated);
+        buffer.append(b"world!!");
+        // Cap 8: oldest bytes fell off, base moved.
+        let (bytes, next, truncated) = buffer.read(0);
+        assert!(truncated);
+        assert_eq!(next, 13);
+        assert_eq!(bytes.len(), 8);
+        let (bytes, _, truncated) = buffer.read(13);
+        assert!(bytes.is_empty());
+        assert!(!truncated);
+        buffer.clear();
+        let (bytes, next, _) = buffer.read(13);
+        assert!(bytes.is_empty());
+        assert_eq!(next, 13);
+    }
+
+    #[test]
+    fn session_persists_state_and_answers_prompt() {
+        // Runs on the dev pipe backend locally and on ConPTY in
+        // Windows CI: same assertions, shell syntax differs.
+        let manager = SessionManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        manager.start(&cwd).unwrap();
+        #[cfg(windows)]
+        {
+            manager.send("$x = 41", true).unwrap();
+            manager.send("Write-Output ($x + 1)", true).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            manager.send("x=41", true).unwrap();
+            manager.send("echo $((x + 1))", true).unwrap();
+        }
+        let mut offset = 0;
+        let mut seen = String::new();
+        for _ in 0..50 {
+            let value = manager.read(offset, 200).unwrap();
+            offset = value["next_offset"].as_u64().unwrap();
+            seen.push_str(value["output"].as_str().unwrap());
+            if seen.contains("42") {
+                break;
+            }
+        }
+        assert!(seen.contains("42"), "session output: {seen}");
+        manager.stop();
+        assert!(!manager.is_running());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_prompt_and_interrupt() {
+        let manager = SessionManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        manager.start(&cwd).unwrap();
+        // Interactive prompt answered through term_send.
+        manager
+            .send("$a = Read-Host 'answer'; Write-Output \"got:$a\"", true)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        manager.send("yes", true).unwrap();
+        let mut offset = 0;
+        let mut seen = String::new();
+        for _ in 0..50 {
+            let value = manager.read(offset, 200).unwrap();
+            offset = value["next_offset"].as_u64().unwrap();
+            seen.push_str(value["output"].as_str().unwrap());
+            if seen.contains("got:yes") {
+                break;
+            }
+        }
+        assert!(seen.contains("got:yes"), "prompt output: {seen}");
+        // Interrupt a sleep, then the shell must answer again.
+        manager.send("Start-Sleep -Seconds 30", true).unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        manager.interrupt().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        manager.send("Write-Output alive", true).unwrap();
+        let mut seen = String::new();
+        for _ in 0..50 {
+            let value = manager.read(offset, 200).unwrap();
+            offset = value["next_offset"].as_u64().unwrap();
+            seen.push_str(value["output"].as_str().unwrap());
+            if seen.contains("alive") {
+                break;
+            }
+        }
+        assert!(seen.contains("alive"), "after interrupt: {seen}");
+        manager.stop();
+    }
+}
