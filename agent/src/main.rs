@@ -1938,7 +1938,7 @@ fn dashboard_html(state: &mut State) -> String {
          <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
          <main>\
          <div id=\"pending-approvals\">{pending_cards}</div>{pairing}\
-         <div class=\"grid\">\
+         <div class=\"grid\"><div class=\"stack\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
          <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}{elevated_html}\
@@ -1950,17 +1950,16 @@ fn dashboard_html(state: &mut State) -> String {
          (.ssh, .gnupg, AppData, credential and key files, the agent \
          config) stay denied in every mode, Turbo included. The mode \
          changes only here or in config.json, never through the API.</p></details></section>\
-         <section class=\"panel\"><h2>{} Connection</h2>\
-         <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
-         </div>{terminal_html_section}\
-         <div class=\"grid\">\
-         <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
+         <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
          <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
          Turbo included: .ssh, .gnupg, AppData, credential and key files, \
-         the agent config.</p></section>\
-         <section class=\"panel\"><h2>{} Pairing key</h2>{rotate_html}\
-         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section>\
-         </div>\
+         the agent config.</p></section></div>\
+         <div class=\"stack\">\
+         <section class=\"panel\" id=\"conn-panel\"><h2>{} Connection</h2>\
+         <div id=\"tailscale-status\">{tailscale_html}</div>{tunnel_html}</section>\
+         <section class=\"panel\" id=\"pair-panel\"><h2>{} Pairing key</h2>{rotate_html}\
+         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section></div></div>\
+         {terminal_html_section}\
          <div class=\"grid\">{update_html}\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
          <div class=\"log\" id=\"recent-log\">{log_lines}</div></section></div>\
@@ -1970,8 +1969,8 @@ fn dashboard_html(state: &mut State) -> String {
         state.port,
         if state.watch_active() { "on" } else { "off" },
         icon("shield"),
-        icon("plug"),
         icon("folder"),
+        icon("plug"),
         icon("key"),
         icon("power"),
         icon("activity")
@@ -2104,7 +2103,10 @@ main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
 #pending-approvals{display:flex;flex-direction:column;gap:14px}
 #pending-approvals:empty{display:none}
 .grid{display:grid;grid-template-columns:1.08fr .92fr;gap:12px;align-items:start}
-@media (max-width:720px){.grid{grid-template-columns:1fr}}
+.stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+@media (max-width:720px){.grid{display:flex;flex-direction:column}
+.stack{display:contents}
+#mode-panel{order:1}#conn-panel{order:2}#allow-panel{order:3}#pair-panel{order:4}}
 .panel{background:var(--panel);border:1px solid var(--line);
 border-radius:var(--radius);padding:14px 16px}
 .panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
@@ -2187,7 +2189,7 @@ color:var(--muted);font-weight:600}
 .term-live.on .term-dot{background:var(--accent);animation:term-pulse 1.2s ease-in-out infinite}
 @keyframes term-pulse{50%{opacity:.35}}
 .term{background:#0c0e12;border:1px solid #23262e;border-radius:var(--radius);
-padding:14px 16px;height:360px;overflow:auto;scrollbar-width:thin;
+padding:12px 16px;max-height:360px;overflow:auto;scrollbar-width:thin;
 scrollbar-color:#3a3f4b transparent;
 font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:13px;
 line-height:1.55;color:#d6d9e0}
@@ -2222,7 +2224,7 @@ background:transparent;border-color:transparent;color:#5b6270}
 .term-note{color:#fbbf24;font-size:12px;margin-top:4px}
 .term-cursor{display:inline-block;width:8px;height:15px;vertical-align:-2px;
 background:#2dd4bf;animation:term-pulse 1s steps(2) infinite}
-@media (max-width:720px){.term{height:340px;font-size:12.5px;padding:12px}}
+@media (max-width:720px){.term{max-height:300px;font-size:12.5px;padding:12px}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
 button:active{transform:none}}
 "#;
