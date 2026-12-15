@@ -59,8 +59,20 @@ struct State {
     auth_locked_until: Option<Instant>,
     recent_log: Vec<String>,
     pending: Vec<PendingApproval>,
+    /// Latest captured frame for fast screenshot answers. Internal only,
+    /// there is deliberately no streaming endpoint.
+    frame_buffer: Option<Frame>,
+    watch_until: Option<Instant>,
+    watch_running: bool,
     session_approved_tools: std::collections::HashSet<String>,
     next_approval_id: u64,
+}
+
+struct Frame {
+    captured_at: Instant,
+    png_base64: String,
+    screen: serde_json::Value,
+    cursor: (i32, i32),
 }
 
 struct PendingApproval {
@@ -183,6 +195,10 @@ impl State {
         self.config.mode.clone()
     }
 
+    fn watch_active(&self) -> bool {
+        self.watch_until.map(|t| Instant::now() < t).unwrap_or(false)
+    }
+
     fn log(&mut self, tool: &str, params: &str, result: &str) {
         let line = format!("{} {} {} {}", timestamp(), tool, params, result);
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -303,6 +319,13 @@ struct KeyParams {
 }
 
 /// Read tools never wait for approval. Mutating tools follow the mode.
+fn is_gui_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "screenshot" | "click" | "type_text" | "key" | "move_mouse" | "scroll"
+    )
+}
+
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
@@ -635,6 +658,8 @@ fn dashboard_html(state: &mut State) -> String {
          <p>Agent version {VERSION}, listening on 127.0.0.1:{}, \
          mode <strong>{}</strong>.</p>\
          {pairing}{pending_cards}\
+         <p>Screen watch: {} (internal frame buffer, no streaming; turns on \
+         with GUI activity, stops after 60 seconds idle).</p>\
          <h2>Mode</h2><p>{mode_buttons}</p><p>{turbo_buttons}</p>{turbo_note}\
          <p>Observe is read only. Approve asks you before every mutating \
          call. Auto runs mutating calls inside the allowlist, but delete \
@@ -647,7 +672,9 @@ fn dashboard_html(state: &mut State) -> String {
          config directory.</p>\
          <h2>Recent actions</h2><div class=\"log\">{log_lines}</div>\
          </body></html>",
-        state.port, mode
+        state.port,
+        mode,
+        if state.watch_active() { "on" } else { "off" }
     )
 }
 
@@ -711,7 +738,59 @@ fn form_value(form: &str, name: &str) -> Option<String> {
     })
 }
 
-fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
+#[cfg(windows)]
+fn capture_frame() -> Result<Frame, String> {
+    let (png, screen) = win::screenshot_png()?;
+    Ok(Frame {
+        captured_at: Instant::now(),
+        png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+        screen: serde_json::to_value(screen).unwrap_or(serde_json::Value::Null),
+        cursor: win::cursor_pos(),
+    })
+}
+
+#[cfg(not(windows))]
+fn capture_frame() -> Result<Frame, String> {
+    Err("muse-host-agent runs on Windows only".to_string())
+}
+
+/// GUI activity turns screen watch on by itself. A background thread keeps
+/// the latest frame fresh at a few frames per second and stops after
+/// 60 seconds without GUI calls. No manual toggle, no streaming.
+fn touch_watch(state_mutex: &std::sync::Arc<Mutex<State>>) {
+    let spawn = {
+        let mut state = state_mutex.lock().unwrap();
+        state.watch_until = Some(Instant::now() + Duration::from_secs(60));
+        if state.watch_running {
+            false
+        } else {
+            state.watch_running = true;
+            true
+        }
+    };
+    if spawn {
+        let state_mutex = state_mutex.clone();
+        std::thread::spawn(move || loop {
+            {
+                let state = state_mutex.lock().unwrap();
+                if !state.watch_active() {
+                    drop(state);
+                    let mut state = state_mutex.lock().unwrap();
+                    state.watch_running = false;
+                    state.frame_buffer = None;
+                    break;
+                }
+            }
+            if let Ok(frame) = capture_frame() {
+                let mut state = state_mutex.lock().unwrap();
+                state.frame_buffer = Some(frame);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+    }
+}
+
+fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
@@ -971,7 +1050,39 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
                     let allowlist = state.config.allowlist.clone();
                     let agent_dir = state.agent_dir.clone();
                     drop(state);
-                    let result = run_tool(&tool, &body, &allowlist, &agent_dir);
+                    if is_gui_tool(&tool) {
+                        touch_watch(state_mutex);
+                    }
+                    if tool == "screenshot" {
+                    touch_watch(state_mutex);
+                    // Answer from the frame buffer when it is fresh.
+                    let fresh = {
+                        let state = state_mutex.lock().unwrap();
+                        state.frame_buffer.as_ref().and_then(|frame| {
+                            if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                                Some(serde_json::json!({
+                                    "format": "png",
+                                    "image_base64": frame.png_base64,
+                                    "screen": frame.screen,
+                                    "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
+                                    "from_buffer": true,
+                                }))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(value) = fresh {
+                        let mut state = state_mutex.lock().unwrap();
+                        state.log(&tool, &summary, "ok buffer");
+                        let _ = request.respond(json_response(200, value.to_string()));
+                        return;
+                    }
+                }
+                if is_gui_tool(&tool) {
+                    touch_watch(state_mutex);
+                }
+                let result = run_tool(&tool, &body, &allowlist, &agent_dir);
                     let mut state = state_mutex.lock().unwrap();
                     match result {
                         Ok(value) => {
@@ -994,6 +1105,35 @@ fn handle(state_mutex: &Mutex<State>, mut request: tiny_http::Request) {
                 let allowlist = state.config.allowlist.clone();
                 let agent_dir = state.agent_dir.clone();
                 drop(state);
+                if tool == "screenshot" {
+                    touch_watch(state_mutex);
+                    // Answer from the frame buffer when it is fresh.
+                    let fresh = {
+                        let state = state_mutex.lock().unwrap();
+                        state.frame_buffer.as_ref().and_then(|frame| {
+                            if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                                Some(serde_json::json!({
+                                    "format": "png",
+                                    "image_base64": frame.png_base64,
+                                    "screen": frame.screen,
+                                    "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
+                                    "from_buffer": true,
+                                }))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(value) = fresh {
+                        let mut state = state_mutex.lock().unwrap();
+                        state.log(&tool, &summary, "ok buffer");
+                        let _ = request.respond(json_response(200, value.to_string()));
+                        return;
+                    }
+                }
+                if is_gui_tool(&tool) {
+                    touch_watch(state_mutex);
+                }
                 let result = run_tool(&tool, &body, &allowlist, &agent_dir);
                 let mut state = state_mutex.lock().unwrap();
                 match result {
@@ -1060,6 +1200,9 @@ fn main() {
         auth_locked_until: None,
         recent_log: Vec::new(),
         pending: Vec::new(),
+        frame_buffer: None,
+        watch_until: None,
+        watch_running: false,
         session_approved_tools: std::collections::HashSet::new(),
         next_approval_id: 1,
     }));

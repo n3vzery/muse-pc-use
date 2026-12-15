@@ -30,7 +30,7 @@ What one command cannot do for you:
 
 ## Status
 
-Prototype v0.1.0. What works in the agent today:
+Prototype v0.1.1. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -49,6 +49,9 @@ Prototype v0.1.0. What works in the agent today:
   `.gnupg`, `AppData`, browser credential files, key files and the agent
   config directory. Paths are canonicalized, so `..`, symlink, 8.3-name
   and alternate-data-stream escapes are rejected;
+- internal screen frame buffer: watch turns on by itself with GUI
+  activity, keeps the latest frame fresh for fast screenshots and stops
+  after 60 seconds idle. No live view or streaming endpoint, by design;
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`.
