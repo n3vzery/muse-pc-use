@@ -57,6 +57,8 @@ browser. Tailscale Serve is the working transport, verified live.
 - [x] v0.2.3 Turbo is bypass permissions: no approvals and no
       allowlist confinement, whole disk reachable, hard deny on
       sensitive paths stays in every mode
+- [x] v0.2.4 MUSE.md: setup instructions for other Muse agents,
+      linked from the README
 
 Exit criterion met: Muse in the cloud reads and writes a file and
 takes a screenshot on the PC, with Approve mode asking first.
