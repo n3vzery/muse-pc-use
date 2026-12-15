@@ -12,6 +12,7 @@
 #[cfg(windows)]
 mod win;
 mod files;
+mod tunnel;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,51 @@ struct Config {
     /// Whether the first-launch autostart question was answered.
     #[serde(default)]
     autostart_asked: bool,
+    /// Cloudflare Quick Tunnel on or off, dashboard toggle, on by default.
+    #[serde(default = "default_true")]
+    tunnel_enabled: bool,
+    /// Named crypto choices in one place, so the next migration is a
+    /// config change, not a hunt through the code. See SPEC.md.
+    #[serde(default)]
+    crypto: CryptoConfig,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct CryptoConfig {
+    /// Pairing key hash. SHA-256 of a 256-bit random key.
+    #[serde(default = "default_key_hash_alg")]
+    key_hash_alg: String,
+    /// Payload encryption for the planned own relay. AES-256-GCM with a
+    /// 256-bit key stays post-quantum safe (Grover only halves it).
+    #[serde(default = "default_payload_alg")]
+    payload_alg: String,
+    /// Key exchange for the planned own relay pairing: hybrid classical
+    /// plus ML-KEM (FIPS 203), as in TLS group X25519MLKEM768.
+    #[serde(default = "default_kex_alg")]
+    kex_alg: String,
+}
+
+impl Default for CryptoConfig {
+    fn default() -> Self {
+        CryptoConfig {
+            key_hash_alg: default_key_hash_alg(),
+            payload_alg: default_payload_alg(),
+            kex_alg: default_kex_alg(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_key_hash_alg() -> String {
+    "sha-256".to_string()
+}
+fn default_payload_alg() -> String {
+    "aes-256-gcm".to_string()
+}
+fn default_kex_alg() -> String {
+    "x25519mlkem768".to_string()
 }
 
 struct State {
@@ -69,6 +115,10 @@ struct State {
     watch_running: bool,
     session_approved_tools: std::collections::HashSet<String>,
     next_approval_id: u64,
+    /// Current quick tunnel URL, None while starting, off or restarting.
+    tunnel_url: Option<String>,
+    tunnel_status: String,
+    tunnel_child: std::sync::Arc<Mutex<Option<std::process::Child>>>,
 }
 
 struct Frame {
@@ -102,7 +152,7 @@ fn config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -159,6 +209,8 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
+        tunnel_enabled: true,
+        crypto: CryptoConfig::default(),
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -255,6 +307,20 @@ fn header_value<'a>(request: &'a tiny_http::Request, name: &str) -> Option<&'a s
 /// Check the bearer key. Returns Err(status, body) on failure and applies
 /// rate limiting after repeated failures.
 fn check_auth(state: &mut State, request: &tiny_http::Request) -> Result<(), (u16, String)> {
+    let presented = header_value(request, "authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let presented_hash = sha256_hex(presented);
+    // The correct key always passes, even during a lockout: the tunnel
+    // address is public, and a stranger spamming bad keys must not be
+    // able to lock the real Muse out.
+    if !presented.is_empty()
+        && constant_time_eq(presented_hash.as_bytes(), state.config.key_hash.as_bytes())
+    {
+        state.auth_failures = 0;
+        state.auth_locked_until = None;
+        return Ok(());
+    }
     if let Some(until) = state.auth_locked_until {
         if Instant::now() < until {
             return Err((
@@ -264,16 +330,6 @@ fn check_auth(state: &mut State, request: &tiny_http::Request) -> Result<(), (u1
         }
         state.auth_locked_until = None;
         state.auth_failures = 0;
-    }
-    let presented = header_value(request, "authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let presented_hash = sha256_hex(presented);
-    if !presented.is_empty()
-        && constant_time_eq(presented_hash.as_bytes(), state.config.key_hash.as_bytes())
-    {
-        state.auth_failures = 0;
-        return Ok(());
     }
     state.auth_failures += 1;
     if state.auth_failures >= AUTH_FAIL_LIMIT {
@@ -560,7 +616,8 @@ fn dashboard_html(state: &mut State) -> String {
              <p>Copy it into the Muse custom connector card. It is not stored \
              on disk, only its hash is. If you lose it, delete config.json and \
              restart the agent to generate a new one.</p>\
-             <code>{key}</code>\
+             <code id=\"pairing-key\">{key}</code>\
+             <button type=\"button\" onclick=\"copyText('pairing-key')\">Copy key</button>\
              <form method=\"post\" action=\"/dashboard/dismiss-key\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
              <button type=\"submit\">I saved it, hide</button></form></section>",
@@ -689,6 +746,30 @@ fn dashboard_html(state: &mut State) -> String {
          <button type=\"submit\">add folder</button></form>",
         state.csrf_token
     );
+    let tunnel_html = {
+        let url_part = match &state.tunnel_url {
+            Some(url) => format!(
+                "<code id=\"tunnel-url\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('tunnel-url')\">Copy URL</button>",
+                escape_html(url)
+            ),
+            None => String::new(),
+        };
+        let enabled = state.config.tunnel_enabled;
+        format!(
+            "<p>Tunnel is <strong>{}</strong>. It exposes only the /v1/ API, \
+             never this dashboard. The URL changes every time the tunnel \
+             restarts. Give the URL and the pairing key to Muse through \
+             the custom connector card, never in chat.</p>{url_part}\
+             <form method=\"post\" action=\"/dashboard/tunnel\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form>",
+            escape_html(&state.tunnel_status),
+            state.csrf_token,
+            if enabled { "0" } else { "1" },
+            if enabled { "Turn tunnel off" } else { "Turn tunnel on" }
+        )
+    };
     let log_lines: String = state
         .recent_log
         .iter()
@@ -717,12 +798,15 @@ fn dashboard_html(state: &mut State) -> String {
          and dangerous shell commands still ask. Turbo never asks. \
          Sensitive paths stay denied in every mode. The mode can only be \
          changed here or in config.json, never through the API.</p>\
+         <h2>Connection (Cloudflare Quick Tunnel)</h2>{tunnel_html}\
          <h2>Autostart</h2>{autostart_html}\
          <h2>Allowlist folders</h2>{allowlist_html}\
          <p>Always denied, even inside the allowlist: .ssh, .gnupg, \
          AppData, browser credential files, key files and the agent \
          config directory.</p>\
          <h2>Recent actions</h2><div class=\"log\">{log_lines}</div>\
+         <script>function copyText(id){{var t=document.getElementById(id).textContent;\
+         if(navigator.clipboard){{navigator.clipboard.writeText(t);}}}}</script>\
          </body></html>",
         state.port,
         mode,
@@ -842,6 +926,29 @@ fn touch_watch(state_mutex: &std::sync::Arc<Mutex<State>>) {
     }
 }
 
+/// True when the request arrived through the tunnel (or any proxy):
+/// non-local Host, or Cloudflare forwarding headers. Such requests may
+/// only reach /v1/*, the dashboard stays localhost-only even though
+/// cloudflared proxies to the same port.
+fn via_tunnel(request: &tiny_http::Request, port: u16) -> bool {
+    if header_value(request, "cf-connecting-ip").is_some()
+        || header_value(request, "cf-ray").is_some()
+        || header_value(request, "x-forwarded-for").is_some()
+    {
+        return true;
+    }
+    match header_value(request, "host") {
+        Some(host) => {
+            let host = host.to_lowercase();
+            host != format!("127.0.0.1:{port}")
+                && host != format!("localhost:{port}")
+                && host != "127.0.0.1"
+                && host != "localhost"
+        }
+        None => false,
+    }
+}
+
 fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
@@ -855,7 +962,19 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
             .read_to_string(&mut body_text);
     }
 
-    // Dashboard, local browser only by bind address.
+    // Tunnel requests may only reach the API, never the dashboard.
+    {
+        let port = state_mutex.lock().unwrap().port;
+        if via_tunnel(&request, port) && !path.starts_with("/v1/") {
+            let _ = request.respond(json_response(
+                404,
+                error_json("not_found", "no such route", false),
+            ));
+            return;
+        }
+    }
+
+    // Dashboard, local browser only by bind address and the guard above.
     if method == tiny_http::Method::Get && path == "/" {
         let mut state = state_mutex.lock().unwrap();
         let header =
@@ -974,6 +1093,33 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     state.log("dashboard", &format!("allowlist-remove {folder}"), "ok");
                 }
             }
+            "/dashboard/tunnel" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                state.config.tunnel_enabled = enabled;
+                if !enabled {
+                    state.tunnel_url = None;
+                    state.tunnel_status = "off".to_string();
+                    let child_slot = state.tunnel_child.clone();
+                    let path = state.config_path.clone();
+                    let config = state.config.clone();
+                    let _ = save_config(&path, &config);
+                    state.log("dashboard", "tunnel=off", "ok");
+                    drop(state);
+                    tunnel::stop(&child_slot);
+                    let header =
+                        tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap();
+                    let _ = request.respond(
+                        tiny_http::Response::from_string("")
+                            .with_status_code(303)
+                            .with_header(header),
+                    );
+                    return;
+                }
+                let path = state.config_path.clone();
+                let config = state.config.clone();
+                let _ = save_config(&path, &config);
+                state.log("dashboard", "tunnel=on", "ok");
+            }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
             }
@@ -1008,6 +1154,8 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 "version": VERSION,
                 "pc_name": pc,
                 "mode": mode,
+                "tunnel_enabled": state.config.tunnel_enabled,
+                "tunnel_url": state.tunnel_url,
             });
             let _ = request.respond(json_response(200, body.to_string()));
             return;
@@ -1285,10 +1433,14 @@ fn main() {
         watch_running: false,
         session_approved_tools: std::collections::HashSet::new(),
         next_approval_id: 1,
+        tunnel_url: None,
+        tunnel_status: "starting".to_string(),
+        tunnel_child: std::sync::Arc::new(Mutex::new(None)),
     }));
 
-    // Loopback only. Remote access arrives through Tailscale Serve, which
-    // proxies to this address from the same machine.
+    // Loopback only. Remote access arrives through the Cloudflare Quick
+    // Tunnel, which proxies to this address from the same machine, and
+    // the host guard keeps tunnel traffic on /v1/* only.
     let server = match tiny_http::Server::http(("127.0.0.1", port)) {
         Ok(s) => s,
         Err(e) => {
@@ -1299,6 +1451,10 @@ fn main() {
     let server = std::sync::Arc::new(server);
     println!("muse-host-agent {VERSION} on http://127.0.0.1:{port}/ (dashboard)");
     println!("API needs Authorization: Bearer <pairing key>");
+    {
+        let state = state.clone();
+        std::thread::spawn(move || tunnel::supervise(state));
+    }
 
     for request in server.incoming_requests() {
         let state = state.clone();

@@ -57,16 +57,11 @@ try {
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Tailscale is the transport. The agent is reachable only inside the tailnet.
-$tailscale = Get-Command tailscale -ErrorAction SilentlyContinue
-if (-not $tailscale) {
-    Write-Host 'Tailscale not found. Install it from https://tailscale.com/download and sign in, then run this installer again.' -ForegroundColor Yellow
-} else {
-    Write-Host 'Tailscale found.'
-}
-
-# 5. Start the agent and open the local dashboard for pairing.
+# 4. Start the agent. It downloads cloudflared (pinned version, SHA-256
+# verified) and opens a Cloudflare Quick Tunnel by itself. No accounts.
 Start-Process $targetExe
 Start-Sleep -Seconds 2
-Write-Host 'Agent started. Open the dashboard from the tray icon to pair with Muse.' -ForegroundColor Green
-Write-Host 'Next steps only you can do: approve the Muse device in your tailnet, paste the pairing key into the Muse connector card.'
+Write-Host 'Agent started. Opening the local dashboard for pairing.' -ForegroundColor Green
+Start-Process 'http://127.0.0.1:8765/'
+Write-Host 'In the dashboard: copy the tunnel URL and the pairing key into the Muse custom connector card. Never paste the key in chat.'
+Write-Host 'The tunnel URL changes when the agent or tunnel restarts.'

@@ -541,3 +541,47 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         result
     }
 }
+
+/// Put a child process in a job object that kills it when this process
+/// exits, so cloudflared never outlives the agent. The job handle is
+/// deliberately leaked: closing it early would kill the child, and the
+/// OS closes it when the agent process ends, which is the point.
+pub fn assign_kill_on_close(pid: u32) {
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = match CreateJobObjectW(None, None) {
+            Ok(job) => job,
+            Err(_) => return,
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            // AssignProcessToJobObject needs PROCESS_SET_QUOTA and
+            // PROCESS_TERMINATE; query-limited may be refused, so retry
+            // with full access for our own child.
+            if AssignProcessToJobObject(job, process).is_err() {
+                let _ = CloseHandle(process);
+                if let Ok(process) =
+                    OpenProcess(windows::Win32::System::Threading::PROCESS_ALL_ACCESS, false, pid)
+                {
+                    let _ = AssignProcessToJobObject(job, process);
+                    let _ = CloseHandle(process);
+                }
+            } else {
+                let _ = CloseHandle(process);
+            }
+        }
+        // The job handle is deliberately never closed, see doc comment.
+        let _ = job;
+    }
+}
