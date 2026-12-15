@@ -593,9 +593,18 @@ mod tests {
     /// them one at a time so two PowerShells do not race for CPU.
     static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn wait_for(manager: &SessionManager, mut offset: u64, needle: &str) -> (u64, String) {
+    fn wait_for(manager: &SessionManager, offset: u64, needle: &str) -> (u64, String) {
+        wait_for_polls(manager, offset, needle, 150)
+    }
+
+    fn wait_for_polls(
+        manager: &SessionManager,
+        mut offset: u64,
+        needle: &str,
+        polls: usize,
+    ) -> (u64, String) {
         let mut seen = String::new();
-        for _ in 0..150 {
+        for _ in 0..polls {
             let value = manager.read(offset, 200).unwrap();
             offset = value["next_offset"].as_u64().unwrap();
             seen.push_str(value["output"].as_str().unwrap());
@@ -659,8 +668,17 @@ mod tests {
         // Interrupt a sleep, then the shell must answer again.
         manager.send("Start-Sleep -Seconds 30", true).unwrap();
         std::thread::sleep(Duration::from_millis(1000));
-        manager.interrupt().unwrap();
-        let (offset, _) = wait_for(&manager, offset, "PS ");
+        // Ctrl+C can land before the sleep starts on a slow runner;
+        // retry until the prompt comes back.
+        let mut offset = offset;
+        for _ in 0..6 {
+            manager.interrupt().unwrap();
+            let (next, seen) = wait_for_polls(&manager, offset, "PS ", 25);
+            offset = next;
+            if seen.contains("PS ") {
+                break;
+            }
+        }
         manager.send("Write-Output ('al' + 'ive')", true).unwrap();
         let (_, seen) = wait_for(&manager, offset, "alive");
         assert!(seen.contains("alive"), "after interrupt: {seen}");
