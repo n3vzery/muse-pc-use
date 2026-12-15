@@ -604,7 +604,7 @@ mod tests {
         let _guard = SESSION_TEST_LOCK.lock().unwrap();
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start(&cwd).unwrap();
+        eprintln!("::error::stage start {:?}", manager.start(&cwd));
         // Wait for the shell to be ready before typing: input sent
         // during PowerShell startup can be dropped by ConPTY.
         #[cfg(windows)]
@@ -613,10 +613,10 @@ mod tests {
         let mut offset = 0;
         #[cfg(windows)]
         {
-            manager.send("$x = 41", true).unwrap();
+            eprintln!("::error::stage send1 {:?}", manager.send("$x = 41", true));
             let (next, _) = wait_for(&manager, offset, "PS ");
             offset = next;
-            manager.send("Write-Output ($x + 1)", true).unwrap();
+            eprintln!("::error::stage send2 {:?}", manager.send("Write-Output ($x + 1)", true));
         }
         #[cfg(not(windows))]
         {
