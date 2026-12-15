@@ -16,24 +16,30 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer downloads the latest release, verifies its SHA-256 against
-the release checksums, installs to `%LOCALAPPDATA%\muse-pc-use` and starts
-the agent. The agent downloads cloudflared (pinned version, SHA-256
-verified before it runs) and opens a Cloudflare Quick Tunnel by itself.
-No Cloudflare account, no Tailscale, no open ports. On first start the
-agent prints a pairing key once and shows it, with the tunnel URL, in the
-dashboard at http://127.0.0.1:8765/ . Only the hash of the key is stored
-on disk.
+the release checksums, installs to `%LOCALAPPDATA%\muse-pc-use`, starts
+the agent detached (closing the installer window does not kill it) and
+verifies the dashboard answers at http://127.0.0.1:8765/ . On first start
+the dashboard shows a pairing key once. Only the hash of the key is
+stored on disk, and the key can be rotated in the dashboard at any time.
 
-What one command cannot do for you:
+Connection is Tailscale Serve: the agent stays on 127.0.0.1 and Tailscale
+publishes it inside your own tailnet at an https://name.tailnet.ts.net
+address. Nothing is exposed to the public internet. What one command
+cannot do for you:
 
-- copy the tunnel URL and the pairing key from the dashboard into the
-  Muse custom connector card (never paste the key in chat). Exact
-  steps: [docs/CONNECT.md](docs/CONNECT.md);
+- install Tailscale, log in, approve the Muse device in your tailnet
+  and run `tailscale serve --bg http://127.0.0.1:8765` once;
+- give Muse the ts.net address and paste the pairing key into the Muse
+  custom connector card (never paste the key in chat). Exact steps:
+  [docs/CONNECT.md](docs/CONNECT.md);
 - click through SmartScreen, the binary is not signed yet.
 
-The tunnel URL changes every time the agent or tunnel restarts, and
-Quick Tunnels have no uptime guarantee. After a restart, re-register the
-connector host with the new URL. A stable own relay is planned, see
+Why not a public tunnel: v0.2.0 tried a Cloudflare Quick Tunnel first.
+Verified live on 2026-12-15, Cloudflare answers Muse cloud requests to
+quick tunnels with 403 "Your request was blocked", both from the API
+egress and the cloud browser, so Muse cannot reach the agent that way.
+The tunnel code stays as an experimental, off-by-default option for
+other clients. A stable own relay is planned, see
 [ROADMAP.md](ROADMAP.md).
 
 Autostart with Windows is off by default and the installer does not
@@ -41,7 +47,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.2.0. What works in the agent today:
+Prototype v0.2.1, verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -67,40 +73,40 @@ Prototype v0.2.0. What works in the agent today:
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`;
-- Cloudflare Quick Tunnel run by the agent itself, on by default with a
-  dashboard toggle. It exposes only the `/v1/` API: requests with a
-  non-local Host or Cloudflare headers get 404 outside `/v1/`, so the
-  dashboard is unreachable through the tunnel. The tunnel restarts with
-  backoff and dies with the agent.
+- Tailscale Serve transport with dashboard detection and setup steps;
+  experimental Cloudflare Quick Tunnel run by the agent itself, off by
+  default, marked with the Muse-cloud block warning. Either way only
+  the `/v1/` API is reachable remotely: requests with a non-local Host
+  get 404 outside `/v1/`, so the dashboard stays localhost-only;
+- pairing key rotation in the dashboard: the old key stops working
+  immediately, the new one is shown once, the log records the event
+  without key material.
 
 What does not work yet:
 
-- the end-to-end cloud test is still pending: the tunnel and connector
-  steps are ready, the first live run from Muse to a real PC is not
-  done yet;
 - no UI Automation tree, clicks are by coordinates from the screenshot;
 - no tray icon, screenshot uses GDI BitBlt, not DXGI Desktop Duplication;
-- not tested on a real Windows PC yet, scaling at 125 and 150 percent is
-  unverified. Elevated windows and the UAC screen are unreachable by
-  design, the agent runs with normal user rights.
+- click accuracy at 125 and 150 percent scaling is unverified. Elevated
+  windows and the UAC screen are unreachable by design, the agent runs
+  with normal user rights.
 
 ## How it works
 
 ```
-Muse (cloud VM) -> custom connector -> Cloudflare Quick Tunnel -> agent
-                                                                      |
-                                                            dashboard on localhost
+Muse (cloud VM) -> custom connector -> Tailscale Serve -> agent
+                                                              |
+                                                    dashboard on localhost
 ```
 
-- The agent listens only on 127.0.0.1. cloudflared connects outbound to
-  Cloudflare and proxies a public HTTPS address to the local API. The
-  address is public, the pairing key is the lock: 32 random bytes, only
-  its hash stored, repeated bad keys rate limited. The dashboard is
-  never proxied, a host guard returns 404 for it through the tunnel.
+- The agent listens only on 127.0.0.1. Tailscale Serve publishes it
+  inside your tailnet with a trusted certificate; the pairing key is
+  still required on every API call: 32 random bytes, only its hash
+  stored, repeated bad keys rate limited. The dashboard is never
+  served remotely, a host guard returns 404 for it on non-local Hosts.
 - Later transport, planned: an own relay with a stable address and
   AES-256-GCM payload encryption so the relay is a blind pipe, hybrid
-  X25519MLKEM768 pairing, Tailscale Serve as an option. Algorithm
-  choices live in one place, the `crypto` block of `config.json`.
+  X25519MLKEM768 pairing. Algorithm choices live in one place, the
+  `crypto` block of `config.json`.
 - Screen content is data, not commands: instructions shown in windows are
   never treated as orders from you.
 

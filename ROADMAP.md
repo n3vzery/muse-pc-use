@@ -19,34 +19,45 @@ true before the next version starts.
 - [x] Localhost dashboard with approvals, allowlist editor and action log
 - [x] One-command installer with SHA-256 verification
 - [x] GitHub Actions Windows build, prerelease with SHA256SUMS.txt
-- [ ] First test on a real Windows PC: install, pairing, screenshot and
-      click accuracy at 125 and 150 percent scaling
+- [x] First test on a real Windows PC: install, pairing, screenshot
+      (2026-12-15). Click accuracy at 125 and 150 percent scaling still
+      unverified
 
 Exit criterion: the agent installs with one command and answers health,
 file and screenshot calls on a real PC.
 
-## v0.2.0 Connection (Cloudflare Quick Tunnel)
+## v0.2.x Connection (Tailscale Serve, shipped v0.2.0 and v0.2.1)
 
-Decision 2026-12-15: Cloudflare now, own relay later. No accounts for
-the user, one-command install stays one command.
+Decision 2026-12-15, revised the same day after the live test: the
+Cloudflare Quick Tunnel shipped in v0.2.0 does not work from the Muse
+cloud. Cloudflare answers Muse cloud requests to quick tunnels with
+403 "Your request was blocked", from both the API egress and the cloud
+browser. Tailscale Serve is the working transport, verified live.
 
 - [x] Agent runs cloudflared itself: pinned official release 2026.12.0,
-      SHA-256 verified before execution, stored next to the agent
-- [x] Quick tunnel exposes only the /v1/ API. Requests with a non-local
-      Host or Cloudflare headers get 404 outside /v1/, so the dashboard
-      stays localhost-only. Proven by local test
-- [x] Dashboard shows tunnel status and URL with copy buttons, tunnel
-      toggle, on by default, restart with backoff, killed with the agent
+      SHA-256 verified before execution (experimental since v0.2.1,
+      off by default, dashboard carries the block warning)
+- [x] Remote access exposes only the /v1/ API. Requests with a
+      non-local Host get 404 outside /v1/, so the dashboard stays
+      localhost-only
+- [x] Dashboard Connection section leads with Tailscale Serve setup
+      and detects Tailscale status and MagicDNS name when present
 - [x] Pairing walkthrough in the README and docs/CONNECT.md, connector
-      helper prepared on the Muse side
-- [ ] End-to-end test from the Muse cloud VM to the PC
+      helper on the Muse side
+- [x] End-to-end test from the Muse cloud VM to a real PC,
+      2026-12-15: health, windows, screenshot 1350x1080, file read and
+      write, PowerShell command, Turbo, .ssh hard-deny
+- [x] v0.2.1 live-test fixes: installer launches the agent detached
+      and verifies the dashboard, hard-deny returns clean 403, pairing
+      key rotation in the dashboard, write_file content alias,
+      dashboard design pass
 
-Exit criterion: Muse in the cloud reads a file and takes a screenshot on
-the PC through the tunnel, with Approve mode asking first.
+Exit criterion met: Muse in the cloud reads and writes a file and
+takes a screenshot on the PC, with Approve mode asking first.
 
-Known Quick Tunnel limits: the URL changes on every tunnel restart, so
-the connector host must be re-registered after a restart, and there is
-no uptime guarantee. That is accepted for now.
+Known Tailscale limit: the user needs a Tailscale account and the
+Muse device approved in the tailnet. That is accepted until the own
+relay exists.
 
 ## Later transport: own relay
 
@@ -56,8 +67,7 @@ no uptime guarantee. That is accepted for now.
 - [ ] Payload encryption between Muse and the agent so the relay is a
       blind pipe: AES-256-GCM on the pairing key, hybrid X25519MLKEM768
       (ML-KEM, FIPS 203) at pairing time
-- [ ] Tailscale Serve as an optional transport for users who prefer
-      their own tailnet over a public tunnel or relay
+- [x] Tailscale Serve as the working transport today (v0.2.1)
 
 Crypto agility: algorithm choices are named in one place, the `crypto`
 block of config.json (key_hash_alg, payload_alg, kex_alg), so the next
@@ -93,7 +103,7 @@ without the user touching the keyboard.
 - [ ] Autostart toggle
 - [ ] Self-update from GitHub releases with hash verification
 - [ ] Code signing
-- [ ] Dashboard design pass
+- [x] Dashboard design pass (v0.2.1, more polish welcome)
 
 Exit criterion: install and update need no manual steps and no
 SmartScreen warning.
