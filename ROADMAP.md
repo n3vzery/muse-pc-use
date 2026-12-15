@@ -243,37 +243,47 @@ updates with persistent Turbo. No SmartScreen warning is NOT met:
 that waits on SignPath acceptance or a paid certificate, and this
 roadmap will not pretend otherwise.
 
-## v0.7.0 Own relay
+## v0.7.0 MCP adapter (shipped)
 
-Until then Tailscale Serve is the transport, and the user needs a
-Tailscale account with the Muse device approved in the tailnet.
+The own relay planned here needs a public server to host it, and
+there is none, so v0.7.0 is the MCP adapter instead. The relay
+moved to later ideas as a self-host design (issue #5); Tailscale
+Serve stays the working transport.
 
-- [ ] Own relay server: agent holds an outbound WebSocket to the relay,
-      Muse calls the relay over HTTPS, stable address, no third-party
-      tunnel account
-- [ ] Payload encryption between Muse and the agent so the relay is a
-      blind pipe: AES-256-GCM on the pairing key, hybrid X25519MLKEM768
-      (ML-KEM, FIPS 203) at pairing time
-- [x] Tailscale Serve as the working transport today (v0.2.1)
+- [x] MCP Streamable HTTP endpoint `/mcp` inside the same agent:
+      initialize and server/discover, tools/list with JSON schemas
+      for every tool plus health, tools/call, notifications
+      acknowledged with 202, GET refused with 405 (stateless, no
+      server stream)
+- [x] Same pairing key, modes, allowlist, hard deny and dashboard
+      approvals as REST, through one shared tool execution path
+- [x] Origin validation against DNS rebinding, loopback bind
+      unchanged, remote traffic limited to /v1/* and /mcp by the
+      host guard, dashboard stays localhost-only
+- [x] Screenshots as MCP image content, Claude Code and Cursor
+      config examples in the README
 
-Crypto agility: algorithm choices are named in one place, the `crypto`
-block of config.json (key_hash_alg, payload_alg, kex_alg), so the next
-migration is a config change. pqc-anything scan 2026-12-15: no
-quantum-vulnerable crypto in the agent, only false positives from the
-deny-list filenames id_rsa and id_ed25519.
+Exit criterion: a second client besides Muse drives the agent
+through MCP with the dashboard mode still ruling every call.
+
+Crypto agility stays as recorded under v0.2.x: algorithm choices
+are named in the `crypto` block of config.json, and the
+pqc-anything scan found no quantum-vulnerable crypto in the agent.
 
 ## v1.0.0
 
-- [ ] MCP Streamable HTTP adapter for other clients
 - [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs
 - [ ] Stable API promise
 
-Exit criterion: the API is documented and versioned, and a second client
-besides Muse can drive the agent through MCP.
+Exit criterion: the API is documented and versioned.
 
 ## Later ideas, not promised
 
+- Own relay, self-hosted: agent holds an outbound WebSocket to a
+  relay the user hosts, blind pipe with AES-256-GCM payload
+  encryption and hybrid X25519MLKEM768 pairing. Design first,
+  issue #5; needs a public server, so no hosted relay is promised
 - Multiple PCs under one Muse
 - Linux and macOS agents
 - Optional WebRTC live view in the dashboard

@@ -2,7 +2,7 @@
 //!
 //! Security shape, see SPEC.md in the repo root:
 //! - binds 127.0.0.1 only, never a LAN or public interface;
-//! - every /v1/* call needs Authorization: Bearer <api key>;
+//! - every /v1/* and /mcp call needs Authorization: Bearer <api key>;
 //! - only the SHA-256 hash of the key is stored on disk;
 //! - modes Observe, Approve, Auto, Turbo, changed only locally
 //!   through the dashboard or the config file, never through the API;
@@ -12,6 +12,7 @@
 mod files;
 mod gui;
 mod jobs;
+mod mcp;
 mod term;
 mod tunnel;
 mod update;
@@ -21,6 +22,7 @@ mod win;
 #[cfg(windows)]
 mod win_gui;
 
+#[cfg(windows)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -618,10 +620,10 @@ fn is_gui_tool(tool: &str) -> bool {
 
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
-        "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
-        | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status"
-        | "job_status" | "job_output" | "list_processes" | "watch_poll" | "ui_tree"
-        | "clipboard_get" | "list_monitors" => Some(true),
+        "health" | "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
+        | "search_files" | "grep_files" | "command_output" | "update_check" | "term_read"
+        | "term_status" | "job_status" | "job_output" | "list_processes" | "watch_poll"
+        | "ui_tree" | "clipboard_get" | "list_monitors" => Some(true),
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
         | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
@@ -734,7 +736,7 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
                 .map(|t| t.chars().count())
                 .unwrap_or(0)
         ),
-        "clipboard_get" | "list_monitors" | "list_windows" => "-".to_string(),
+        "clipboard_get" | "list_monitors" | "list_windows" | "health" => "-".to_string(),
         // Sent input is logged by length only, like typed text: it
         // can be a prompt answer or a password.
         "term_send" => format!(
@@ -2367,6 +2369,482 @@ fn schedule_exit_if_updated(tool: &str) {
     }
 }
 
+/// One tool failure, shared by REST and MCP so both report the
+/// same status, code and message for the same refusal.
+struct ToolFailure {
+    status: u16,
+    code: &'static str,
+    message: String,
+}
+
+fn health_value(state: &mut State) -> serde_json::Value {
+    #[cfg(windows)]
+    let pc = win::computer_name();
+    #[cfg(not(windows))]
+    let pc = "unknown".to_string();
+    serde_json::json!({
+        "ok": true,
+        "version": VERSION,
+        "pc_name": pc,
+        "mode": state.effective_mode(),
+        "turbo_persistent": state.config.turbo_persistent,
+        "elevated": is_elevated(),
+        "elevated_opt_in": state.config.elevated_opt_in,
+        "autostart": autostart_enabled(),
+        "tunnel_enabled": state.config.tunnel_enabled,
+        "tunnel_url": state.tunnel_url,
+    })
+}
+
+/// The single tool execution path for REST and MCP: Observe
+/// refusal, Approve cards, Auto destructive checks, Turbo bypass,
+/// allowlist and hard deny inside run_tool, logging with the same
+/// redacted summaries. Neither transport can widen access.
+fn execute_tool(
+    state_mutex: &std::sync::Arc<Mutex<State>>,
+    tool: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, ToolFailure> {
+    let fail = |status: u16, code: &'static str, message: String| ToolFailure {
+        status,
+        code,
+        message,
+    };
+    let Some(is_read) = tool_is_read(tool) else {
+        return Err(fail(404, "unknown_tool", format!("unknown tool: {tool}")));
+    };
+    if tool == "health" {
+        let mut state = state_mutex.lock().unwrap();
+        return Ok(health_value(&mut state));
+    }
+    let summary = params_summary(tool, body);
+    let mode = {
+        let mut state = state_mutex.lock().unwrap();
+        let mode = state.effective_mode();
+        if mode == "observe" && !is_read {
+            state.log(tool, "-", "denied observe mode");
+            return Err(fail(
+                403,
+                "observe_mode",
+                "Observe mode is read only, switch mode in the dashboard".to_string(),
+            ));
+        }
+        mode
+    };
+    let needs_approval = {
+        let state = state_mutex.lock().unwrap();
+        !is_read
+            && !state.session_approved_tools.contains(tool)
+            && match mode.as_str() {
+                "approve" => true,
+                "auto" => is_destructive(tool, body),
+                _ => false, // turbo
+            }
+    };
+    if needs_approval {
+        if tool == "batch" {
+            if let Err(message) = gui::validate_batch(body) {
+                let (status, code, text) = tool_error(&message);
+                state_mutex
+                    .lock()
+                    .unwrap()
+                    .log(tool, &summary, "invalid batch");
+                return Err(fail(status, code, text));
+            }
+        }
+        // edit_file shows a diff preview on the card only, validated
+        // now so the user never approves a broken edit; it never
+        // enters the log.
+        let preview = if tool == "edit_file" {
+            let (allowlist, agent_dir) = {
+                let state = state_mutex.lock().unwrap();
+                (state.config.allowlist.clone(), state.agent_dir.clone())
+            };
+            let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
+            let new = body.get("new").and_then(|v| v.as_str()).unwrap_or("");
+            match files::check_path(&allowlist, &agent_dir, raw_path, false, mode == "turbo")
+                .and_then(|path| files::edit_preview(&path, old, new))
+            {
+                Ok(preview) => Some(preview),
+                Err(message) => {
+                    let (status, code, text) = tool_error(&message);
+                    state_mutex
+                        .lock()
+                        .unwrap()
+                        .log(tool, &summary, "invalid edit");
+                    return Err(fail(status, code, text));
+                }
+            }
+        } else {
+            None
+        };
+        let id = {
+            let mut state = state_mutex.lock().unwrap();
+            let id = state.next_approval_id;
+            state.next_approval_id += 1;
+            state.pending.push(PendingApproval {
+                id,
+                tool: tool.to_string(),
+                summary: summary.clone(),
+                preview,
+                decision: None,
+            });
+            state.log(tool, &summary, "waiting approval");
+            id
+        };
+        let timeout_secs: u64 = std::env::var("MUSE_PC_USE_APPROVAL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let decision = loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let mut state = state_mutex.lock().unwrap();
+            if let Some(pos) = state.pending.iter().position(|p| p.id == id) {
+                if let Some(decision) = state.pending[pos].decision {
+                    state.pending.remove(pos);
+                    break Some(decision);
+                }
+            } else {
+                break Some(false);
+            }
+            if Instant::now() >= deadline {
+                state.pending.retain(|p| p.id != id);
+                break None;
+            }
+        };
+        let mut state = state_mutex.lock().unwrap();
+        match decision {
+            Some(true) => state.log(tool, &summary, "approved"),
+            Some(false) => {
+                state.log(tool, &summary, "rejected");
+                return Err(fail(
+                    403,
+                    "rejected",
+                    "the user rejected this call".to_string(),
+                ));
+            }
+            None => {
+                state.log(tool, &summary, "approval timeout");
+                return Err(fail(
+                    403,
+                    "approval_timeout",
+                    "no approval within the timeout".to_string(),
+                ));
+            }
+        }
+        drop(state);
+        // The mode can change while the card waits; a kill switch to
+        // Observe must not let an approved mutating call through.
+        let mode_now = state_mutex.lock().unwrap().effective_mode();
+        if mode_now == "observe" && !is_read {
+            state_mutex
+                .lock()
+                .unwrap()
+                .log(tool, &summary, "denied observe mode after approval");
+            return Err(fail(
+                403,
+                "observe_mode",
+                "Observe mode is read only, switch mode in the dashboard".to_string(),
+            ));
+        }
+    }
+    let (allowlist, agent_dir, terminal, term_session, jobs, watchers, port, mode_now) = {
+        let mut state = state_mutex.lock().unwrap();
+        (
+            state.config.allowlist.clone(),
+            state.agent_dir.clone(),
+            state.terminal.clone(),
+            state.term_session.clone(),
+            state.jobs.clone(),
+            state.watchers.clone(),
+            state.port,
+            state.effective_mode(),
+        )
+    };
+    if tool == "screenshot" {
+        touch_watch(state_mutex);
+        // Answer from the frame buffer when it is fresh.
+        let fresh = {
+            let state = state_mutex.lock().unwrap();
+            state.frame_buffer.as_ref().and_then(|frame| {
+                if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                    #[cfg(windows)]
+                    let value =
+                        screenshot_value(&frame.raw, frame.cursor, body)
+                            .ok()
+                            .map(|mut v| {
+                                v["from_buffer"] = serde_json::json!(true);
+                                v
+                            });
+                    #[cfg(not(windows))]
+                    let value: Option<serde_json::Value> = None;
+                    value
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(value) = fresh {
+            state_mutex.lock().unwrap().log(tool, &summary, "ok buffer");
+            return Ok(value);
+        }
+    }
+    if is_gui_tool(tool) {
+        touch_watch(state_mutex);
+    }
+    let result = run_tool(
+        tool,
+        body,
+        &allowlist,
+        &agent_dir,
+        mode_now == "turbo",
+        &terminal,
+        &term_session,
+        &jobs,
+        &watchers,
+        port,
+    );
+    match result {
+        Ok(value) => {
+            state_mutex.lock().unwrap().log(tool, &summary, "ok");
+            Ok(value)
+        }
+        Err(message) => {
+            state_mutex.lock().unwrap().log(tool, &summary, "error");
+            let (status, code, message) = tool_error(&message);
+            Err(fail(status, code, message))
+        }
+    }
+}
+
+/// MCP Streamable HTTP endpoint. Same pairing key, same tool
+/// execution path as REST; Origin validation for DNS rebinding;
+/// the dashboard host guard already limited remote traffic to
+/// /v1/* and /mcp. Stateless: no Mcp-Session-Id is issued, every
+/// POST stands alone, GET gets 405 because no server stream is
+/// offered.
+fn handle_mcp(
+    state_mutex: &std::sync::Arc<Mutex<State>>,
+    request: tiny_http::Request,
+    method: &tiny_http::Method,
+    body_text: &str,
+) {
+    let respond = |request: tiny_http::Request, status: u16, body: String| {
+        let _ = request.respond(json_response(status, body));
+    };
+    if !mcp::origin_valid(
+        header_value(&request, "origin"),
+        header_value(&request, "host"),
+    ) {
+        respond(
+            request,
+            403,
+            mcp::rpc_error(serde_json::Value::Null, -32000, "invalid Origin").to_string(),
+        );
+        return;
+    }
+    {
+        let mut state = state_mutex.lock().unwrap();
+        if let Err((status, _)) = check_auth(&mut state, &request) {
+            state.log("auth", "/mcp", &format!("denied {status}"));
+            respond(
+                request,
+                status,
+                mcp::rpc_error(serde_json::Value::Null, -32001, "bad or missing API key")
+                    .to_string(),
+            );
+            return;
+        }
+    }
+    if *method != tiny_http::Method::Post {
+        let header = tiny_http::Header::from_bytes(&b"Allow"[..], &b"POST"[..]).unwrap();
+        let _ = request.respond(
+            tiny_http::Response::from_string(
+                mcp::rpc_error(
+                    serde_json::Value::Null,
+                    -32000,
+                    "method not allowed, POST only",
+                )
+                .to_string(),
+            )
+            .with_status_code(405)
+            .with_header(header),
+        );
+        return;
+    }
+    let message: serde_json::Value = match serde_json::from_str(body_text) {
+        Ok(v) => v,
+        Err(e) => {
+            respond(
+                request,
+                400,
+                mcp::rpc_error(
+                    serde_json::Value::Null,
+                    -32700,
+                    &format!("parse error: {e}"),
+                )
+                .to_string(),
+            );
+            return;
+        }
+    };
+    let Some(obj) = message.as_object() else {
+        respond(
+            request,
+            400,
+            mcp::rpc_error(serde_json::Value::Null, -32600, "invalid request").to_string(),
+        );
+        return;
+    };
+    let id = obj.get("id").cloned();
+    let rpc_method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") || rpc_method.is_empty() {
+        respond(
+            request,
+            400,
+            mcp::rpc_error(
+                id.unwrap_or(serde_json::Value::Null),
+                -32600,
+                "invalid request",
+            )
+            .to_string(),
+        );
+        return;
+    }
+    // Notifications are acknowledged and never dispatch anything,
+    // so a tools/call without an id runs no tool.
+    if id.is_none() {
+        let _ = request.respond(tiny_http::Response::from_string("").with_status_code(202));
+        return;
+    }
+    let id = id.unwrap();
+    // Transport metadata headers, when present, must agree with the
+    // body. Absent headers mean a legacy client and are accepted.
+    if let Some(header_method) = header_value(&request, "mcp-method") {
+        if header_method != rpc_method {
+            respond(
+                request,
+                400,
+                mcp::rpc_error(id, -32000, "Mcp-Method header does not match body").to_string(),
+            );
+            return;
+        }
+    }
+    if let Some(version) = header_value(&request, "mcp-protocol-version").map(|v| v.to_string()) {
+        if !mcp::SUPPORTED_VERSIONS.contains(&version.as_str())
+            && rpc_method != "initialize"
+            && rpc_method != "server/discover"
+        {
+            respond(
+                request,
+                400,
+                mcp::rpc_error(
+                    id,
+                    -32000,
+                    &format!(
+                        "unsupported protocol version {version}, supported: {}",
+                        mcp::SUPPORTED_VERSIONS.join(", ")
+                    ),
+                )
+                .to_string(),
+            );
+            return;
+        }
+    }
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    match rpc_method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+            respond(
+                request,
+                200,
+                mcp::rpc_result(id, mcp::initialize_result(requested, VERSION)).to_string(),
+            );
+        }
+        "server/discover" => {
+            respond(
+                request,
+                200,
+                mcp::rpc_result(id, mcp::discover_result(VERSION)).to_string(),
+            );
+        }
+        "ping" => {
+            respond(
+                request,
+                200,
+                mcp::rpc_result(id, serde_json::json!({})).to_string(),
+            );
+        }
+        "tools/list" => {
+            respond(
+                request,
+                200,
+                mcp::rpc_result(id, serde_json::json!({"tools": mcp::tool_definitions()}))
+                    .to_string(),
+            );
+        }
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if tool_is_read(name).is_none() {
+                respond(
+                    request,
+                    200,
+                    mcp::rpc_error(id, -32602, &format!("unknown tool: {name}")).to_string(),
+                );
+                return;
+            }
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if !arguments.is_object() {
+                respond(
+                    request,
+                    200,
+                    mcp::rpc_error(id, -32602, "arguments must be an object").to_string(),
+                );
+                return;
+            }
+            match execute_tool(state_mutex, name, &arguments) {
+                Ok(value) => {
+                    respond(
+                        request,
+                        200,
+                        mcp::rpc_result(id, mcp::tool_result_content(name, value)).to_string(),
+                    );
+                    schedule_exit_if_updated(name);
+                }
+                Err(failure) => {
+                    respond(
+                        request,
+                        200,
+                        mcp::rpc_result(
+                            id,
+                            mcp::tool_error_content(&format!(
+                                "{}: {}",
+                                failure.code, failure.message
+                            )),
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+        }
+        _ => {
+            respond(
+                request,
+                404,
+                mcp::rpc_error(id, -32601, &format!("method not found: {rpc_method}")).to_string(),
+            );
+        }
+    }
+}
+
 fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
@@ -2383,13 +2861,18 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
     // Tunnel requests may only reach the API, never the dashboard.
     {
         let port = state_mutex.lock().unwrap().port;
-        if via_tunnel(&request, port) && !path.starts_with("/v1/") {
+        if via_tunnel(&request, port) && !path.starts_with("/v1/") && path != "/mcp" {
             let _ = request.respond(json_response(
                 404,
                 error_json("not_found", "no such route", false),
             ));
             return;
         }
+    }
+
+    if path == "/mcp" {
+        handle_mcp(state_mutex, request, &method, &body_text);
+        return;
     }
 
     // Dashboard, local browser only by bind address and the guard above.
@@ -2705,23 +3188,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
         }
 
         if method == tiny_http::Method::Get && path == "/v1/health" {
-            #[cfg(windows)]
-            let pc = win::computer_name();
-            #[cfg(not(windows))]
-            let pc = "unknown".to_string();
-            let mode = state.effective_mode();
-            let body = serde_json::json!({
-                "ok": true,
-                "version": VERSION,
-                "pc_name": pc,
-                "mode": mode,
-                "turbo_persistent": state.config.turbo_persistent,
-                "elevated": is_elevated(),
-                "elevated_opt_in": state.config.elevated_opt_in,
-                "autostart": autostart_enabled(),
-                "tunnel_enabled": state.config.tunnel_enabled,
-                "tunnel_url": state.tunnel_url,
-            });
+            let body = health_value(&mut state);
             let _ = request.respond(json_response(200, body.to_string()));
             return;
         }
@@ -2729,7 +3196,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
         if method == tiny_http::Method::Post {
             if let Some(tool) = path.strip_prefix("/v1/tools/") {
                 let tool = tool.to_string();
-                let Some(is_read) = tool_is_read(&tool) else {
+                let Some(_is_read) = tool_is_read(&tool) else {
                     let _ = request.respond(json_response(
                         404,
                         error_json("unknown_tool", format!("unknown tool: {tool}"), false),
@@ -2750,274 +3217,16 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         }
                     }
                 };
-                let mode = state.effective_mode();
-                if mode == "observe" && !is_read {
-                    state.log(&tool, "-", "denied observe mode");
-                    let _ = request.respond(json_response(
-                        403,
-                        error_json(
-                            "observe_mode",
-                            "Observe mode is read only, switch mode in the dashboard",
-                            false,
-                        ),
-                    ));
-                    return;
-                }
-                let needs_approval = !is_read
-                    && !state.session_approved_tools.contains(&tool)
-                    && match mode.as_str() {
-                        "approve" => true,
-                        "auto" => is_destructive(&tool, &body),
-                        _ => false, // turbo
-                    };
-                if needs_approval {
-                    let summary = params_summary(&tool, &body);
-                    // edit_file shows a diff preview on the card only.
-                    // It is validated now so the user never approves a
-                    // broken edit, and it never enters the log.
-                    if tool == "batch" {
-                        if let Err(message) = gui::validate_batch(&body) {
-                            let (status, code, text) = tool_error(&message);
-                            state.log(&tool, &summary, "invalid batch");
-                            let _ = request
-                                .respond(json_response(status, error_json(code, text, false)));
-                            return;
-                        }
-                    }
-                    let preview = if tool == "edit_file" {
-                        let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
-                        let new = body.get("new").and_then(|v| v.as_str()).unwrap_or("");
-                        let checked = files::check_path(
-                            &state.config.allowlist,
-                            &state.agent_dir,
-                            raw_path,
-                            false,
-                            mode == "turbo",
-                        )
-                        .and_then(|path| files::edit_preview(&path, old, new));
-                        match checked {
-                            Ok(preview) => Some(preview),
-                            Err(message) => {
-                                let (status, code, text) = tool_error(&message);
-                                state.log(&tool, &summary, "invalid edit");
-                                let _ = request
-                                    .respond(json_response(status, error_json(code, text, false)));
-                                return;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let id = state.next_approval_id;
-                    state.next_approval_id += 1;
-                    state.pending.push(PendingApproval {
-                        id,
-                        tool: tool.clone(),
-                        summary: summary.clone(),
-                        preview,
-                        decision: None,
-                    });
-                    state.log(&tool, &summary, "waiting approval");
-                    let timeout_secs: u64 = std::env::var("MUSE_PC_USE_APPROVAL_TIMEOUT_SECS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(120);
-                    drop(state);
-                    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-                    let decision = loop {
-                        std::thread::sleep(Duration::from_millis(200));
-                        let mut state = state_mutex.lock().unwrap();
-                        if let Some(pos) = state.pending.iter().position(|p| p.id == id) {
-                            if let Some(decision) = state.pending[pos].decision {
-                                state.pending.remove(pos);
-                                break Some(decision);
-                            }
-                        } else {
-                            break Some(false);
-                        }
-                        if Instant::now() >= deadline {
-                            state.pending.retain(|p| p.id != id);
-                            break None;
-                        }
-                    };
-                    let mut state = state_mutex.lock().unwrap();
-                    match decision {
-                        Some(true) => {
-                            state.log(&tool, &summary, "approved");
-                        }
-                        Some(false) => {
-                            state.log(&tool, &summary, "rejected");
-                            let _ = request.respond(json_response(
-                                403,
-                                error_json("rejected", "the user rejected this call", false),
-                            ));
-                            return;
-                        }
-                        None => {
-                            state.log(&tool, &summary, "approval timeout");
-                            let _ = request.respond(json_response(
-                                403,
-                                error_json(
-                                    "approval_timeout",
-                                    "no approval within the timeout",
-                                    true,
-                                ),
-                            ));
-                            return;
-                        }
-                    }
-                    // Fall through with the lock held again.
-                    let summary2 = params_summary(&tool, &body);
-                    let allowlist = state.config.allowlist.clone();
-                    let agent_dir = state.agent_dir.clone();
-                    let terminal = state.terminal.clone();
-                    let term_session = state.term_session.clone();
-                    let jobs = state.jobs.clone();
-                    let watchers = state.watchers.clone();
-                    let port = state.port;
-                    drop(state);
-                    if is_gui_tool(&tool) {
-                        touch_watch(state_mutex);
-                    }
-                    if tool == "screenshot" {
-                        touch_watch(state_mutex);
-                        // Answer from the frame buffer when it is fresh.
-                        let fresh =
-                            {
-                                let state = state_mutex.lock().unwrap();
-                                state.frame_buffer.as_ref().and_then(|frame| {
-                                    if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                                        {
-                                            #[cfg(windows)]
-                                            let value =
-                                                screenshot_value(&frame.raw, frame.cursor, &body)
-                                                    .ok()
-                                                    .map(|mut v| {
-                                                        v["from_buffer"] = serde_json::json!(true);
-                                                        v
-                                                    });
-                                            #[cfg(not(windows))]
-                                        let value: Option<serde_json::Value> = None;
-                                            value
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                })
-                            };
-                        if let Some(value) = fresh {
-                            let mut state = state_mutex.lock().unwrap();
-                            state.log(&tool, &summary, "ok buffer");
-                            let _ = request.respond(json_response(200, value.to_string()));
-                            return;
-                        }
-                    }
-                    if is_gui_tool(&tool) {
-                        touch_watch(state_mutex);
-                    }
-                    let result = run_tool(
-                        &tool,
-                        &body,
-                        &allowlist,
-                        &agent_dir,
-                        mode == "turbo",
-                        &terminal,
-                        &term_session,
-                        &jobs,
-                        &watchers,
-                        port,
-                    );
-                    let mut state = state_mutex.lock().unwrap();
-                    match result {
-                        Ok(value) => {
-                            state.log(&tool, &summary2, "ok");
-                            let _ = request.respond(json_response(200, value.to_string()));
-                            schedule_exit_if_updated(&tool);
-                        }
-                        Err(message) => {
-                            state.log(&tool, &summary2, "error");
-                            let (status, code, message) = tool_error(&message);
-                            let _ = request.respond(json_response(
-                                status,
-                                error_json(code, message, status >= 500),
-                            ));
-                        }
-                    }
-                    return;
-                }
-                let summary = params_summary(&tool, &body);
-                // Release the lock while the tool runs so the dashboard and
-                // health checks stay responsive during a screenshot.
-                let allowlist = state.config.allowlist.clone();
-                let agent_dir = state.agent_dir.clone();
-                let terminal = state.terminal.clone();
-                let term_session = state.term_session.clone();
-                let jobs = state.jobs.clone();
-                let watchers = state.watchers.clone();
-                let port = state.port;
                 drop(state);
-                if tool == "screenshot" {
-                    touch_watch(state_mutex);
-                    // Answer from the frame buffer when it is fresh.
-                    let fresh = {
-                        let state = state_mutex.lock().unwrap();
-                        state.frame_buffer.as_ref().and_then(|frame| {
-                            if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                                {
-                                    #[cfg(windows)]
-                                    let value = screenshot_value(&frame.raw, frame.cursor, &body)
-                                        .ok()
-                                        .map(|mut v| {
-                                            v["from_buffer"] = serde_json::json!(true);
-                                            v
-                                        });
-                                    #[cfg(not(windows))]
-                                    let value: Option<
-                                        serde_json::Value,
-                                    > = None;
-                                    value
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    if let Some(value) = fresh {
-                        let mut state = state_mutex.lock().unwrap();
-                        state.log(&tool, &summary, "ok buffer");
-                        let _ = request.respond(json_response(200, value.to_string()));
-                        return;
-                    }
-                }
-                if is_gui_tool(&tool) {
-                    touch_watch(state_mutex);
-                }
-                let result = run_tool(
-                    &tool,
-                    &body,
-                    &allowlist,
-                    &agent_dir,
-                    mode == "turbo",
-                    &terminal,
-                    &term_session,
-                    &jobs,
-                    &watchers,
-                    port,
-                );
-                let mut state = state_mutex.lock().unwrap();
-                match result {
+                match execute_tool(state_mutex, &tool, &body) {
                     Ok(value) => {
-                        state.log(&tool, &summary, "ok");
                         let _ = request.respond(json_response(200, value.to_string()));
                         schedule_exit_if_updated(&tool);
                     }
-                    Err(message) => {
-                        state.log(&tool, &summary, "error");
-                        let (status, code, message) = tool_error(&message);
+                    Err(failure) => {
                         let _ = request.respond(json_response(
-                            status,
-                            error_json(code, message, status >= 500),
+                            failure.status,
+                            error_json(failure.code, failure.message, failure.status >= 500),
                         ));
                     }
                 }

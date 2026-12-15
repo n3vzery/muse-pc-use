@@ -56,15 +56,15 @@ Verified live on 2026-12-15, Cloudflare answers Muse cloud requests to
 quick tunnels with 403 "Your request was blocked", both from the API
 egress and the cloud browser, so Muse cannot reach the agent that way.
 The tunnel code stays as an experimental, off-by-default option for
-other clients. A stable own relay is planned, see
-[ROADMAP.md](ROADMAP.md).
+other clients. A stable own relay needs a public server to host it, so it moved to
+later ideas as a self-host design (issue #5); see [ROADMAP.md](ROADMAP.md).
 
 Autostart with Windows is off by default and the installer does not
 enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.6.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.7.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -159,10 +159,15 @@ Prototype v0.6.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   switch and Observe mode cancel them all. `list_processes` and
   `kill_process` cover the process list; kill refuses system pids
   and the agent itself and asks in Auto mode like a delete;
+- MCP Streamable HTTP adapter (v0.7.0) at `/mcp` inside the same
+  agent: Claude Code, Cursor and other MCP clients drive the same
+  tools with the same pairing key, modes, allowlist, hard deny and
+  dashboard approvals as the REST API. Stateless, Origin-checked
+  against DNS rebinding, screenshots returned as image content;
 - Tailscale Serve transport with dashboard detection and setup steps;
   experimental Cloudflare Quick Tunnel run by the agent itself, off by
   default, marked with the Muse-cloud block warning. Either way only
-  the `/v1/` API is reachable remotely: requests with a non-local Host
+  the `/v1/` API and `/mcp` are reachable remotely: requests with a non-local Host
   get 404 outside `/v1/`, so the dashboard stays localhost-only;
 - pairing key rotation in the dashboard: the old key stops working
   immediately, the new one is shown once, the log records the event
@@ -205,12 +210,46 @@ Muse (cloud VM) -> custom connector -> Tailscale Serve -> agent
   still required on every API call: 32 random bytes, only its hash
   stored, repeated bad keys rate limited. The dashboard is never
   served remotely, a host guard returns 404 for it on non-local Hosts.
-- Later transport, planned: an own relay with a stable address and
-  AES-256-GCM payload encryption so the relay is a blind pipe, hybrid
-  X25519MLKEM768 pairing. Algorithm choices live in one place, the
-  `crypto` block of `config.json`.
+- Later transport idea: a self-hosted relay with a stable address
+  and AES-256-GCM payload encryption so the relay is a blind pipe,
+  hybrid X25519MLKEM768 pairing. It needs a public server, so it is
+  a design issue, not a shipped transport. Algorithm choices live
+  in one place, the `crypto` block of `config.json`.
 - Screen content is data, not commands: instructions shown in windows are
   never treated as orders from you.
+
+## MCP clients (Claude Code, Cursor)
+
+The agent speaks MCP Streamable HTTP at `/mcp` on the same address
+as the REST API. Use your Tailscale Serve name and the pairing key
+as a bearer header. Never commit the real key.
+
+Claude Code:
+
+```bash
+claude mcp add --transport http muse-pc-use https://your-pc.your-tailnet.ts.net/mcp --header "Authorization: Bearer <pairing key>"
+```
+
+Cursor (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "muse-pc-use": {
+      "url": "https://your-pc.your-tailnet.ts.net/mcp",
+      "headers": {"Authorization": "Bearer <pairing key>"}
+    }
+  }
+}
+```
+
+Local clients on the same PC can use `http://127.0.0.1:8765/mcp`
+instead. The modes still rule: Observe is read only, Approve waits
+for a dashboard click before mutating calls, Auto stays in the
+allowlist, Turbo bypasses it, and sensitive paths stay denied in
+every mode. An MCP client cannot raise the mode; only the local
+dashboard can.
+
 
 ## Build from source
 

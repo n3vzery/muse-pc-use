@@ -173,3 +173,20 @@ shows only the character count, never the sent text.
 - The exe is unsigned. Self-signing would not remove SmartScreen;
   SignPath Foundation is the planned free route. Tell the user to
   click through SmartScreen and that SHA-256 is verified.
+
+## v0.7.0 notes: MCP adapter instead of relay
+
+- The own relay needs a public server to host it and the user has
+  none, so v0.7.0 is the MCP Streamable HTTP adapter at `/mcp`
+  inside the same agent. Relay is a later self-host design, issue
+  #5. Do not promise a hosted relay.
+- Same pairing key as a bearer header, same modes, allowlist, hard
+  deny and dashboard approvals as REST: both transports share one
+  tool execution path. Tell the user an MCP client cannot raise
+  the mode; only the dashboard can.
+- Claude Code: `claude mcp add --transport http muse-pc-use
+  https://<pc>.<tailnet>.ts.net/mcp --header "Authorization:
+  Bearer <pairing key>"`. Cursor: `mcpServers` entry with `url`
+  and `headers`. Never put the real key in chat, files or commits.
+- Stateless endpoint, Origin validation against DNS rebinding,
+  screenshots come back as MCP image content.
