@@ -69,11 +69,29 @@ try {
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 4. Start the agent. It downloads cloudflared (pinned version, SHA-256
-# verified) and opens a Cloudflare Quick Tunnel by itself. No accounts.
-Start-Process $targetExe
-Start-Sleep -Seconds 2
-Write-Host 'Agent started. Opening the local dashboard for pairing.' -ForegroundColor Green
-Start-Process 'http://127.0.0.1:8765/'
-Write-Host 'In the dashboard: copy the tunnel URL and the pairing key into the Muse custom connector card. Never paste the key in chat.'
-Write-Host 'The tunnel URL changes when the agent or tunnel restarts.'
+# 4. Start the agent detached and hidden, so closing this PowerShell
+# window does not take the agent down with it. The pairing key and all
+# controls live in the dashboard, the console window is not needed.
+Start-Process $targetExe -WindowStyle Hidden
+
+# 5. Verify the dashboard answers before claiming success.
+$dashboard = 'http://127.0.0.1:8765/'
+$ready = $false
+foreach ($attempt in 1..15) {
+    try {
+        $null = Invoke-WebRequest -UseBasicParsing $dashboard -TimeoutSec 2
+        $ready = $true
+        break
+    } catch {
+        Start-Sleep -Seconds 1
+    }
+}
+if ($ready) {
+    Write-Host 'Agent started and dashboard verified. Opening it for pairing.' -ForegroundColor Green
+    Start-Process $dashboard
+} else {
+    Write-Host "Agent installed but the dashboard did not answer at $dashboard yet." -ForegroundColor Yellow
+    Write-Host "Start it manually: Start-Process `"$targetExe`""
+}
+Write-Host 'Connection: Tailscale Serve is the working transport (see docs/CONNECT.md).'
+Write-Host 'In the dashboard: copy the pairing key into the Muse custom connector card. Never paste the key in chat.'

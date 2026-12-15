@@ -45,8 +45,11 @@ struct Config {
     /// Whether the first-launch autostart question was answered.
     #[serde(default)]
     autostart_asked: bool,
-    /// Cloudflare Quick Tunnel on or off, dashboard toggle, on by default.
-    #[serde(default = "default_true")]
+    /// Cloudflare Quick Tunnel on or off, dashboard toggle. Off by
+    /// default since v0.2.1: Muse cloud egress is blocked by Cloudflare
+    /// on quick tunnels, Tailscale Serve is the working transport.
+    /// Existing configs keep their saved choice.
+    #[serde(default)]
     tunnel_enabled: bool,
     /// Named crypto choices in one place, so the next migration is a
     /// config change, not a hunt through the code. See SPEC.md.
@@ -79,9 +82,6 @@ impl Default for CryptoConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
 fn default_key_hash_alg() -> String {
     "sha-256".to_string()
 }
@@ -119,6 +119,10 @@ struct State {
     tunnel_url: Option<String>,
     tunnel_status: String,
     tunnel_child: std::sync::Arc<Mutex<Option<std::process::Child>>>,
+    /// Tailscale detection for the dashboard, filled by a background
+    /// probe at startup: None while unknown or not installed.
+    tailscale_dns: Option<String>,
+    tailscale_state: String,
 }
 
 struct Frame {
@@ -209,7 +213,7 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
-        tunnel_enabled: true,
+        tunnel_enabled: false,
         crypto: CryptoConfig::default(),
     };
     save_config(&path, &config)?;
@@ -459,8 +463,7 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         "write_file" => format!(
             "path={} chars={}",
             body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-            body.get("text")
-                .and_then(|v| v.as_str())
+            write_text_param(body)
                 .map(|t| t.chars().count())
                 .unwrap_or(0)
         ),
@@ -469,6 +472,29 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .map(|p| format!("path={p}"))
             .unwrap_or_else(|| "-".to_string()),
+    }
+}
+
+/// Extract write_file text from `text` or its `content` alias.
+fn write_text_param(body: &serde_json::Value) -> Result<&str, String> {
+    body.get("text")
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("content").and_then(|v| v.as_str()))
+        .ok_or_else(|| {
+            "bad_request: write_file needs a text field (content is an alias)".to_string()
+        })
+}
+
+/// Map a tool error message to an HTTP status and error code. Deny
+/// rules and allowlist escapes are clean 403s, caller mistakes 400,
+/// everything else stays 500.
+fn tool_error(message: &str) -> (u16, &'static str, String) {
+    if let Some(rest) = message.strip_prefix("forbidden: ") {
+        (403, "forbidden", rest.to_string())
+    } else if let Some(rest) = message.strip_prefix("bad_request: ") {
+        (400, "bad_request", rest.to_string())
+    } else {
+        (500, "tool_failed", message.to_string())
     }
 }
 
@@ -487,10 +513,14 @@ fn run_file_tool(
         "read_file" => checked(false).and_then(|p| files::read_file(&p)),
         "stat" => checked(false).and_then(|p| files::stat(&p)),
         "write_file" => {
-            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            checked(true)
-                .and_then(|p| files::write_file(&p, text))
-                .map(|_| serde_json::json!({"ok": true}))
+            // `text` is the field, `content` is an accepted alias. A
+            // missing field is an error, never a silent empty write.
+            match write_text_param(body) {
+                Ok(text) => checked(true)
+                    .and_then(|p| files::write_file(&p, text))
+                    .map(|_| serde_json::json!({"ok": true})),
+                Err(message) => Err(message),
+            }
         }
         "create_dir" => checked(true)
             .and_then(|p| files::create_dir(&p))
@@ -501,7 +531,7 @@ fn run_file_tool(
         "search_files" => {
             let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
             if query.is_empty() {
-                Err("empty query".to_string())
+                Err("bad_request: empty query".to_string())
             } else {
                 checked(false).map(|p| {
                     serde_json::json!({"entries": files::search_files(&p, query)})
@@ -516,7 +546,7 @@ fn run_file_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60);
             if command.trim().is_empty() {
-                Err("empty command".to_string())
+                Err("bad_request: empty command".to_string())
             } else {
                 files::check_path(allowlist, agent_dir, cwd_raw, false)
                     .and_then(|cwd| files::run_command(command, &cwd, timeout))
@@ -609,23 +639,56 @@ fn set_autostart(_enabled: bool) -> Result<(), String> {
     Err("autostart is Windows only".to_string())
 }
 
+/// Lucide icon, inline SVG, one stroke system for the whole page.
+/// Paths from lucide.dev (ISC), no emoji, no external assets.
+fn icon(name: &str) -> String {
+    let paths = match name {
+        "monitor" => "<rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M8 21h8\"/><path d=\"M12 17v4\"/>",
+        "shield" => "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/>",
+        "zap" => "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\"/>",
+        "key" => "<circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"/><path d=\"m21 2-9.6 9.6\"/><path d=\"m15.5 7.5 3 3L22 7l-3-3\"/>",
+        "folder" => "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>",
+        "activity" => "<path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"/>",
+        "power" => "<path d=\"M12 2v10\"/><path d=\"M18.4 6.6a9 9 0 1 1-12.77.04\"/>",
+        "copy" => "<rect x=\"8\" y=\"8\" width=\"14\" height=\"14\" rx=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>",
+        "refresh" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
+        "eye" => "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>",
+        "check" => "<path d=\"M20 6 9 17l-5-5\"/>",
+        "plug" => "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
+        _ => "",
+    };
+    format!(
+        "<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
+         stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" \
+         aria-hidden=\"true\">{paths}</svg>"
+    )
+}
+
 fn dashboard_html(state: &mut State) -> String {
+    let csrf = state.csrf_token.clone();
     let pairing = match &state.pairing_key {
         Some(key) => format!(
-            "<section class=\"pairing\"><h2>Pairing key, shown once</h2>\
-             <p>Copy it into the Muse custom connector card. It is not stored \
-             on disk, only its hash is. If you lose it, delete config.json and \
-             restart the agent to generate a new one.</p>\
-             <code id=\"pairing-key\">{key}</code>\
-             <button type=\"button\" onclick=\"copyText('pairing-key')\">Copy key</button>\
+            "<section class=\"panel alert\"><h2>{} Pairing key, shown once</h2>\
+             <p>Copy it into the Muse custom connector card. Only its hash is \
+             stored on disk. Hide it once saved; rotate it below if it ever \
+             leaks.</p>\
+             <div class=\"code-row\"><code id=\"pairing-key\">{key}</code>\
+             <button type=\"button\" onclick=\"copyText('pairing-key',this)\">{} Copy key</button></div>\
              <form method=\"post\" action=\"/dashboard/dismiss-key\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
              <button type=\"submit\">I saved it, hide</button></form></section>",
-            state.csrf_token
+            icon("key"),
+            icon("copy")
         ),
         None => String::new(),
     };
     let mode = state.effective_mode();
+    let mode_label = match mode.as_str() {
+        "observe" => "Observe",
+        "approve" => "Approve",
+        "auto" => "Auto",
+        _ => "Turbo",
+    };
     let mode_buttons: String = ["observe", "approve", "auto", "turbo"]
         .iter()
         .map(|name| {
@@ -635,41 +698,50 @@ fn dashboard_html(state: &mut State) -> String {
                 "auto" => "Auto",
                 _ => "Turbo",
             };
-            let active = if *name == mode { " class=\"active\"" } else { "" };
+            let active = if *name == mode {
+                format!(" class=\"active m-{name}\" aria-current=\"true\"")
+            } else {
+                String::new()
+            };
             format!(
                 "<form method=\"post\" action=\"/dashboard/mode\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"mode\" value=\"{name}\">\
-                 <button type=\"submit\"{active}>{label}</button></form>",
-                state.csrf_token
+                 <button type=\"submit\"{active}>{label}</button></form>"
             )
         })
         .collect();
     let turbo_note = if mode == "turbo" {
         match state.config.turbo_until {
             Some(until) => format!(
-                "<p><strong>Turbo is ON</strong> until unix time {until}, then it falls back to Approve.</p>"
+                "<p class=\"turbo-note\">{} Turbo is on until unix time {until}, \
+                 then it falls back to Approve. It never survives a restart.</p>",
+                icon("zap")
             ),
-            None => "<p><strong>Turbo is ON</strong> until you turn it off.</p>".to_string(),
+            None => format!(
+                "<p class=\"turbo-note\">{} Turbo is on until you turn it off. \
+                 It never survives a restart.</p>",
+                icon("zap")
+            ),
         }
     } else {
         String::new()
     };
     let turbo_buttons = format!(
         "<form method=\"post\" action=\"/dashboard/mode\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
          <input type=\"hidden\" name=\"turbo_minutes\" value=\"15\">\
          <button type=\"submit\">Turbo 15 min</button></form>\
          <form method=\"post\" action=\"/dashboard/mode\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
          <input type=\"hidden\" name=\"turbo_minutes\" value=\"60\">\
          <button type=\"submit\">Turbo 1 hour</button></form>\
          <form method=\"post\" action=\"/dashboard/kill\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{0}\">\
-         <button type=\"submit\">Kill switch: back to Observe</button></form>",
-        state.csrf_token
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\" class=\"danger\">{} Kill switch: Observe</button></form>",
+        icon("power")
     );
     let pending_cards: String = state
         .pending
@@ -677,50 +749,44 @@ fn dashboard_html(state: &mut State) -> String {
         .filter(|p| p.decision.is_none())
         .map(|p| {
             format!(
-                "<section class=\"pairing\"><h2>Approval needed: {}</h2><p><code>{}</code></p>\
+                "<section class=\"panel approval\"><h2>{} Approval needed: {}</h2>\
+                 <code class=\"block\">{}</code>\
+                 <div class=\"row\">\
                  <form method=\"post\" action=\"/dashboard/approve\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"id\" value=\"{}\">\
-                 <button type=\"submit\" name=\"decision\" value=\"once\">Approve once</button>\
-                 <button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session for this tool</button>\
-                 <button type=\"submit\" name=\"decision\" value=\"reject\">Reject</button>\
-                 </form></section>",
+                 <button type=\"submit\" class=\"primary\" name=\"decision\" value=\"once\">{} Approve once</button>\
+                 <button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session</button>\
+                 <button type=\"submit\" class=\"danger\" name=\"decision\" value=\"reject\">Reject</button>\
+                 </form></div></section>",
+                icon("shield"),
                 escape_html(&p.tool),
                 escape_html(&p.summary),
-                state.csrf_token,
-                p.id
+                p.id,
+                icon("check")
             )
         })
         .collect();
     let autostart_html = if !state.config.autostart_asked {
-        let mut html = String::from(
-            "<p>Start muse-pc-use with Windows? It is off by default and the installer does not enable it.</p>",
-        );
-        html.push_str("<form method=\"post\" action=\"/dashboard/autostart\">");
-        html.push_str(&format!(
-            "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
-            state.csrf_token
-        ));
-        html.push_str("<button type=\"submit\" name=\"enabled\" value=\"1\">Enable autostart</button>");
-        html.push_str("<button type=\"submit\" name=\"enabled\" value=\"0\">No thanks</button></form>");
-        html
+        format!(
+            "<p>Start muse-pc-use with Windows? Off by default, the installer \
+             does not enable it.</p><div class=\"row\">\
+             <form method=\"post\" action=\"/dashboard/autostart\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"1\">Enable autostart</button>\
+             <button type=\"submit\" name=\"enabled\" value=\"0\">No thanks</button></form></div>"
+        )
     } else {
         let enabled = autostart_enabled();
-        let mut html = format!(
-            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin).</p>",
-            if enabled { "on" } else { "off" }
-        );
-        html.push_str("<form method=\"post\" action=\"/dashboard/autostart\">");
-        html.push_str(&format!(
-            "<input type=\"hidden\" name=\"csrf\" value=\"{}\">",
-            state.csrf_token
-        ));
-        html.push_str(&format!(
-            "<button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form>",
+        format!(
+            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin).</p>\
+             <div class=\"row\"><form method=\"post\" action=\"/dashboard/autostart\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div>",
+            if enabled { "on" } else { "off" },
             if enabled { "0" } else { "1" },
             if enabled { "Turn off" } else { "Turn on" }
-        ));
-        html
+        )
     };
     let allowlist_items: String = state
         .config
@@ -728,96 +794,249 @@ fn dashboard_html(state: &mut State) -> String {
         .iter()
         .map(|folder| {
             format!(
-                "<li><code>{}</code> <form method=\"post\" action=\"/dashboard/allowlist-remove\">\
-                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+                "<li><code>{}</code>\
+                 <form method=\"post\" action=\"/dashboard/allowlist-remove\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"folder\" value=\"{}\">\
-                 <button type=\"submit\">remove</button></form></li>",
+                 <button type=\"submit\" class=\"small\">remove</button></form></li>",
                 escape_html(folder),
-                state.csrf_token,
                 escape_html(folder)
             )
         })
         .collect();
     let allowlist_html = format!(
-        "<ul>{allowlist_items}</ul>\
-         <form method=\"post\" action=\"/dashboard/allowlist-add\">\
-         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-         <input type=\"text\" name=\"folder\" size=\"48\" placeholder=\"C:\\Users\\you\\projects\">\
-         <button type=\"submit\">add folder</button></form>",
-        state.csrf_token
+        "<ul class=\"folders\">{allowlist_items}</ul>\
+         <form method=\"post\" action=\"/dashboard/allowlist-add\" class=\"add-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"text\" name=\"folder\" placeholder=\"C:\\Users\\you\\projects\" \
+         aria-label=\"Folder to allow\">\
+         <button type=\"submit\">Add folder</button></form>"
     );
+    let tailscale_html = match &state.tailscale_dns {
+        Some(dns) => format!(
+            "<p class=\"ok-line\">{} Tailscale detected ({})</p>\
+             <div class=\"code-row\"><code id=\"ts-url\">https://{}</code>\
+             <button type=\"button\" onclick=\"copyText('ts-url',this)\">{} Copy URL</button></div>\
+             <p class=\"muted\">Give this URL to Muse. It registers the connector \
+             host and opens the card for the pairing key. If Serve is not on yet, \
+             run the command below once.</p>\
+             <code class=\"block\">tailscale serve --bg http://127.0.0.1:{}</code>",
+            icon("check"),
+            escape_html(&state.tailscale_state),
+            escape_html(dns),
+            icon("copy"),
+            state.port
+        ),
+        None => format!(
+            "<p>Tailscale is the working transport. Status here: <strong>{}</strong>.</p>\
+             <ol class=\"steps\">\
+             <li>Install Tailscale and log in on this PC.</li>\
+             <li>Ask Muse to join your tailnet and approve its device.</li>\
+             <li>Publish the agent inside the tailnet:</li></ol>\
+             <code class=\"block\">tailscale serve --bg http://127.0.0.1:{}</code>\
+             <p class=\"muted\">Then give Muse the https://name.tailnet.ts.net \
+             address from <code>tailscale serve status</code>. Nothing is exposed \
+             to the public internet.</p>",
+            escape_html(&state.tailscale_state),
+            state.port
+        ),
+    };
     let tunnel_html = {
         let url_part = match &state.tunnel_url {
             Some(url) => format!(
-                "<code id=\"tunnel-url\">{}</code>\
-                 <button type=\"button\" onclick=\"copyText('tunnel-url')\">Copy URL</button>",
-                escape_html(url)
+                "<div class=\"code-row\"><code id=\"tunnel-url\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('tunnel-url',this)\">{} Copy URL</button></div>",
+                escape_html(url),
+                icon("copy")
             ),
             None => String::new(),
         };
         let enabled = state.config.tunnel_enabled;
         format!(
-            "<p>Tunnel is <strong>{}</strong>. It exposes only the /v1/ API, \
-             never this dashboard. The URL changes every time the tunnel \
-             restarts. Give the URL and the pairing key to Muse through \
-             the custom connector card, never in chat.</p>{url_part}\
+            "<details class=\"experimental\"><summary>Experimental: Cloudflare Quick Tunnel ({})</summary>\
+             <p class=\"muted\">Off by default. Verified 2026-12-15: Cloudflare blocks \
+             Muse cloud requests to quick tunnels with 403, so Muse cannot reach \
+             the agent this way. Kept for other clients. It exposes only the /v1/ \
+             API, never this dashboard, and the URL changes on every restart.</p>\
+             {url_part}<div class=\"row\">\
              <form method=\"post\" action=\"/dashboard/tunnel\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
-             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form>",
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div></details>",
             escape_html(&state.tunnel_status),
-            state.csrf_token,
             if enabled { "0" } else { "1" },
             if enabled { "Turn tunnel off" } else { "Turn tunnel on" }
         )
     };
-    let log_lines: String = state
-        .recent_log
-        .iter()
-        .rev()
-        .map(|line| format!("<div>{}</div>", escape_html(line)))
-        .collect();
+    let rotate_html = format!(
+        "<p>Rotate if the key ever leaked, for example in a screenshot. The old \
+         key stops working immediately and the new one is shown once here. \
+         Muse will need it in the connector card again.</p>\
+         <div class=\"row\"><form method=\"post\" action=\"/dashboard/rotate-key\" \
+         onsubmit=\"return confirm('Rotate the pairing key? The old key stops working now.')\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\" class=\"danger\">{} Rotate pairing key</button></form></div>",
+        icon("refresh")
+    );
+    let log_lines: String = if state.recent_log.is_empty() {
+        "<div class=\"muted\">No actions yet this run.</div>".to_string()
+    } else {
+        state
+            .recent_log
+            .iter()
+            .rev()
+            .map(|line| format!("<div>{}</div>", escape_html(line)))
+            .collect()
+    };
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>muse-pc-use dashboard</title><meta http-equiv=\"refresh\" content=\"3\"><style>\
-         body{{font-family:system-ui,sans-serif;margin:2rem;max-width:44rem}}\
-         button{{padding:.4rem .9rem;margin-right:.4rem;cursor:pointer}}\
-         button.active{{font-weight:700;outline:2px solid currentColor}}\
-         form{{display:inline}} code{{display:block;padding:1rem;word-break:break-all;\
-         background:rgba(127,127,127,.15)}}\
-         .log{{font-family:monospace;font-size:.85rem;white-space:pre-wrap}}\
-         </style></head><body>\
-         <h1>muse-pc-use</h1>\
-         <p>Agent version {VERSION}, listening on 127.0.0.1:{}, \
-         mode <strong>{}</strong>.</p>\
-         {pairing}{pending_cards}\
-         <p>Screen watch: {} (internal frame buffer, no streaming; turns on \
-         with GUI activity, stops after 60 seconds idle).</p>\
-         <h2>Mode</h2><p>{mode_buttons}</p><p>{turbo_buttons}</p>{turbo_note}\
-         <p>Observe is read only. Approve asks you before every mutating \
-         call. Auto runs mutating calls inside the allowlist, but delete \
-         and dangerous shell commands still ask. Turbo never asks. \
-         Sensitive paths stay denied in every mode. The mode can only be \
-         changed here or in config.json, never through the API.</p>\
-         <h2>Connection (Cloudflare Quick Tunnel)</h2>{tunnel_html}\
-         <h2>Autostart</h2>{autostart_html}\
-         <h2>Allowlist folders</h2>{allowlist_html}\
-         <p>Always denied, even inside the allowlist: .ssh, .gnupg, \
-         AppData, browser credential files, key files and the agent \
-         config directory.</p>\
-         <h2>Recent actions</h2><div class=\"log\">{log_lines}</div>\
-         <script>function copyText(id){{var t=document.getElementById(id).textContent;\
-         if(navigator.clipboard){{navigator.clipboard.writeText(t);}}}}</script>\
-         </body></html>",
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>muse-pc-use dashboard</title>\
+         <meta http-equiv=\"refresh\" content=\"3\" id=\"auto-refresh\">\
+         <style>{DASHBOARD_CSS}</style></head><body>\
+         <header class=\"top\">\
+         <div class=\"brand\">{}<div><h1>muse-pc-use</h1>\
+         <p class=\"sub\">Agent {VERSION} on 127.0.0.1:{} &middot; screen watch {}</p></div></div>\
+         <span class=\"mode-pill m-{mode}\">{mode_label}</span></header>\
+         <main>\
+         {pending_cards}{pairing}\
+         <div class=\"grid\">\
+         <section class=\"panel\"><h2>{} Mode</h2>\
+         <div class=\"segmented\">{mode_buttons}</div>\
+         <div class=\"row\">{turbo_buttons}</div>{turbo_note}\
+         <p class=\"muted\">Observe is read only. Approve asks before every \
+         mutating call. Auto runs inside the allowlist, deletes and dangerous \
+         shell commands still ask. Turbo never asks. Sensitive paths stay \
+         denied in every mode. The mode changes only here or in config.json, \
+         never through the API.</p></section>\
+         <section class=\"panel\"><h2>{} Connection</h2>{tailscale_html}{tunnel_html}</section>\
+         </div>\
+         <div class=\"grid\">\
+         <section class=\"panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
+         <p class=\"muted\">Always denied, even inside the allowlist: .ssh, \
+         .gnupg, AppData, browser credential files, key files and the agent \
+         config directory.</p></section>\
+         <section class=\"panel\"><h2>{} Pairing key</h2>{rotate_html}\
+         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section>\
+         </div>\
+         <section class=\"panel\"><h2>{} Recent actions</h2>\
+         <div class=\"log\">{log_lines}</div></section>\
+         </main>\
+         <script>\
+         function copyText(id,btn){{var t=document.getElementById(id).textContent;\
+         if(navigator.clipboard){{navigator.clipboard.writeText(t).then(function(){{\
+         var old=btn.textContent;btn.textContent='Copied';\
+         setTimeout(function(){{btn.textContent=old;}},1200);}});}}}}\
+         document.addEventListener('focusin',function(e){{\
+         if(e.target.tagName==='INPUT'){{var m=document.getElementById('auto-refresh');\
+         if(m){{m.remove();}}}}}});\
+         </script></body></html>",
+        icon("monitor"),
         state.port,
-        mode,
-        if state.watch_active() { "on" } else { "off" }
+        if state.watch_active() { "on" } else { "off" },
+        icon("shield"),
+        icon("plug"),
+        icon("folder"),
+        icon("key"),
+        icon("power"),
+        icon("activity")
     )
 }
+
+const DASHBOARD_CSS: &str = r#"
+:root{color-scheme:light dark;
+--bg:#f4f4f5;--panel:#ffffff;--ink:#18181b;--muted:#52525b;--line:#d4d4d8;
+--code:#f4f4f5;--accent:#0f766e;--accent-ink:#ffffff;--danger:#b91c1c;
+--amber-bg:#fffbeb;--amber-line:#d97706;--turbo:#b45309;--turbo-bg:#fef3c7;
+--radius:10px}
+@media (prefers-color-scheme:dark){:root{
+--bg:#101012;--panel:#1a1a1e;--ink:#f4f4f5;--muted:#a1a1aa;--line:#2e2e35;
+--code:#101012;--accent:#2dd4bf;--accent-ink:#04211d;--danger:#f87171;
+--amber-bg:#29200d;--amber-line:#d97706;--turbo:#fbbf24;--turbo-bg:#2b2108}}
+*{box-sizing:border-box}
+body{font-family:system-ui,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);
+margin:0;padding:20px 16px 40px;font-size:15px;line-height:1.45}
+::selection{background:var(--accent);color:var(--accent-ink)}
+.top{max-width:920px;margin:0 auto 16px;display:flex;align-items:center;
+justify-content:space-between;gap:16px}
+.brand{display:flex;align-items:center;gap:12px}
+.brand .ic{width:28px;height:28px;color:var(--accent)}
+h1{font-size:20px;margin:0;letter-spacing:-.01em}
+.sub{margin:2px 0 0;color:var(--muted);font-size:13px}
+main{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media (max-width:720px){.grid{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);
+border-radius:var(--radius);padding:16px}
+.panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.panel h2 .ic{width:17px;height:17px;color:var(--accent)}
+.sub-h{margin-top:18px}
+.panel p{margin:8px 0}
+.muted{color:var(--muted);font-size:13.5px}
+.approval,.alert{background:var(--amber-bg);border-color:var(--amber-line)}
+.mode-pill{font-weight:650;font-size:13px;padding:5px 12px;border-radius:999px;
+border:1px solid var(--line);background:var(--panel);white-space:nowrap}
+.mode-pill.m-observe{color:var(--muted)}
+.mode-pill.m-approve{color:var(--accent);border-color:var(--accent)}
+.mode-pill.m-auto{color:#2563eb;border-color:#2563eb}
+.mode-pill.m-turbo{color:var(--turbo);background:var(--turbo-bg);border-color:var(--amber-line)}
+.segmented{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
+.segmented form{display:contents}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+form{display:inline}
+button{font:inherit;font-size:14px;min-height:40px;padding:8px 14px;cursor:pointer;
+border-radius:var(--radius);border:1px solid var(--line);
+background:var(--panel);color:var(--ink);
+display:inline-flex;align-items:center;gap:7px;justify-content:center}
+button .ic{width:15px;height:15px}
+button:hover{border-color:var(--muted)}
+button:active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,summary:focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+button.active{font-weight:650;border-color:var(--accent);color:var(--accent);
+box-shadow:inset 0 0 0 1px var(--accent)}
+button.active.m-turbo{border-color:var(--amber-line);color:var(--turbo);
+background:var(--turbo-bg);box-shadow:inset 0 0 0 1px var(--amber-line)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);
+font-weight:600}
+button.danger{color:var(--danger)}
+button.danger:hover{border-color:var(--danger)}
+button.small{min-height:30px;padding:3px 10px;font-size:13px}
+.turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
+.turbo-note .ic{width:16px;height:16px;flex:none}
+.ok-line{color:var(--accent);font-weight:600;display:flex;gap:8px;align-items:center}
+.ok-line .ic{width:16px;height:16px}
+code{font-family:ui-monospace,Consolas,monospace;font-size:13px}
+code.block{display:block;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);padding:10px 12px;word-break:break-all;margin:8px 0}
+.code-row{display:flex;gap:8px;align-items:stretch;margin:8px 0}
+.code-row code{flex:1;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);padding:10px 12px;word-break:break-all}
+.steps{margin:8px 0;padding-left:20px}
+.steps li{margin:4px 0}
+.experimental{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+.experimental summary{cursor:pointer;font-size:13.5px;color:var(--muted);min-height:28px}
+.folders{list-style:none;margin:0 0 10px;padding:0}
+.folders li{display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:6px 0;border-bottom:1px solid var(--line)}
+.folders li:last-child{border-bottom:0}
+.add-row{display:flex;gap:8px}
+.add-row input{flex:1;min-width:0;font:inherit;font-size:14px;min-height:40px;
+padding:8px 12px;border-radius:var(--radius);border:1px solid var(--line);
+background:var(--panel);color:var(--ink)}
+.log{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;
+white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;
+scrollbar-width:thin}
+.log div{padding:2px 0;border-bottom:1px solid var(--line)}
+.log div:last-child{border-bottom:0}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
+button:active{transform:none}}
+"#;
 
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Dashboard writes: same-origin only plus the per-run CSRF token, so a
@@ -1123,6 +1342,23 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
             }
+            "/dashboard/rotate-key" => {
+                match rotate_pairing_key(&mut state.config) {
+                    Ok(key) => {
+                        state.pairing_key = Some(key);
+                        state.auth_failures = 0;
+                        state.auth_locked_until = None;
+                        let path = state.config_path.clone();
+                        let config = state.config.clone();
+                        let _ = save_config(&path, &config);
+                        // Log the event only, never key material.
+                        state.log("dashboard", "pairing key rotated", "ok");
+                    }
+                    Err(message) => {
+                        state.log("dashboard", "pairing key rotation", &format!("error {message}"));
+                    }
+                }
+            }
             _ => {}
         }
         let header = tiny_http::Header::from_bytes(&b"Location"[..], &b"/"[..]).unwrap();
@@ -1310,9 +1546,10 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         }
                         Err(message) => {
                             state.log(&tool, &summary2, "error");
+                            let (status, code, message) = tool_error(&message);
                             let _ = request.respond(json_response(
-                                500,
-                                error_json("tool_failed", message, true),
+                                status,
+                                error_json(code, message, status >= 500),
                             ));
                         }
                     }
@@ -1362,9 +1599,10 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     }
                     Err(message) => {
                         state.log(&tool, &summary, "error");
+                        let (status, code, message) = tool_error(&message);
                         let _ = request.respond(json_response(
-                            500,
-                            error_json("tool_failed", message, true),
+                            status,
+                            error_json(code, message, status >= 500),
                         ));
                     }
                 }
@@ -1383,6 +1621,47 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
         404,
         error_json("not_found", "no such route", false),
     ));
+}
+
+/// Best-effort Tailscale detection for the dashboard connection
+/// section. Runs `tailscale status --json` once at startup; failure
+/// just means the dashboard shows setup instructions.
+fn probe_tailscale(state_mutex: std::sync::Arc<Mutex<State>>) {
+    let output = std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .output();
+    let (dns, label) = match output {
+        Ok(out) if out.status.success() => {
+            let parsed: Option<serde_json::Value> =
+                serde_json::from_slice(&out.stdout).ok();
+            let dns = parsed
+                .as_ref()
+                .and_then(|v| v.get("Self"))
+                .and_then(|v| v.get("DNSName"))
+                .and_then(|v| v.as_str())
+                .map(|d| d.trim_end_matches('.').to_string())
+                .filter(|d| !d.is_empty());
+            let backend = parsed
+                .as_ref()
+                .and_then(|v| v.get("BackendState"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            (dns, backend)
+        }
+        _ => (None, "not detected".to_string()),
+    };
+    let mut state = state_mutex.lock().unwrap();
+    state.tailscale_dns = dns;
+    state.tailscale_state = label;
+}
+
+/// Rotate the pairing key in config: new hash in, old key invalid at
+/// once. Returns the new key for one-time dashboard display.
+fn rotate_pairing_key(config: &mut Config) -> Result<String, String> {
+    let key = random_hex(32)?;
+    config.key_hash = sha256_hex(&key);
+    Ok(key)
 }
 
 fn main() {
@@ -1436,6 +1715,8 @@ fn main() {
         tunnel_url: None,
         tunnel_status: "starting".to_string(),
         tunnel_child: std::sync::Arc::new(Mutex::new(None)),
+        tailscale_dns: None,
+        tailscale_state: "checking".to_string(),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -1455,9 +1736,79 @@ fn main() {
         let state = state.clone();
         std::thread::spawn(move || tunnel::supervise(state));
     }
+    {
+        let state = state.clone();
+        std::thread::spawn(move || probe_tailscale(state));
+    }
 
     for request in server.incoming_requests() {
         let state = state.clone();
         std::thread::spawn(move || handle(&state, request));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            port: DEFAULT_PORT,
+            mode: default_mode(),
+            turbo_until: None,
+            key_hash: sha256_hex("old-key"),
+            allowlist: Vec::new(),
+            autostart_asked: false,
+            tunnel_enabled: false,
+            crypto: CryptoConfig::default(),
+        }
+    }
+
+    #[test]
+    fn rotation_invalidates_old_key() {
+        let mut config = test_config();
+        let old_hash = config.key_hash.clone();
+        let new_key = rotate_pairing_key(&mut config).unwrap();
+        assert_eq!(new_key.len(), 64);
+        assert_ne!(config.key_hash, old_hash);
+        assert_eq!(config.key_hash, sha256_hex(&new_key));
+        assert_ne!(config.key_hash, sha256_hex("old-key"));
+    }
+
+    #[test]
+    fn write_text_alias_and_missing_field() {
+        let by_text = serde_json::json!({"text": "a"});
+        let by_content = serde_json::json!({"content": "b"});
+        let empty = serde_json::json!({"text": ""});
+        let missing = serde_json::json!({"path": "x"});
+        assert_eq!(write_text_param(&by_text).unwrap(), "a");
+        assert_eq!(write_text_param(&by_content).unwrap(), "b");
+        assert_eq!(write_text_param(&empty).unwrap(), "");
+        let err = write_text_param(&missing).unwrap_err();
+        assert!(err.starts_with("bad_request: "), "got: {err}");
+    }
+
+    #[test]
+    fn deny_maps_to_403() {
+        let (status, code, _) = tool_error("forbidden: denied directory in path: .ssh");
+        assert_eq!((status, code), (403, "forbidden"));
+        let (status, code, _) = tool_error("bad_request: empty path");
+        assert_eq!((status, code), (400, "bad_request"));
+        let (status, code, _) = tool_error("disk on fire");
+        assert_eq!((status, code), (500, "tool_failed"));
+    }
+
+    #[test]
+    fn tunnel_off_by_default_in_config() {
+        let config: Config = serde_json::from_str(
+            r#"{"port":8765,"key_hash":"x"}"#,
+        )
+        .unwrap();
+        assert!(!config.tunnel_enabled);
+        let existing: Config = serde_json::from_str(
+            r#"{"port":8765,"key_hash":"x","tunnel_enabled":true}"#,
+        )
+        .unwrap();
+        assert!(existing.tunnel_enabled);
     }
 }

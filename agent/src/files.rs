@@ -58,10 +58,10 @@ fn reject_tricky_components(path: &Path) -> Result<(), String> {
         if let Component::Normal(name) = component {
             let name = name.to_string_lossy();
             if name.contains(':') {
-                return Err("alternate data streams are not allowed".to_string());
+                return Err("forbidden: alternate data streams are not allowed".to_string());
             }
             if name.ends_with('.') || name.ends_with(' ') {
-                return Err("path components must not end with a dot or space".to_string());
+                return Err("forbidden: path components must not end with a dot or space".to_string());
             }
         }
     }
@@ -116,7 +116,7 @@ pub fn check_path(
     for_create: bool,
 ) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
-        return Err("empty path".to_string());
+        return Err("bad_request: empty path".to_string());
     }
     let path = PathBuf::from(raw);
     let canon = if for_create {
@@ -132,20 +132,20 @@ pub fn check_path(
     });
     if !allowed {
         return Err(format!(
-            "path is outside the allowlist: {}",
+            "forbidden: path is outside the allowlist: {}",
             canon.display()
         ));
     }
 
     // Hard deny list, applies even inside the allowlist.
     if is_under(&canon, agent_dir) {
-        return Err("the agent config directory is denied".to_string());
+        return Err("forbidden: the agent config directory is denied".to_string());
     }
     for component in canon.components() {
         if let Component::Normal(name) = component {
             let name = name.to_string_lossy().to_lowercase();
             if DENY_DIRS.contains(&name.as_str()) {
-                return Err(format!("denied directory in path: {name}"));
+                return Err(format!("forbidden: denied directory in path: {name}"));
             }
         }
     }
@@ -154,10 +154,10 @@ pub fn check_path(
         // config.json is denied only in the agent dir, checked above, so
         // project config files stay readable.
         if name != "config.json" && DENY_FILES.contains(&name.as_str()) {
-            return Err(format!("denied credential file: {name}"));
+            return Err(format!("forbidden: denied credential file: {name}"));
         }
         if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".pem") {
-            return Err(format!("denied key file: {name}"));
+            return Err(format!("forbidden: denied key file: {name}"));
         }
     }
     Ok(canon)
@@ -406,4 +406,52 @@ pub fn run_command(
         "stdout_truncated": stdout.len() >= OUTPUT_CAP_BYTES,
         "stderr_truncated": stderr.len() >= OUTPUT_CAP_BYTES,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pc-use-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        std::fs::write(dir.join(".ssh").join("id_ed25519"), "secret").unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        dir
+    }
+
+    #[test]
+    fn hard_deny_ssh_is_forbidden() {
+        let root = temp_root("deny");
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        let ssh = root.join(".ssh").to_string_lossy().to_string();
+        let err = check_path(&allowlist, &agent_dir, &ssh, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let key = root
+            .join(".ssh")
+            .join("id_ed25519")
+            .to_string_lossy()
+            .to_string();
+        let err = check_path(&allowlist, &agent_dir, &key, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allowed_file_passes_and_outside_is_forbidden() {
+        let root = temp_root("allow");
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        let notes = root.join("notes.txt").to_string_lossy().to_string();
+        assert!(check_path(&allowlist, &agent_dir, &notes, false).is_ok());
+        let outside = std::env::temp_dir().to_string_lossy().to_string();
+        let err = check_path(&allowlist, &agent_dir, &outside, false).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
