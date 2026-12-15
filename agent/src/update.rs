@@ -193,6 +193,21 @@ fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
+/// PowerShell script that writes the reduced releases list to `file`.
+///
+/// The assignment to $r is load-bearing on Windows PowerShell 5.1:
+/// Invoke-RestMethod returns the JSON array as one object, so piping
+/// it straight into Select-Object yields {"tag_name":null,...}
+/// (live bug in v0.4.2, update_check "no usable release found").
+/// Assigning first, then ForEach-Object, enumerates properly.
+/// Verified live on the user PC 2026-12-15; do not simplify.
+fn check_script(file: &Path) -> String {
+    format!(
+        "$ProgressPreference='SilentlyContinue'; $r = Invoke-RestMethod -Uri '{RELEASES_API}' -Headers @{{'User-Agent'='muse-pc-use'}}; $r | ForEach-Object {{ [pscustomobject]@{{tag_name=$_.tag_name; draft=$_.draft}} }} | ConvertTo-Json | Set-Content -Encoding utf8 {}",
+        ps_quote(file)
+    )
+}
+
 /// Fetch the releases list. No HTTP crate in the agent; PowerShell is
 /// already a hard dependency, same as the cloudflared download.
 #[cfg(windows)]
@@ -200,10 +215,7 @@ pub fn check_latest(agent_dir: &Path) -> Result<Release, String> {
     let dir = agent_dir.join("update");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("releases.json");
-    let script = format!(
-        "$ProgressPreference='SilentlyContinue'; Invoke-RestMethod -Uri '{RELEASES_API}' -Headers @{{'User-Agent'='muse-pc-use'}} | Select-Object tag_name,draft | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8 {}",
-        ps_quote(&file)
-    );
+    let script = check_script(&file);
     powershell_to_file(&script, 30)?;
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let value: serde_json::Value =
@@ -421,5 +433,21 @@ mod tests {
         });
         assert_eq!(select_release(&wrapped_draft).unwrap().tag, "v0.4.2");
         assert!(select_release(&serde_json::json!({"nope": 1})).is_err());
+        // The exact null shape v0.4.2 produced live must refuse.
+        let nulls = serde_json::json!({"tag_name": null, "draft": null});
+        assert!(select_release(&nulls).is_err());
+    }
+
+    #[test]
+    fn check_script_keeps_powershell51_enumeration_form() {
+        // Pin the live-verified form: assignment to $r, then
+        // ForEach-Object. A direct pipe into Select-Object yields
+        // null fields on Windows PowerShell 5.1 (v0.4.2 live bug).
+        let script = check_script(Path::new("C:\\tmp\\releases.json"));
+        assert!(script.contains("$r = Invoke-RestMethod"), "got: {script}");
+        assert!(script.contains("$r | ForEach-Object"), "got: {script}");
+        assert!(script.contains("[pscustomobject]@{tag_name=$_.tag_name; draft=$_.draft}"));
+        assert!(!script.contains("Select-Object"), "got: {script}");
+        assert!(script.contains("Set-Content -Encoding utf8 'C:\\tmp\\releases.json'"));
     }
 }
