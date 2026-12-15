@@ -102,7 +102,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.8.1. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.8.2. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -121,14 +121,15 @@ Prototype v0.8.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   (`format`, `scale` 0.1 to 1.0, `quality`, optional `monitor` index;
   Windows Graphics Capture first (fullscreen and borderless games
   included), then DXGI Desktop Duplication, then GDI BitBlt; the
-  answer names the backend in `capture_method` (`wgc`, `dxgi` or
+  optional `region` crop rect in physical screen pixels, clamped
+  to the frame; the answer names the backend in `capture_method` (`wgc`, `dxgi` or
   `gdi`), carries `capture_fallback_reason` when an earlier backend
   was skipped, and lists monitors with DPI and scaling percent),
   window list, `list_monitors`, `ui_tree` (UI Automation tree of the
   foreground window or desktop with stable element ids, names,
   control types, rectangles and patterns, capped and honest about
   truncation), `clipboard_get`,
-  `list_dir`, `read_file` (chunked with `offset` and `length`, total size
+  `list_dir`, `read_file` (chunked with `offset` and `length` in raw bytes, `encoding: "base64"` for binary content, total size
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
   (literal content search, hard deny respected per file),
   `command_output` (page through the last command output by offset),
@@ -139,7 +140,7 @@ Prototype v0.8.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   id (Invoke and Value patterns first, element center coordinates as
   fallback), `batch` (up to 50 GUI actions in one approved request,
   stops at the first error and on the kill switch), `clipboard_set`
-  (content logged by character count only), atomic `write_file` (with `append` chunks for big files),
+  (content logged by character count only), atomic `write_file` (with `append` chunks for big files, `encoding: "base64"` writes decoded binary bytes),
   `edit_file` (exact string replace, exactly one occurrence, diff preview
   on the Approve card), `create_dir`, `delete_file`, `self_update`,
   `run_command` in PowerShell with timeout, output totals and paging,

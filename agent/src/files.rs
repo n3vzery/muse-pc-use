@@ -259,6 +259,7 @@ pub fn read_file_chunk(
     path: &Path,
     offset: u64,
     length: Option<usize>,
+    base64: bool,
 ) -> Result<serde_json::Value, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -276,6 +277,22 @@ pub fn read_file_chunk(
         .map_err(|e| e.to_string())?;
     let next = offset.saturating_add(buf.len() as u64);
     let more = next < size;
+    if base64 {
+        // Binary transfer: offset and length are raw bytes, the
+        // chunk comes back base64-encoded so zip and DLL files move
+        // in pages exactly like text. Same 1 MB raw cap per call.
+        use base64::Engine;
+        return Ok(serde_json::json!({
+            "binary": buf.contains(&0),
+            "size": size,
+            "total_size": size,
+            "offset": offset,
+            "next_offset": if more { Some(next) } else { None },
+            "encoding": "base64",
+            "truncated": more,
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(&buf),
+        }));
+    }
     if buf.contains(&0) {
         return Ok(serde_json::json!({
             "binary": true,
@@ -322,9 +339,29 @@ fn decode_windows1251(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Decode a base64 write chunk. The cap applies to the decoded
+/// size; an oversized payload is refused before decoding allocates.
+pub fn decode_base64_chunk(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > WRITE_CAP_BYTES / 3 * 4 + 4 {
+        return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|e| format!("bad_request: invalid base64 content: {e}"))?;
+    if bytes.len() > WRITE_CAP_BYTES {
+        return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
+    }
+    Ok(bytes)
+}
+
 /// Atomic write: temp file in the same directory, fsync, rename over target.
 pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
-    if text.len() > WRITE_CAP_BYTES {
+    write_file_bytes(path, text.as_bytes())
+}
+
+pub fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > WRITE_CAP_BYTES {
         return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
     }
     let parent = path.parent().ok_or("path has no parent")?;
@@ -332,7 +369,7 @@ pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
-        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
     }
     std::fs::rename(&temp, path).map_err(|e| {
@@ -345,7 +382,11 @@ pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
 /// the write cap are built in pieces. Creates the file if missing.
 /// Returns the new total size.
 pub fn append_file(path: &Path, text: &str) -> Result<u64, String> {
-    if text.len() > WRITE_CAP_BYTES {
+    append_file_bytes(path, text.as_bytes())
+}
+
+pub fn append_file_bytes(path: &Path, bytes: &[u8]) -> Result<u64, String> {
+    if bytes.len() > WRITE_CAP_BYTES {
         return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
     }
     use std::io::Write;
@@ -354,7 +395,7 @@ pub fn append_file(path: &Path, text: &str) -> Result<u64, String> {
         .append(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     Ok(file.metadata().map(|m| m.len()).unwrap_or(0))
 }
@@ -883,12 +924,12 @@ mod tests {
         let root = temp_root("read-chunk");
         let file = root.join("big.txt");
         std::fs::write(&file, "0123456789abcdef").unwrap();
-        let page = read_file_chunk(&file, 4, Some(4)).unwrap();
+        let page = read_file_chunk(&file, 4, Some(4), false).unwrap();
         assert_eq!(page["text"], "4567");
         assert_eq!(page["total_size"], 16);
         assert_eq!(page["next_offset"], 8);
         assert_eq!(page["truncated"], true);
-        let last = read_file_chunk(&file, 12, Some(100)).unwrap();
+        let last = read_file_chunk(&file, 12, Some(100), false).unwrap();
         assert_eq!(last["text"], "cdef");
         assert!(last["next_offset"].is_null());
         assert_eq!(last["truncated"], false);
@@ -912,6 +953,68 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "alpha BETA alpha\ngamma\n"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_base64_roundtrip_with_zero_bytes() {
+        let root = temp_root("b64-roundtrip");
+        let file = root.join("blob.bin");
+        let original: Vec<u8> = (0u32..5000).map(|i| (i % 256) as u8).collect();
+        assert!(original.contains(&0));
+        // Chunked append of base64-decoded bytes builds the file.
+        use base64::Engine;
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let first = decode_base64_chunk(&enc(&original[..2000])).unwrap();
+        write_file_bytes(&file, &first).unwrap();
+        let rest = decode_base64_chunk(&enc(&original[2000..])).unwrap();
+        let size = append_file_bytes(&file, &rest).unwrap();
+        assert_eq!(size, 5000);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        // Paged base64 read returns raw-byte offsets.
+        let page = read_file_chunk(&file, 255, Some(4), true).unwrap();
+        assert_eq!(page["encoding"], "base64");
+        assert_eq!(page["binary"], true);
+        assert_eq!(page["next_offset"], 259);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(page["content_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, original[255..259]);
+        // Text read of the same file still refuses content.
+        let text = read_file_chunk(&file, 0, Some(16), false).unwrap();
+        assert_eq!(text["binary"], true);
+        assert!(text.get("text").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn base64_invalid_and_cap_errors() {
+        let err = decode_base64_chunk("not!base64!!").unwrap_err();
+        assert!(err.starts_with("bad_request: invalid base64"), "got: {err}");
+        let huge = "A".repeat(WRITE_CAP_BYTES / 3 * 4 + 8);
+        let err = decode_base64_chunk(&huge).unwrap_err();
+        assert!(err.contains("byte cap"), "got: {err}");
+        let root = temp_root("b64-cap");
+        let file = root.join("big.bin");
+        let err = write_file_bytes(&file, &vec![0u8; WRITE_CAP_BYTES + 1]).unwrap_err();
+        assert!(err.contains("byte cap"), "got: {err}");
+        let err = append_file_bytes(&file, &vec![0u8; WRITE_CAP_BYTES + 1]).unwrap_err();
+        assert!(err.contains("byte cap"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn base64_paths_still_hit_hard_deny() {
+        // Deny is in check_path, shared by text and base64 paths:
+        // a denied target is refused before any decode or write.
+        let root = temp_root("b64-deny");
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        for raw in [root.join(".ssh").join("new_key"), root.join("server.pem")] {
+            let err =
+                check_path(&allowlist, &agent_dir, &raw.to_string_lossy(), true, true).unwrap_err();
+            assert!(err.starts_with("forbidden: "), "got: {err}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

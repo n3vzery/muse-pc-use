@@ -150,6 +150,27 @@ shows only the character count, never the sent text.
   first; Observe cannot. Downgrades need `allow_downgrade: true`.
   Rerunning the installer command still works too. Config, allowlist
   and pairing key survive either way.
+- `run_command` and `job_start` require `cwd`: an existing folder
+  inside the allowlist (whole disk in Turbo). Omitting it fails with
+  `bad_request: empty path`, learned live; it is never defaulted to
+  the profile. `term_start` cwd is optional and defaults sensibly.
+- Binary transfer since v0.8.2: `read_file` with
+  `encoding: "base64"` returns the chunk as `content_base64`, with
+  `offset` and `length` in raw bytes (1 MB raw cap per call, page
+  with `next_offset`). `write_file` with `encoding: "base64"`
+  decodes the `text` field and writes raw bytes; `append: true`
+  appends decoded bytes, so a zip or DLL moves in chunks under the
+  8 MB decoded cap per call. Deny list, allowlist and approvals are
+  identical to the text paths. Verify transfers by hash on both
+  sides, and clean up test files.
+- Screenshot `region` since v0.8.2: optional
+  `{x, y, width, height}` in physical screen pixels, the same
+  coordinate space as clicks and window rects, cropped server-side
+  before encoding and clamped to the frame. The answer reports the
+  region actually used; a region fully off-screen or with
+  non-positive size is a clean `bad_request`. Prefer a region crop
+  of the target window over a full-screen frame: smaller and more
+  private.
 - Harness depth since v0.4.1: `read_file` pages with `offset` and
   `length` and reports `total_size` and `next_offset`; `write_file`
   with `append: true` writes big files in chunks; `grep_files`
@@ -239,10 +260,26 @@ shows only the character count, never the sent text.
   watchdogs when diagnosing: update restart evidence is
   `update/watchdog.log`, crash revival evidence is
   `watchdog.log` in the agent folder.
+- Live kill test passed 2026-12-15: agent pid killed by hand,
+  health answered again in about 45 s, `restart_count` 1, watchdog
+  pid unchanged, persistent Turbo back by itself.
 - If health returns 502 through Tailscale while the PC is awake,
   the agent or the watchdog is dead; on v0.8.1 that should
   self-heal within about a minute. If it does not, the user
   relaunches the agent once and Muse reads `watchdog.log` first.
+
+## Tool list (43 tools, checked against the registry)
+
+Read: health, screenshot, list_windows, list_monitors, ui_tree,
+clipboard_get, list_dir, read_file, stat, search_files, grep_files,
+command_output, update_check, term_read, term_status, job_status,
+job_output, list_processes, watch_poll. Mutating: click, move_mouse,
+scroll, type_text, key, click_element, type_element, batch,
+clipboard_set, write_file, edit_file, create_dir, delete_file,
+run_command, self_update, term_start, term_send, term_interrupt,
+term_stop, job_start, job_cancel, kill_process, watch_start,
+watch_stop. REST and MCP expose the same 43; a tool being listed
+does not mean the current mode allows it.
 
 ## v0.8.0 notes: WGC capture
 

@@ -118,6 +118,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "scale": n("0.1 to 1.0"),
             "quality": i("JPEG quality 1 to 100"),
             "monitor": i("Optional monitor index to crop to"),
+            "region": {"type": "object", "description": "Optional crop rect in physical screen pixels, clamped to the frame", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "width": {"type": "integer"}, "height": {"type": "integer"}}, "required": ["x", "y", "width", "height"]},
         }), &[]), true, false),
         tool("list_windows", "List top-level windows", schema(json!({}), &[]), true, false),
         tool("list_monitors", "Monitors with rect, primary flag, DPI and scale percent", schema(json!({}), &[]), true, false),
@@ -161,11 +162,13 @@ pub fn tool_definitions() -> Vec<Value> {
             "text": s("Clipboard text"),
         }), &["text"]), false, false),
         tool("list_dir", "List a folder", schema(json!({"path": path()}), &["path"]), true, false),
-        tool("read_file", "Read a text file chunk with offset and length paging", schema(json!({
-            "path": path(), "offset": i("Byte offset"), "length": i("Bytes to read"),
+        tool("read_file", "Read a file chunk with offset and length paging in raw bytes; encoding base64 returns binary content as content_base64", schema(json!({
+            "path": path(), "offset": i("Byte offset"), "length": i("Bytes to read, cap 1 MB"),
+            "encoding": {"type": "string", "enum": ["text", "base64"]},
         }), &["path"]), true, false),
-        tool("write_file", "Write a text file atomically, or append a chunk with append=true", schema(json!({
-            "path": path(), "text": s("File content"), "append": b("Append instead of replace"),
+        tool("write_file", "Write a file atomically, or append a chunk with append=true; encoding base64 writes decoded binary bytes from the text field", schema(json!({
+            "path": path(), "text": s("File content, base64 when encoding is base64"), "append": b("Append instead of replace"),
+            "encoding": {"type": "string", "enum": ["text", "base64"]},
         }), &["path", "text"]), false, false),
         tool("edit_file", "Replace one exact string occurrence in a file; the Approve card shows a diff preview", schema(json!({
             "path": path(), "old": s("Exact string to replace, must occur once"), "new": s("Replacement"),

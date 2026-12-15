@@ -100,6 +100,34 @@ pub fn crop_rgba(
     })
 }
 
+/// Parse an optional screenshot region {x, y, width, height} in
+/// physical screen pixels, the same coordinate space as clicks and
+/// monitor rects. Cropping itself clamps to the captured frame in
+/// crop_rgba; here only shape and positivity are validated, so a
+/// malformed region is a clean caller error, never a panic.
+pub fn parse_region(body: &serde_json::Value) -> Result<Option<(i32, i32, i32, i32)>, String> {
+    let Some(region) = body.get("region") else {
+        return Ok(None);
+    };
+    if region.is_null() {
+        return Ok(None);
+    }
+    let field = |name: &str| -> Result<i32, String> {
+        region
+            .get(name)
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| {
+                format!("bad_request: screenshot region needs integer x, y, width, height (missing {name})")
+            })
+    };
+    let (x, y, width, height) = (field("x")?, field("y")?, field("width")?, field("height")?);
+    if width <= 0 || height <= 0 {
+        return Err("bad_request: screenshot region width and height must be positive".to_string());
+    }
+    Ok(Some((x, y, width, height)))
+}
+
 pub fn encode_png(frame: &RawFrame) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
@@ -299,6 +327,34 @@ mod tests {
         let c = crop_rgba(&f, -20, 20, 50, 10).unwrap();
         assert_eq!((c.width, c.height, c.x, c.y), (40, 10, -10, 20));
         assert!(crop_rgba(&f, 500, 500, 10, 10).is_err());
+    }
+
+    #[test]
+    fn region_parse_valid_invalid_and_clamp() {
+        let ok = serde_json::json!({"region": {"x": -20, "y": 20, "width": 50, "height": 10}});
+        assert_eq!(parse_region(&ok).unwrap(), Some((-20, 20, 50, 10)));
+        assert_eq!(parse_region(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            parse_region(&serde_json::json!({"region": null})).unwrap(),
+            None
+        );
+        for bad in [
+            serde_json::json!({"region": {"x": 0, "y": 0, "width": 0, "height": 10}}),
+            serde_json::json!({"region": {"x": 0, "y": 0, "width": 10, "height": -5}}),
+            serde_json::json!({"region": {"x": 0, "y": 0, "width": 10}}),
+            serde_json::json!({"region": {"x": 0.5, "y": 0, "width": 10, "height": 10}}),
+            serde_json::json!({"region": "top-left"}),
+        ] {
+            let err = parse_region(&bad).unwrap_err();
+            assert!(err.starts_with("bad_request: "), "got: {err}");
+        }
+        // A region partly off-screen clamps to the frame, and a
+        // region fully off-screen is a clean error.
+        let f = frame(100, 50, [9, 9, 9, 255]);
+        let (x, y, w, h) = parse_region(&ok).unwrap().unwrap();
+        let c = crop_rgba(&f, x, y, w, h).unwrap();
+        assert_eq!((c.width, c.height, c.x, c.y), (40, 10, -10, 20));
+        assert!(crop_rgba(&f, 5000, 5000, 10, 10).is_err());
     }
 
     #[test]

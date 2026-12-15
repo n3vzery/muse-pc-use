@@ -310,6 +310,20 @@ Exit criterion: kill the agent on a real PC with nobody present
 and health answers again within about a minute, in the same mode
 (persistent Turbo included), with the restart in `watchdog.log`.
 
+## v0.8.2 Binary transfer and screenshot region (shipped)
+
+- [x] `read_file` and `write_file` take `encoding: "base64"` for
+      binary chunks (zip, DLL) with raw-byte paging and append;
+      deny, allowlist, approvals and caps unchanged in meaning
+- [x] Screenshot `region` crop in physical screen pixels,
+      clamped server-side, actual region reported in the answer
+- [x] MUSE.md accuracy pass: cwd requirement, binary chunking,
+      region crop, watchdog live kill test (about 45 s revival),
+      full 43-tool list checked against the registry
+
+Exit criterion: binary roundtrip with zero bytes and a region
+screenshot verified live on a real PC after self-update.
+
 ## v1.0.0
 
 - [ ] Public tunnel or relay mode hardened after a separate security audit

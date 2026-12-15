@@ -795,14 +795,17 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             body.get("pid").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "write_file" => format!(
-            "path={} chars={} append={}",
+            "path={} chars={} append={} encoding={}",
             body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
             write_text_param(body)
                 .map(|t| t.chars().count())
                 .unwrap_or(0),
             body.get("append")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
+                .unwrap_or(false),
+            body.get("encoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
         ),
         // Edit strings are file contents: lengths only in the log.
         "edit_file" => format!(
@@ -891,7 +894,17 @@ fn run_file_tool(
                 .get("length")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            checked(false).and_then(|p| files::read_file_chunk(&p, offset, length))
+            match body.get("encoding").and_then(|v| v.as_str()) {
+                None | Some("text") | Some("utf-8") => {
+                    checked(false).and_then(|p| files::read_file_chunk(&p, offset, length, false))
+                }
+                Some("base64") => {
+                    checked(false).and_then(|p| files::read_file_chunk(&p, offset, length, true))
+                }
+                Some(other) => Err(format!(
+                    "bad_request: read_file encoding must be base64 or omitted, got {other}"
+                )),
+            }
         }
         "grep_files" => {
             let pattern = body.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -947,13 +960,28 @@ fn run_file_tool(
                         .get("append")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    checked(true).and_then(|p| {
-                        if append {
-                            files::append_file(&p, text)
-                                .map(|size| serde_json::json!({"ok": true, "size": size}))
-                        } else {
-                            files::write_file(&p, text).map(|_| serde_json::json!({"ok": true}))
-                        }
+                    // encoding base64 carries binary chunks (zip,
+                    // DLL) in the same text field; deny, allowlist
+                    // and approval are the shared checked() path.
+                    let decoded = match body.get("encoding").and_then(|v| v.as_str()) {
+                        None | Some("text") | Some("utf-8") => Ok(None),
+                        Some("base64") => files::decode_base64_chunk(text).map(Some),
+                        Some(other) => Err(format!(
+                            "bad_request: write_file encoding must be base64 or omitted, got {other}"
+                        )),
+                    };
+                    decoded.and_then(|bytes| {
+                        checked(true).and_then(|p| match (append, bytes) {
+                            (true, Some(bytes)) => files::append_file_bytes(&p, &bytes)
+                                .map(|size| serde_json::json!({"ok": true, "size": size})),
+                            (false, Some(bytes)) => files::write_file_bytes(&p, &bytes)
+                                .map(|_| serde_json::json!({"ok": true, "size": bytes.len()})),
+                            (true, None) => files::append_file(&p, text)
+                                .map(|size| serde_json::json!({"ok": true, "size": size})),
+                            (false, None) => {
+                                files::write_file(&p, text).map(|_| serde_json::json!({"ok": true}))
+                            }
+                        })
                     })
                 }
                 Err(message) => Err(message),
@@ -1309,6 +1337,14 @@ fn screenshot_value(
         })?;
         work = gui::crop_rgba(&work, monitor.x, monitor.y, monitor.width, monitor.height)?;
     }
+    // Optional region crop in physical screen pixels, clamped to
+    // the captured frame. Applied after the monitor crop, in the
+    // same screen coordinate space, so a window rect from
+    // list_windows can be passed as-is.
+    let region = gui::parse_region(body)?;
+    if let Some((x, y, width, height)) = region {
+        work = gui::crop_rgba(&work, x, y, width, height)?;
+    }
     let scaled = gui::scale_rgba(&work, scale);
     let bytes = if format == "jpeg" {
         gui::encode_jpeg(&scaled, quality as u8)?
@@ -1325,6 +1361,11 @@ fn screenshot_value(
         "capture_method": frame.method,
         "capture_fallback_reason": frame.fallback_reason,
         "screen": {"x": work.x, "y": work.y, "width": work.width, "height": work.height},
+        "region": if region.is_some() {
+            serde_json::json!({"x": work.x, "y": work.y, "width": work.width, "height": work.height})
+        } else {
+            serde_json::Value::Null
+        },
         "cursor": {"x": cursor.0, "y": cursor.1},
         "monitors": win_gui::list_monitors(),
     }))
