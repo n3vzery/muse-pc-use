@@ -16,7 +16,11 @@ Write-Host 'muse-pc-use installer' -ForegroundColor Cyan
 
 # 1. Find the latest release and its assets.
 try {
-    $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
+    # Not /releases/latest: that endpoint skips prereleases, and every
+    # release so far is a prerelease. Take the newest release of any kind.
+    $releases = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
+    $release = $releases | Select-Object -First 1
+    if (-not $release) { throw 'no releases' }
 } catch {
     Fail "No release found for $Repo yet. The project is still in design stage."
     return
