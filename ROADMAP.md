@@ -150,25 +150,37 @@ Exit criterion: Muse can do a full edit, build and test loop on the PC
 without the user touching the keyboard, and a 50 MB log is paged or
 grepped, never truncated silently.
 
-## v0.5.0 GUI reliability: elements, not pixels
+## v0.5.0 GUI reliability: elements, not pixels (shipped)
 
-Today clicks are by screenshot coordinates and capture is GDI BitBlt
-(a 1350x1080 PNG was 634 KB live). Each GUI step costs a screenshot,
-a think and a click, and lands where the pixels said, not where the
+Clicks were by screenshot coordinates and capture was GDI BitBlt
+(a 1350x1080 PNG was 634 KB live). Each GUI step cost a screenshot,
+a think and a click, and landed where the pixels said, not where the
 control is.
 
-- [ ] UI Automation tree with element ids, click and type by element,
-      coordinates only as fallback
-- [ ] DXGI Desktop Duplication capture instead of GDI BitBlt, with
-      Windows Graphics Capture where it helps fullscreen apps
-- [ ] JPEG scaled screenshots, so a frame costs tens of KB, not
-      hundreds
-- [ ] Batch action sequences in one request
-- [ ] Clipboard read and write
+- [x] UI Automation tree with element ids, click and type by element
+      (Invoke and Value patterns first), coordinates only as fallback
+- [x] DXGI Desktop Duplication capture with GDI BitBlt fallback
+      (rotated monitors and DXGI failures fall back, the screenshot
+      answer names the backend). Windows Graphics Capture not added:
+      DXGI covers the fullscreen cases WGC would help, revisit only
+      on a proven gap
+- [x] JPEG scaled screenshots (`format`, `scale`, `quality`,
+      `monitor`), PNG still the default
+- [x] Batch action sequences in one request (GUI actions only,
+      capped, stops on error and on the kill switch)
+- [x] Clipboard read and write (text, content never logged)
 - [ ] Multi-monitor and DPI verification at 100, 125 and 150 percent
+      on real hardware: monitors and per-monitor DPI are reported
+      and coordinates are physical pixels, but the two-monitor
+      mixed-scaling click test still has to run on a real PC
 
 Exit criterion: clicks land on the intended element on a two-monitor PC
-at mixed scaling, verified on real hardware.
+at mixed scaling, verified on real hardware. Code shipped in v0.5.0;
+the hardware verification is the remaining step.
+
+Releases are full GitHub releases since v0.5.0, no longer
+prereleases. The installer and self-update already read the release
+list, so they include full releases unchanged.
 
 ## Windows boundaries: fixable and not
 

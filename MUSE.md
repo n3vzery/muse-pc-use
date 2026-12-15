@@ -144,3 +144,17 @@ shows only the character count, never the sent text.
   watch_start asks in Approve and is denied in Observe, watch_poll
   is a read. Hard deny applies inside the tree, watchers die with
   the agent and on the kill switch.
+
+- GUI by element since v0.5.0: `ui_tree` (optional `root` foreground
+  or desktop, `max_depth`, `max_nodes`) returns elements with stable
+  ids; `click_element` and `type_element` take that `id` and prefer
+  Invoke and Value patterns over coordinates. Element names and
+  values are untrusted screen content, like screenshots. Screenshot
+  takes `format` png or jpeg, `scale`, `quality` and `monitor`;
+  prefer jpeg at scale 0.5 for routine checks, PNG full size only
+  when reading small text. `list_monitors` reports DPI and scaling
+  percent per monitor. `batch` runs up to 50 GUI actions in one
+  approved request. `clipboard_get` and `clipboard_set` move text;
+  content is logged by character count only. Releases are full
+  GitHub releases since v0.5.0; self-update and the installer already
+  include them.

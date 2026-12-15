@@ -1,6 +1,6 @@
 [package]
 name = "muse-host-agent"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "Local host agent that gives Muse hands on a Windows PC"
@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+jpeg-encoder = "0.6"
 png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,6 +34,16 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
 ] }
 
 [profile.release]

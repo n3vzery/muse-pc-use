@@ -73,10 +73,9 @@ pub fn virtual_screen() -> ScreenInfo {
     }
 }
 
-/// Capture the whole virtual screen as PNG bytes.
-/// Prototype uses GDI BitBlt. TODO: DXGI Desktop Duplication per monitor,
-/// which is faster and handles hardware overlays better.
-pub fn screenshot_png() -> Result<(Vec<u8>, ScreenInfo), String> {
+/// GDI BitBlt capture of the virtual screen as a raw RGBA frame.
+/// Fallback when DXGI Desktop Duplication is unavailable.
+pub fn capture_gdi() -> Result<crate::gui::RawFrame, String> {
     let screen = virtual_screen();
     if screen.width <= 0 || screen.height <= 0 {
         return Err("virtual screen has no size".to_string());
@@ -146,19 +145,14 @@ pub fn screenshot_png() -> Result<(Vec<u8>, ScreenInfo), String> {
         pixels
     };
 
-    let mut png_bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("png header: {e}"))?;
-        writer
-            .write_image_data(&rgba)
-            .map_err(|e| format!("png data: {e}"))?;
-    }
-    Ok((png_bytes, screen))
+    Ok(crate::gui::RawFrame {
+        rgba,
+        width: w as u32,
+        height: h as u32,
+        x: screen.x,
+        y: screen.y,
+        method: "gdi",
+    })
 }
 
 #[derive(Serialize)]
@@ -274,7 +268,12 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
     }
 }
 
-fn mouse_input(x: i32, y: i32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+fn mouse_input(
+    x: i32,
+    y: i32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    data: i32,
+) -> INPUT {
     let screen = virtual_screen();
     // Absolute coordinates are normalized to 0..65535 across the virtual desk.
     let nx = if screen.width > 1 {
@@ -454,7 +453,10 @@ pub fn key_combo(combo: &str) -> Result<(), String> {
             None => return Err(format!("unknown key: {part}")),
         }
     }
-    let mut inputs: Vec<INPUT> = vks.iter().map(|vk| key_input(*vk, 0, false, false)).collect();
+    let mut inputs: Vec<INPUT> = vks
+        .iter()
+        .map(|vk| key_input(*vk, 0, false, false))
+        .collect();
     inputs.extend(vks.iter().rev().map(|vk| key_input(*vk, 0, false, true)));
     send(&inputs)
 }
@@ -516,14 +518,13 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             KEY_SET_VALUE,
             &mut key,
         )
-        .ok().map_err(|e| format!("open Run key: {e}"))?;
+        .ok()
+        .map_err(|e| format!("open Run key: {e}"))?;
         let result = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let value = wide(&format!("\"{}\"", exe.display()));
-            let bytes: &[u8] = std::slice::from_raw_parts(
-                value.as_ptr() as *const u8,
-                value.len() * 2,
-            );
+            let bytes: &[u8] =
+                std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
             RegSetValueExW(
                 key,
                 PCWSTR(wide(RUN_VALUE).as_ptr()),
@@ -531,7 +532,8 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
                 REG_SZ,
                 Some(bytes),
             )
-            .ok().map_err(|e| format!("set Run value: {e}"))
+            .ok()
+            .map_err(|e| format!("set Run value: {e}"))
         } else {
             // Already absent counts as off.
             let _ = RegDeleteValueW(key, PCWSTR(wide(RUN_VALUE).as_ptr()));
@@ -571,9 +573,11 @@ pub fn assign_kill_on_close(pid: u32) {
             // with full access for our own child.
             if AssignProcessToJobObject(job, process).is_err() {
                 let _ = CloseHandle(process);
-                if let Ok(process) =
-                    OpenProcess(windows::Win32::System::Threading::PROCESS_ALL_ACCESS, false, pid)
-                {
+                if let Ok(process) = OpenProcess(
+                    windows::Win32::System::Threading::PROCESS_ALL_ACCESS,
+                    false,
+                    pid,
+                ) {
                     let _ = AssignProcessToJobObject(job, process);
                     let _ = CloseHandle(process);
                 }

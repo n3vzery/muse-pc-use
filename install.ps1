@@ -16,8 +16,9 @@ Write-Host 'muse-pc-use installer' -ForegroundColor Cyan
 
 # 1. Find the latest release and its assets.
 try {
-    # Not /releases/latest: that endpoint skips prereleases, and every
-    # release so far is a prerelease. Take the newest release of any kind.
+    # Take the newest release of any kind from the list endpoint.
+    # Full releases since v0.5.0; older ones were prereleases, and
+    # /releases/latest would have skipped those.
     $releases = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
     $release = $releases | Select-Object -First 1
     if (-not $release) { throw 'no releases' }

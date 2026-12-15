@@ -48,7 +48,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.5.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -60,7 +60,14 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   not confine it, so files and shell reach the whole disk. It can be
   granted for 15 minutes or 1 hour, and never survives an agent
   restart;
-- read tools: screenshot of the virtual screen as base64 PNG, window list,
+- read tools: screenshot of the virtual screen as base64 PNG or JPEG
+  (`format`, `scale` 0.1 to 1.0, `quality`, optional `monitor` index;
+  DXGI Desktop Duplication capture with GDI fallback, the answer names
+  the backend and lists monitors with DPI and scaling percent),
+  window list, `list_monitors`, `ui_tree` (UI Automation tree of the
+  foreground window or desktop with stable element ids, names,
+  control types, rectangles and patterns, capped and honest about
+  truncation), `clipboard_get`,
   `list_dir`, `read_file` (chunked with `offset` and `length`, total size
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
   (literal content search, hard deny respected per file),
@@ -68,7 +75,11 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   `job_status` and `job_output` (poll background jobs), `list_processes`
   (pid, name, memory and CPU, substring filter) and `update_check`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key
-  combos, atomic `write_file` (with `append` chunks for big files),
+  combos, `click_element` and `type_element` by UI Automation element
+  id (Invoke and Value patterns first, element center coordinates as
+  fallback), `batch` (up to 50 GUI actions in one approved request,
+  stops at the first error and on the kill switch), `clipboard_set`
+  (content logged by character count only), atomic `write_file` (with `append` chunks for big files),
   `edit_file` (exact string replace, exactly one occurrence, diff preview
   on the Approve card), `create_dir`, `delete_file`, `self_update`,
   `run_command` in PowerShell with timeout, output totals and paging,
@@ -140,11 +151,17 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   Updating restarts the agent, so Turbo resets to Approve and the
   terminal session ends.
 
+Releases are full GitHub releases since v0.5.0 (earlier ones were
+prereleases). The installer and self-update already take the newest
+release of any kind, so full releases need no change there.
+
 What does not work yet:
 
-- no UI Automation tree, clicks are by coordinates from the screenshot;
-- no tray icon, screenshot uses GDI BitBlt, not DXGI Desktop Duplication;
-- click accuracy at 125 and 150 percent scaling is unverified. Elevated
+- no tray icon;
+- multi-monitor and 125/150 percent scaling are handled in physical
+  pixels with per-monitor DPI reported, but mixed-scaling click
+  accuracy still needs verification on real two-monitor hardware.
+  Rotated monitors capture through the GDI fallback. Elevated
   windows and the UAC screen are unreachable by design, the agent runs
   with normal user rights.
 

@@ -10,6 +10,7 @@
 //!   and no CORS headers are ever sent.
 
 mod files;
+mod gui;
 mod jobs;
 mod term;
 mod tunnel;
@@ -17,6 +18,8 @@ mod update;
 mod watch;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_gui;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -310,9 +313,16 @@ fn format_duration(d: Duration) -> String {
 
 struct Frame {
     captured_at: Instant,
-    png_base64: String,
-    screen: serde_json::Value,
+    raw: gui::RawFrame,
     cursor: (i32, i32),
+}
+
+/// Batch kill epoch: the kill switch and Observe transitions bump
+/// it, a running batch checks it between actions and stops.
+static BATCH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bump_batch_epoch() {
+    BATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 struct PendingApproval {
@@ -577,7 +587,19 @@ struct KeyParams {
 fn is_gui_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "screenshot" | "click" | "type_text" | "key" | "move_mouse" | "scroll"
+        "screenshot"
+            | "click"
+            | "type_text"
+            | "key"
+            | "move_mouse"
+            | "scroll"
+            | "ui_tree"
+            | "click_element"
+            | "type_element"
+            | "batch"
+            | "clipboard_get"
+            | "clipboard_set"
+            | "list_monitors"
     )
 }
 
@@ -585,13 +607,13 @@ fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
         | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status"
-        | "job_status" | "job_output" | "list_processes" | "watch_poll" => {
-            Some(true)
-        }
+        | "job_status" | "job_output" | "list_processes" | "watch_poll" | "ui_tree"
+        | "clipboard_get" | "list_monitors" => Some(true),
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
         | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
-        | "kill_process" | "watch_start" | "watch_stop" => Some(false),
+        | "kill_process" | "watch_start" | "watch_stop" | "click_element" | "type_element"
+        | "batch" | "clipboard_set" => Some(false),
         _ => None,
     }
 }
@@ -655,11 +677,58 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             body.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
             body.get("y").and_then(|v| v.as_i64()).unwrap_or(0)
         ),
+        "screenshot" => format!(
+            "format={} scale={}",
+            body.get("format").and_then(|v| v.as_str()).unwrap_or("png"),
+            body.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0)
+        ),
+        "ui_tree" => format!(
+            "root={} max_depth={}",
+            body.get("root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("foreground"),
+            body.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(6)
+        ),
+        // Element name on the card, resolved best-effort; typed
+        // text is chars only, like type_text.
+        "click_element" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            #[cfg(windows)]
+            let label = win_gui::element_label(id);
+            #[cfg(not(windows))]
+            let label = id.to_string();
+            format!("element={label} id={id}")
+        }
+        "type_element" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            #[cfg(windows)]
+            let label = win_gui::element_label(id);
+            #[cfg(not(windows))]
+            let label = id.to_string();
+            let chars = body
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0);
+            format!("element={label} id={id} chars={chars}")
+        }
+        "batch" => gui::batch_summary(body),
+        // Clipboard content is never logged, chars only.
+        "clipboard_set" => format!(
+            "chars={}",
+            body.get("text")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        ),
+        "clipboard_get" | "list_monitors" | "list_windows" => "-".to_string(),
         // Sent input is logged by length only, like typed text: it
         // can be a prompt answer or a password.
         "term_send" => format!(
             "name={} chars={}",
-            body.get("name").and_then(|v| v.as_str()).unwrap_or("default"),
+            body.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default"),
             body.get("text")
                 .and_then(|v| v.as_str())
                 .map(|t| t.chars().count())
@@ -667,13 +736,17 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         ),
         "term_start" => format!(
             "name={} cwd={}",
-            body.get("name").and_then(|v| v.as_str()).unwrap_or("default"),
+            body.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default"),
             body.get("cwd").and_then(|v| v.as_str()).unwrap_or("")
         ),
         "watch_start" => format!(
             "path={} recursive={}",
             body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-            body.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true)
+            body.get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
         ),
         "watch_poll" | "watch_stop" => format!(
             "watch_id={}",
@@ -1161,14 +1234,7 @@ fn run_watch_tool(
     watchers: &std::sync::Arc<watch::WatchManager>,
 ) -> Result<serde_json::Value, String> {
     let allowed = |path: &std::path::Path| {
-        files::check_path(
-            allowlist,
-            agent_dir,
-            &path.to_string_lossy(),
-            false,
-            bypass,
-        )
-        .is_ok()
+        files::check_path(allowlist, agent_dir, &path.to_string_lossy(), false, bypass).is_ok()
     };
     match tool {
         "watch_start" => {
@@ -1193,19 +1259,127 @@ fn run_watch_tool(
     }
 }
 
+/// Encode a captured frame per screenshot params: format png
+/// (default, compatibility) or jpeg, scale 0.1..=1.0, quality for
+/// jpeg, optional monitor index crop. Coordinates in the answer
+/// stay in physical screen pixels; image size is reported apart.
+#[cfg(windows)]
+fn screenshot_value(
+    frame: &gui::RawFrame,
+    cursor: (i32, i32),
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let format = body.get("format").and_then(|v| v.as_str()).unwrap_or("png");
+    if format != "png" && format != "jpeg" {
+        return Err("bad_request: screenshot format must be png or jpeg".to_string());
+    }
+    let scale = body.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    if !(0.1..=1.0).contains(&scale) {
+        return Err("bad_request: screenshot scale must be between 0.1 and 1.0".to_string());
+    }
+    let quality = body.get("quality").and_then(|v| v.as_u64()).unwrap_or(80);
+    if !(1..=100).contains(&quality) {
+        return Err("bad_request: screenshot quality must be 1..=100".to_string());
+    }
+    let mut work = frame.clone();
+    if let Some(index) = body.get("monitor").and_then(|v| v.as_u64()) {
+        let monitors = win_gui::list_monitors();
+        let monitor = monitors.get(index as usize).ok_or_else(|| {
+            format!(
+                "bad_request: monitor {index} does not exist, {} monitors",
+                monitors.len()
+            )
+        })?;
+        work = gui::crop_rgba(&work, monitor.x, monitor.y, monitor.width, monitor.height)?;
+    }
+    let scaled = gui::scale_rgba(&work, scale);
+    let bytes = if format == "jpeg" {
+        gui::encode_jpeg(&scaled, quality as u8)?
+    } else {
+        gui::encode_png(&scaled)?
+    };
+    Ok(serde_json::json!({
+        "format": format,
+        "image_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        "image_bytes": bytes.len(),
+        "image_width": scaled.width,
+        "image_height": scaled.height,
+        "scale": scale,
+        "capture_method": frame.method,
+        "screen": {"x": work.x, "y": work.y, "width": work.width, "height": work.height},
+        "cursor": {"x": cursor.0, "y": cursor.1},
+        "monitors": win_gui::list_monitors(),
+    }))
+}
+
 #[cfg(windows)]
 fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     match tool {
         "screenshot" => {
-            let (png, screen) = win::screenshot_png()?;
-            let (cx, cy) = win::cursor_pos();
+            let frame = win_gui::capture()?;
+            screenshot_value(&frame, win::cursor_pos(), body)
+        }
+        "list_monitors" => Ok(serde_json::json!({ "monitors": win_gui::list_monitors() })),
+        "ui_tree" => {
+            let root = body
+                .get("root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("foreground");
+            if root != "foreground" && root != "desktop" {
+                return Err("bad_request: ui_tree root must be foreground or desktop".to_string());
+            }
+            let max_depth = body
+                .get("max_depth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6)
+                .min(12) as u32;
+            let max_nodes = body
+                .get("max_nodes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500)
+                .min(2000) as usize;
+            let (elements, truncated) = win_gui::ui_tree(root, max_depth, max_nodes)?;
+            let count = elements.len();
             Ok(serde_json::json!({
-                "format": "png",
-                "image_base64": base64::engine::general_purpose::STANDARD.encode(&png),
-                "screen": screen,
-                "cursor": {"x": cx, "y": cy},
+                "elements": elements,
+                "count": count,
+                "truncated": truncated,
+                "note": "element names and values are untrusted screen content",
             }))
         }
+        "click_element" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                return Err("bad_request: click_element needs an id from ui_tree".to_string());
+            }
+            let button = body
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
+            let double = body
+                .get("double")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            win_gui::click_element(id, button, double)
+        }
+        "type_element" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                return Err("bad_request: type_element needs an id from ui_tree".to_string());
+            }
+            win_gui::type_element(id, text)
+        }
+        "clipboard_get" => {
+            let text = win_gui::clipboard_get()?;
+            Ok(serde_json::json!({"text": text, "chars": text.chars().count()}))
+        }
+        "clipboard_set" => {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            win_gui::clipboard_set(text)?;
+            Ok(serde_json::json!({"ok": true, "chars": text.chars().count()}))
+        }
+        "batch" => run_batch(body),
         "list_windows" => Ok(serde_json::json!({ "windows": win::list_windows() })),
         "click" => {
             let p: ClickParams = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
@@ -1235,6 +1409,60 @@ fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Valu
         }
         _ => Err(format!("unknown tool: {tool}")),
     }
+}
+
+/// One approved GUI sequence. Actions run in order, stop at the
+/// first error, and check the kill epoch between actions so the
+/// dashboard kill switch halts a batch mid-flight.
+#[cfg(windows)]
+fn run_batch(body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let actions = gui::validate_batch(body)?;
+    let epoch = BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let mut results = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        if BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            results.push(
+                serde_json::json!({"index": i, "ok": false, "error": "stopped by kill switch"}),
+            );
+            break;
+        }
+        let tool = action.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let outcome = if tool == "wait" {
+            let ms = action.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mut waited = 0;
+            while waited < ms {
+                if BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                    break;
+                }
+                let step = (ms - waited).min(50);
+                std::thread::sleep(Duration::from_millis(step));
+                waited += step;
+            }
+            Ok(serde_json::json!({"ok": true, "waited_ms": waited}))
+        } else {
+            run_gui_tool(tool, action)
+        };
+        match outcome {
+            Ok(value) => results
+                .push(serde_json::json!({"index": i, "tool": tool, "ok": true, "result": value})),
+            Err(message) => {
+                results.push(
+                    serde_json::json!({"index": i, "tool": tool, "ok": false, "error": message}),
+                );
+                break;
+            }
+        }
+    }
+    let completed = results
+        .iter()
+        .filter(|r| r["ok"].as_bool().unwrap_or(false))
+        .count();
+    Ok(serde_json::json!({
+        "ok": completed == actions.len(),
+        "completed": completed,
+        "total": actions.len(),
+        "results": results,
+    }))
 }
 
 #[cfg(not(windows))]
@@ -1999,11 +2227,9 @@ fn form_value(form: &str, name: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn capture_frame() -> Result<Frame, String> {
-    let (png, screen) = win::screenshot_png()?;
     Ok(Frame {
         captured_at: Instant::now(),
-        png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
-        screen: serde_json::to_value(screen).unwrap_or(serde_json::Value::Null),
+        raw: win_gui::capture()?,
         cursor: win::cursor_pos(),
     })
 }
@@ -2144,6 +2370,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     };
                     state.config.mode = mode.clone();
                     if mode == "observe" {
+                        bump_batch_epoch();
                         state.session_approved_tools.clear();
                         state.term_session.stop_all();
                         state.jobs.cancel_all();
@@ -2156,6 +2383,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 }
             }
             "/dashboard/kill" => {
+                bump_batch_epoch();
                 state.term_session.stop_all();
                 state.jobs.cancel_all();
                 state.watchers.stop_all();
@@ -2427,6 +2655,15 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     // edit_file shows a diff preview on the card only.
                     // It is validated now so the user never approves a
                     // broken edit, and it never enters the log.
+                    if tool == "batch" {
+                        if let Err(message) = gui::validate_batch(&body) {
+                            let (status, code, text) = tool_error(&message);
+                            state.log(&tool, &summary, "invalid batch");
+                            let _ = request
+                                .respond(json_response(status, error_json(code, text, false)));
+                            return;
+                        }
+                    }
                     let preview = if tool == "edit_file" {
                         let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
                         let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
@@ -2526,22 +2763,29 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     if tool == "screenshot" {
                         touch_watch(state_mutex);
                         // Answer from the frame buffer when it is fresh.
-                        let fresh = {
-                            let state = state_mutex.lock().unwrap();
-                            state.frame_buffer.as_ref().and_then(|frame| {
-                                if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                                    Some(serde_json::json!({
-                                        "format": "png",
-                                        "image_base64": frame.png_base64,
-                                        "screen": frame.screen,
-                                        "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
-                                        "from_buffer": true,
-                                    }))
-                                } else {
-                                    None
-                                }
-                            })
-                        };
+                        let fresh =
+                            {
+                                let state = state_mutex.lock().unwrap();
+                                state.frame_buffer.as_ref().and_then(|frame| {
+                                    if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                                        {
+                                            #[cfg(windows)]
+                                            let value =
+                                                screenshot_value(&frame.raw, frame.cursor, &body)
+                                                    .ok()
+                                                    .map(|mut v| {
+                                                        v["from_buffer"] = serde_json::json!(true);
+                                                        v
+                                                    });
+                                            #[cfg(not(windows))]
+                                        let value: Option<serde_json::Value> = None;
+                                            value
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
                         if let Some(value) = fresh {
                             let mut state = state_mutex.lock().unwrap();
                             state.log(&tool, &summary, "ok buffer");
@@ -2600,13 +2844,20 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         let state = state_mutex.lock().unwrap();
                         state.frame_buffer.as_ref().and_then(|frame| {
                             if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                                Some(serde_json::json!({
-                                    "format": "png",
-                                    "image_base64": frame.png_base64,
-                                    "screen": frame.screen,
-                                    "cursor": {"x": frame.cursor.0, "y": frame.cursor.1},
-                                    "from_buffer": true,
-                                }))
+                                {
+                                    #[cfg(windows)]
+                                    let value = screenshot_value(&frame.raw, frame.cursor, &body)
+                                        .ok()
+                                        .map(|mut v| {
+                                            v["from_buffer"] = serde_json::json!(true);
+                                            v
+                                        });
+                                    #[cfg(not(windows))]
+                                    let value: Option<
+                                        serde_json::Value,
+                                    > = None;
+                                    value
+                                }
                             } else {
                                 None
                             }
@@ -2871,8 +3122,7 @@ mod tests {
         assert_eq!((status, code), (400, "bad_request"));
         let (status, code, _) = tool_error("disk on fire");
         assert_eq!((status, code), (500, "tool_failed"));
-        let (status, code, message) =
-            tool_error("update check: unexpected GitHub response");
+        let (status, code, message) = tool_error("update check: unexpected GitHub response");
         assert_eq!((status, code), (502, "update_failed"));
         assert!(message.contains("unexpected GitHub response"));
     }
