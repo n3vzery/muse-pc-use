@@ -64,13 +64,15 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   `list_dir`, `read_file` (chunked with `offset` and `length`, total size
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
   (literal content search, hard deny respected per file),
-  `command_output` (page through the last command output by offset) and
-  `update_check`;
+  `command_output` (page through the last command output by offset),
+  `job_status` and `job_output` (poll background jobs), `list_processes`
+  (pid, name, memory and CPU, substring filter) and `update_check`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key
   combos, atomic `write_file` (with `append` chunks for big files),
   `edit_file` (exact string replace, exactly one occurrence, diff preview
-  on the Approve card), `create_dir`, `delete_file`, `self_update`, and
-  `run_command` in PowerShell with timeout, output totals and paging;
+  on the Approve card), `create_dir`, `delete_file`, `self_update`,
+  `run_command` in PowerShell with timeout, output totals and paging,
+  `job_start` and `job_cancel` for background jobs, and `kill_process`;
 - allowlist of folders, your user profile by default, editable in the
   dashboard. It confines Observe, Approve and Auto; Turbo bypasses it.
   Always denied in every mode, Turbo included: `.ssh`,
@@ -99,6 +101,18 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   length only, output is memory only, and the session dies with the
   agent: it never survives a restart. `run_command` stays for
   one-shot calls;
+- background jobs (v0.4.4): `job_start` runs a PowerShell command
+  detached from the request and returns a job id at once, so long
+  builds are not bound by the 600 second run_command ceiling.
+  `job_status` polls running state, exit code and duration,
+  `job_output` pages retained output by offset like `command_output`,
+  and `job_cancel` kills the process tree. No lifetime cap; cancel
+  is the stop. At most 8 jobs run at once, output is retained in
+  memory only (4 MB per stream), jobs stream into the dashboard
+  Terminal like run_command, and they die with the agent: the kill
+  switch and Observe mode cancel them all. `list_processes` and
+  `kill_process` cover the process list; kill refuses system pids
+  and the agent itself and asks in Auto mode like a delete;
 - Tailscale Serve transport with dashboard detection and setup steps;
   experimental Cloudflare Quick Tunnel run by the agent itself, off by
   default, marked with the Muse-cloud block warning. Either way only

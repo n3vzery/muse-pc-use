@@ -125,3 +125,12 @@ shows only the character count, never the sent text.
   preview); `run_command` reports output totals and the retained
   output pages through `command_output` by offset. Prefer grep and
   paging over reading whole logs into context.
+- Background jobs since v0.4.4: for anything that can outlive the
+  600 second run_command ceiling, `job_start` with `cwd` and
+  `command` returns a `job_id` immediately; poll `job_status`, page
+  output with `job_output` by offset, stop with `job_cancel`. No
+  lifetime cap, at most 8 running at once, jobs die with the agent
+  and on the kill switch, so after an update they are gone.
+  `list_processes` takes an optional `filter` substring and `limit`;
+  `kill_process` takes a `pid`, asks in Approve and Auto, and
+  refuses system pids and the agent itself.

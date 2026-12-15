@@ -126,13 +126,16 @@ and files get cut. The fix is paging and search, not bigger caps.
       term_read (v0.4.1)
 - [x] Content grep inside the allowlist, so big files are searched,
       not dumped into context (v0.4.1)
-- [ ] Long commands as background jobs with poll and cancel,
+- [x] Long commands as background jobs with poll and cancel,
       replacing the 600 s ceiling as the only way to run them
+      (v0.4.4: job_start, job_status, job_output, job_cancel, no
+      lifetime cap, at most 8 running, jobs die with the agent)
 - [x] Patch-style edit_file with diff preview in Approve mode
       (v0.4.1)
 - [x] Self-update from GitHub releases with SHA-256 verification,
       moved earlier from v0.6.0 by user choice 2026-12-15 (v0.4.1)
-- [ ] Process list and kill
+- [x] Process list and kill (v0.4.4: list_processes with filter,
+      kill_process approval-gated, system and agent pids refused)
 - [ ] File change watching
 
 Exit criterion: Muse can do a full edit, build and test loop on the PC

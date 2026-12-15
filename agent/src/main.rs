@@ -10,6 +10,7 @@
 //!   and no CORS headers are ever sent.
 
 mod files;
+mod jobs;
 mod term;
 mod tunnel;
 mod update;
@@ -132,6 +133,9 @@ struct State {
     /// Persistent ConPTY terminal session (term_* tools). Memory
     /// only, dies with the agent, output never persisted.
     term_session: std::sync::Arc<term::SessionManager>,
+    /// Background jobs (job_* tools). Memory only, die with the
+    /// agent, output never persisted.
+    jobs: std::sync::Arc<jobs::JobManager>,
     /// Self-update: latest known release tag and a status line for
     /// the dashboard. The launch check only reports, never installs.
     update_available: Option<String>,
@@ -570,22 +574,24 @@ fn is_gui_tool(tool: &str) -> bool {
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
-        | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status" => {
+        | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status"
+        | "job_status" | "job_output" | "list_processes" => {
             Some(true)
         }
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
-        | "term_send" | "term_interrupt" | "term_stop" => Some(false),
+        | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
+        | "kill_process" => Some(false),
         _ => None,
     }
 }
 
 /// Destructive calls that need approval even in Auto mode.
 fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
-    if tool == "delete_file" {
+    if tool == "delete_file" || tool == "kill_process" {
         return true;
     }
-    if tool != "run_command" && tool != "term_send" {
+    if tool != "run_command" && tool != "term_send" && tool != "job_start" {
         return false;
     }
     let command = body
@@ -656,10 +662,27 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             "offset={}",
             body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "run_command" => format!(
+        "run_command" | "job_start" => format!(
             "cwd={} cmd={}",
             body.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
             body.get("command").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "job_status" | "job_cancel" => format!(
+            "job_id={}",
+            body.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "job_output" => format!(
+            "job_id={} offset={}",
+            body.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0),
+            body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "list_processes" => format!(
+            "filter={}",
+            body.get("filter").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "kill_process" => format!(
+            "pid={}",
+            body.get("pid").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "write_file" => format!(
             "path={} chars={} append={}",
@@ -936,6 +959,7 @@ fn run_tool(
     bypass: bool,
     terminal: &std::sync::Arc<Mutex<Terminal>>,
     term_session: &std::sync::Arc<term::SessionManager>,
+    jobs: &std::sync::Arc<jobs::JobManager>,
     port: u16,
 ) -> Result<serde_json::Value, String> {
     if tool == "update_check" {
@@ -960,6 +984,9 @@ fn run_tool(
             "note": "agent restarts now; Turbo resets to Approve and the terminal session ends",
         }));
     }
+    if tool.starts_with("job_") || tool == "list_processes" || tool == "kill_process" {
+        return run_job_tool(tool, body, allowlist, agent_dir, bypass, terminal, jobs);
+    }
     if tool.starts_with("term_") {
         return run_term_tool(tool, body, allowlist, agent_dir, bypass, term_session);
     }
@@ -967,6 +994,81 @@ fn run_tool(
         return result;
     }
     run_gui_tool(tool, body)
+}
+
+/// Background job and process tools. Mode gating happens in the
+/// caller like run_command; job cwd is allowlist-checked the same.
+fn run_job_tool(
+    tool: &str,
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+    bypass: bool,
+    terminal: &std::sync::Arc<Mutex<Terminal>>,
+    jobs: &std::sync::Arc<jobs::JobManager>,
+) -> Result<serde_json::Value, String> {
+    let job_id = body.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    match tool {
+        "job_start" => {
+            let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            if command.trim().is_empty() {
+                return Err("bad_request: empty command".to_string());
+            }
+            let cwd = files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?;
+            // Same dashboard Terminal stream as run_command.
+            let session_id = terminal
+                .lock()
+                .unwrap()
+                .start(command, &cwd.to_string_lossy());
+            let store = terminal.clone();
+            let sink: files::OutputSink = std::sync::Arc::new(move |is_stderr, bytes| {
+                store.lock().unwrap().append(session_id, is_stderr, bytes);
+            });
+            let store = terminal.clone();
+            let on_finish: std::sync::Arc<dyn Fn(Option<i32>) + Send + Sync> =
+                std::sync::Arc::new(move |exit_code| {
+                    store
+                        .lock()
+                        .unwrap()
+                        .finish(session_id, exit_code, false, false);
+                });
+            match jobs.start(command, &cwd, Some(sink), Some(on_finish)) {
+                Ok(value) => Ok(value),
+                Err(message) => {
+                    terminal
+                        .lock()
+                        .unwrap()
+                        .finish(session_id, None, false, true);
+                    Err(message)
+                }
+            }
+        }
+        "job_status" => jobs.status(job_id),
+        "job_output" => {
+            let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let length = body
+                .get("length")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            jobs.output(job_id, offset, length)
+        }
+        "job_cancel" => jobs.cancel(job_id),
+        "list_processes" => {
+            let filter = body.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = body
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(200);
+            jobs::list_processes(filter, limit)
+        }
+        "kill_process" => {
+            let pid = body.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            jobs::kill_process(pid as u32)
+        }
+        _ => Err(format!("bad_request: unknown tool {tool}")),
+    }
 }
 
 /// Persistent terminal session tools. Mode gating (Observe, Approve,
@@ -1970,6 +2072,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     if mode == "observe" {
                         state.session_approved_tools.clear();
                         state.term_session.stop();
+                        state.jobs.cancel_all();
                     }
                     let path = state.config_path.clone();
                     let config = state.config.clone();
@@ -1979,6 +2082,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
             }
             "/dashboard/kill" => {
                 state.term_session.stop();
+                state.jobs.cancel_all();
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
                 state.session_approved_tools.clear();
@@ -2336,6 +2440,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     let agent_dir = state.agent_dir.clone();
                     let terminal = state.terminal.clone();
                     let term_session = state.term_session.clone();
+                    let jobs = state.jobs.clone();
                     let port = state.port;
                     drop(state);
                     if is_gui_tool(&tool) {
@@ -2378,6 +2483,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         mode == "turbo",
                         &terminal,
                         &term_session,
+                        &jobs,
                         port,
                     );
                     let mut state = state_mutex.lock().unwrap();
@@ -2405,6 +2511,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let agent_dir = state.agent_dir.clone();
                 let terminal = state.terminal.clone();
                 let term_session = state.term_session.clone();
+                let jobs = state.jobs.clone();
                 let port = state.port;
                 drop(state);
                 if tool == "screenshot" {
@@ -2444,6 +2551,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     mode == "turbo",
                     &terminal,
                     &term_session,
+                    &jobs,
                     port,
                 );
                 let mut state = state_mutex.lock().unwrap();
@@ -2575,6 +2683,7 @@ fn main() {
         tailscale_state: "checking".to_string(),
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
+        jobs: std::sync::Arc::new(jobs::JobManager::new()),
         update_available: None,
         update_status: "not checked yet".to_string(),
     }));
@@ -2712,6 +2821,7 @@ mod tests {
             tailscale_state: "not detected".to_string(),
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
+            jobs: std::sync::Arc::new(jobs::JobManager::new()),
             update_available: None,
             update_status: "not checked yet".to_string(),
         }
