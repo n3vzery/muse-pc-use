@@ -14,6 +14,8 @@ pub struct RawFrame {
     pub y: i32,
     /// Capture backend that produced it: "dxgi" or "gdi".
     pub method: &'static str,
+    /// Why DXGI was not used, when method is the GDI fallback.
+    pub fallback_reason: Option<String>,
 }
 
 /// Box-average downscale. Scale 1.0 returns a clone. Output size is
@@ -61,6 +63,7 @@ pub fn scale_rgba(frame: &RawFrame, scale: f64) -> RawFrame {
         x: frame.x,
         y: frame.y,
         method: frame.method,
+        fallback_reason: frame.fallback_reason.clone(),
     }
 }
 
@@ -93,6 +96,7 @@ pub fn crop_rgba(
         x: frame.x + fx0,
         y: frame.y + fy0,
         method: frame.method,
+        fallback_reason: frame.fallback_reason.clone(),
     })
 }
 
@@ -266,6 +270,7 @@ mod tests {
             x: -10,
             y: 20,
             method: "gdi",
+            fallback_reason: None,
         }
     }
 
@@ -319,6 +324,7 @@ mod tests {
             x: 0,
             y: 0,
             method: "dxgi",
+            fallback_reason: None,
         };
         let png = encode_png(&f).unwrap();
         let jpeg = encode_jpeg(&f, 80).unwrap();

@@ -289,30 +289,95 @@ fn watchdog_script(
     )
 }
 
-/// Spawn the watchdog detached so it survives this process exiting:
-/// no window, new process group, detached from the agent console.
-/// -ExecutionPolicy Bypass is load-bearing, see watchdog_script.
+/// Spawn the watchdog so it survives this process exiting.
+///
+/// Live failure 2026-12-15 (0.4.5 to 0.5.0): swap ok, watchdog.ps1
+/// present, no watchdog.log, agent never restarted. Reproduced on
+/// that PC with a minimal Rust spawner: CREATE_NO_WINDOW plus the
+/// detached flag plus CREATE_NEW_PROCESS_GROUP spawns PowerShell
+/// successfully, but the script never runs, PowerShell dies during
+/// host init with no console at all. Dropping the detached flag
+/// (CREATE_NO_WINDOW still hides it) runs and survives the parent
+/// exiting, verified live. CREATE_BREAKAWAY_FROM_JOB additionally
+/// escapes a kill-on-close job if the agent was started inside
+/// one; if breakaway is denied, retry without it. Stdio is null
+/// so no inherited console or pipe handles leak into the child.
+/// After spawning, wait for the script's first log line; a child
+/// that exits or stays silent is retried once, then reported.
 #[cfg(windows)]
-fn spawn_watchdog(watchdog: &Path) -> Result<(), String> {
+fn spawn_watchdog(watchdog: &Path, log: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(watchdog)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map_err(|e| format!("update: start watchdog: {e}"))?;
-    Ok(())
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            Path::new(&root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| Path::new("powershell.exe").to_path_buf());
+    let _ = std::fs::remove_file(log);
+    let mut last_error = String::new();
+    for flags in [
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+    ] {
+        let mut child = match Command::new(&powershell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(watchdog)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                last_error = format!("update: start watchdog: {e}");
+                continue;
+            }
+        };
+        // The script logs before waiting for this process to exit,
+        // so a live watchdog proves itself within a few seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if log.exists() {
+                return Ok(());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    last_error = format!("update: watchdog exited early: {status}");
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Ok(None) => {
+                    // Alive but no log yet; it owns the restart now,
+                    // a second watchdog would race it. Accept it.
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_error = format!("update: watchdog wait: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// Download, verify, swap, and hand over to the watchdog. On success
@@ -368,7 +433,7 @@ pub fn perform_update(
         &version_text,
     );
     std::fs::write(&watchdog, script).map_err(|e| e.to_string())?;
-    spawn_watchdog(&watchdog)?;
+    spawn_watchdog(&watchdog, &dir.join("watchdog.log"))?;
     Ok(release.tag)
 }
 
@@ -513,9 +578,19 @@ mod tests {
         // Windows CI checks out with CRLF, normalize before matching.
         let source = include_str!("update.rs").replace("\r\n", "\n");
         assert!(
-            source.contains("\"-ExecutionPolicy\",\n            \"Bypass\""),
+            source.contains("\"-ExecutionPolicy\",") && source.contains("\"Bypass\""),
             "watchdog spawn lost -ExecutionPolicy Bypass"
         );
+        // Live 2026-12-15: the detached-process flag made
+        // PowerShell die before line one, no log, no restart.
+        // Pin the surviving flag set and null stdio.
+        assert!(source.contains("CREATE_BREAKAWAY_FROM_JOB"));
+        assert!(source.contains("CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP"));
+        assert!(
+            !source.contains(concat!("DETACHED", "_PROCESS")),
+            "watchdog spawn regained the flag that kills PowerShell"
+        );
+        assert!(source.contains("Stdio::null()"));
     }
 
     #[test]

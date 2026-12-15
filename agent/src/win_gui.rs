@@ -57,7 +57,13 @@ use crate::win;
 pub fn capture() -> Result<RawFrame, String> {
     match capture_dxgi() {
         Ok(frame) => Ok(frame),
-        Err(_) => win::capture_gdi(),
+        Err(reason) => {
+            // Never silent: the screenshot answer carries why DXGI
+            // was skipped, so a fallback is diagnosable live.
+            let mut frame = win::capture_gdi()?;
+            frame.fallback_reason = Some(reason);
+            Ok(frame)
+        }
     }
 }
 
@@ -143,9 +149,16 @@ fn capture_dxgi() -> Result<RawFrame, String> {
                 let mut resource: Option<IDXGIResource> = None;
                 // First frame after DuplicateOutput is normally
                 // ready at once; 500 ms covers a static desktop.
-                duplication
+                // A static desktop can time out the first acquire;
+                // one longer retry before giving up to GDI.
+                if duplication
                     .AcquireNextFrame(500, &mut frame_info, &mut resource)
-                    .map_err(|e| format!("dxgi acquire: {e}"))?;
+                    .is_err()
+                {
+                    duplication
+                        .AcquireNextFrame(1500, &mut frame_info, &mut resource)
+                        .map_err(|e| format!("dxgi acquire: {e}"))?;
+                }
                 let result = (|| -> Result<(), String> {
                     let resource = resource.ok_or("dxgi: no frame resource")?;
                     let texture: ID3D11Texture2D =
@@ -218,6 +231,7 @@ fn capture_dxgi() -> Result<RawFrame, String> {
         x: screen.x,
         y: screen.y,
         method: "dxgi",
+        fallback_reason: None,
     })
 }
 

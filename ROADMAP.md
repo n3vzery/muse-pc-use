@@ -178,6 +178,15 @@ Exit criterion: clicks land on the intended element on a two-monitor PC
 at mixed scaling, verified on real hardware. Code shipped in v0.5.0;
 the hardware verification is the remaining step.
 
+v0.5.1 fixes the self-update watchdog spawn: the detached-process
+flag made PowerShell die before the script's first line on a real
+PC (swap ok, no log, no restart, reproduced live 2026-12-15).
+The watchdog now spawns hidden in a new process group with
+breakaway-from-job, null stdio, and a first-log-line check with
+one retry. Screenshots also report `capture_fallback_reason`
+when DXGI falls back to GDI, and the DXGI acquire retries once
+on a static desktop.
+
 Releases are full GitHub releases since v0.5.0, no longer
 prereleases. The installer and self-update already read the release
 list, so they include full releases unchanged.

@@ -1306,6 +1306,7 @@ fn screenshot_value(
         "image_height": scaled.height,
         "scale": scale,
         "capture_method": frame.method,
+        "capture_fallback_reason": frame.fallback_reason,
         "screen": {"x": work.x, "y": work.y, "width": work.width, "height": work.height},
         "cursor": {"x": cursor.0, "y": cursor.1},
         "monitors": win_gui::list_monitors(),

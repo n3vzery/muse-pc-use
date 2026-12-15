@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "muse-host-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "jpeg-encoder",

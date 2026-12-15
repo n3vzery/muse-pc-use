@@ -152,6 +152,7 @@ pub fn capture_gdi() -> Result<crate::gui::RawFrame, String> {
         x: screen.x,
         y: screen.y,
         method: "gdi",
+        fallback_reason: None,
     })
 }
 
