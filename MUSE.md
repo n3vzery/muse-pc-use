@@ -7,6 +7,34 @@ report verified results with numbers. State what is unverified
 plainly. Architecture: [SPEC.md](SPEC.md). User walkthrough:
 [docs/CONNECT.md](docs/CONNECT.md).
 
+## If the user pasted a setup prompt
+
+The usual entry point is the user pasting something like "Set up
+muse-pc-use for me: github.com/n3vzery/muse-pc-use, read its
+MUSE.md and walk me through it." That paste is the whole order.
+Start at once, do not ask whether they really want it:
+
+1. Read this file, SPEC.md and docs/CONNECT.md. Do not clone or
+   build the agent from source; setup uses the released exe through
+   the one-command installer below.
+2. Confirm the target is a Windows PC the user owns. If they
+   already have the agent installed, skip to the health check and
+   update with `self_update` or the installer instead of starting
+   over. Config, allowlist and pairing key survive updates.
+3. Walk the physical steps under "What you tell the user to do"
+   one at a time, waiting for each result before the next. Explain
+   each step in one plain sentence before asking for it: what it
+   does and what they should see. Never dump the whole list at
+   once, and never ask for the pairing key in chat.
+4. When the key is in, run the harness test yourself and report
+   each result. Setup is done only when that test passes, not
+   when the installer finishes.
+5. For a non-Muse MCP client (Claude Code, Cursor), the same
+   physical steps apply; only the last step differs: the user puts
+   the ts.net `/mcp` URL and pairing key into that client's MCP
+   config themselves, per the v0.7.0 notes below. The key still
+   never goes in chat.
+
 ## What you do yourself
 
 - Read SPEC.md and docs/CONNECT.md before proposing anything. Do not
@@ -190,3 +218,14 @@ shows only the character count, never the sent text.
   and `headers`. Never put the real key in chat, files or commits.
 - Stateless endpoint, Origin validation against DNS rebinding,
   screenshots come back as MCP image content.
+
+## v0.8.0 notes: WGC capture
+
+- Screenshot capture chain is Windows Graphics Capture first, then
+  DXGI Desktop Duplication, then GDI. The answer names the real
+  backend in `capture_method` (`wgc`, `dxgi` or `gdi`) and, when a
+  backend was skipped, why in `capture_fallback_reason`. Report
+  that honestly; a black frame from a fullscreen game or DRM
+  content is a Windows limit, not a setup failure.
+- The cursor is not baked into WGC frames and the yellow capture
+  border is disabled where the OS supports it (Windows 11).
