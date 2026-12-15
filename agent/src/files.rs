@@ -5,7 +5,7 @@
 //! permissions, so it skips the allowlist, never the hard deny list.
 
 use serde::Serialize;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,6 +14,13 @@ pub const READ_CAP_BYTES: usize = 1024 * 1024;
 pub const WRITE_CAP_BYTES: usize = 8 * 1024 * 1024;
 pub const SEARCH_CAP: usize = 500;
 pub const OUTPUT_CAP_BYTES: usize = 256 * 1024;
+/// run_command retains this much per stream so output_offset paging can
+/// reach past the first returned page. Totals are always reported.
+pub const OUTPUT_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+pub const GREP_DEFAULT_RESULTS: usize = 100;
+pub const GREP_MAX_RESULTS: usize = 500;
+pub const GREP_FILE_CAP_BYTES: u64 = 8 * 1024 * 1024;
+pub const GREP_SCAN_FILE_CAP: usize = 20_000;
 pub const COMMAND_TIMEOUT_CAP_SECS: u64 = 600;
 
 /// Directory names denied anywhere, in every mode including Turbo.
@@ -244,40 +251,60 @@ pub fn stat(path: &Path) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Read a text file with a size cap. Binary content is reported, not dumped.
-pub fn read_file(path: &Path) -> Result<serde_json::Value, String> {
+/// Read a text file, optionally one chunk of it. Defaults keep the
+/// original behavior (first 1 MB); offset and length page through
+/// bigger files. total_size and next_offset always say where the
+/// caller stands, so truncation is never silent.
+pub fn read_file_chunk(
+    path: &Path,
+    offset: u64,
+    length: Option<usize>,
+) -> Result<serde_json::Value, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
-        return Err("path is a directory, use list_dir".to_string());
+        return Err("bad_request: path is a directory, use list_dir".to_string());
     }
-    let size = meta.len() as usize;
+    let size = meta.len();
+    let length = length.unwrap_or(READ_CAP_BYTES).clamp(1, READ_CAP_BYTES);
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset.min(size)))
+        .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     file.by_ref()
-        .take((READ_CAP_BYTES + 1) as u64)
+        .take(length as u64)
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    let truncated = buf.len() > READ_CAP_BYTES;
-    if truncated {
-        buf.truncate(READ_CAP_BYTES);
-    }
+    let next = offset.saturating_add(buf.len() as u64);
+    let more = next < size;
     if buf.contains(&0) {
         return Ok(serde_json::json!({
             "binary": true,
             "size": size,
+            "total_size": size,
+            "offset": offset,
+            "next_offset": if more { Some(next) } else { None },
+            "truncated": more,
             "message": "binary file, content not returned",
         }));
     }
-    // UTF-8 first, then Windows-1251 for legacy Russian text files, then lossy.
+    // UTF-8 first, then Windows-1251 for legacy Russian text files.
+    // A chunk can split a UTF-8 character at the end; that is lossy
+    // UTF-8, not cp1251, or every paged non-ASCII file would garble.
     let (text, encoding) = match std::str::from_utf8(&buf) {
         Ok(s) => (s.to_string(), "utf-8"),
+        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => {
+            (String::from_utf8_lossy(&buf).into_owned(), "utf-8")
+        }
         Err(_) => (decode_windows1251(&buf), "windows-1251"),
     };
     Ok(serde_json::json!({
         "binary": false,
         "size": size,
+        "total_size": size,
+        "offset": offset,
+        "next_offset": if more { Some(next) } else { None },
         "encoding": encoding,
-        "truncated": truncated,
+        "truncated": more,
         "text": text,
     }))
 }
@@ -312,6 +339,87 @@ pub fn write_file(path: &Path, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         e.to_string()
     })
+}
+
+/// Append one chunk (same per-call cap as write_file), so files over
+/// the write cap are built in pieces. Creates the file if missing.
+/// Returns the new total size.
+pub fn append_file(path: &Path, text: &str) -> Result<u64, String> {
+    if text.len() > WRITE_CAP_BYTES {
+        return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(file.metadata().map(|m| m.len()).unwrap_or(0))
+}
+
+fn read_for_edit(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        return Err("bad_request: path is a directory".to_string());
+    }
+    if meta.len() > WRITE_CAP_BYTES as u64 {
+        return Err(format!(
+            "bad_request: file over {WRITE_CAP_BYTES} byte edit cap, use chunked write"
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes)
+        .map_err(|_| "bad_request: edit_file needs a UTF-8 text file".to_string())
+}
+
+/// Validate an exact-string edit and render a small diff preview for
+/// the Approve card. The preview is dashboard-only; it must never be
+/// written to the persisted log (file contents stay out of the log).
+pub fn edit_preview(path: &Path, old: &str, new: &str) -> Result<String, String> {
+    if old.is_empty() {
+        return Err("bad_request: edit_file needs a non-empty old string".to_string());
+    }
+    let content = read_for_edit(path)?;
+    let count = content.matches(old).count();
+    if count != 1 {
+        return Err(format!(
+            "bad_request: old string occurs {count} times, edit_file needs exactly 1"
+        ));
+    }
+    let start = content.find(old).unwrap_or(0);
+    let first_line = content[..start].matches('\n').count() + 1;
+    let mut preview = format!("@@ line {first_line} @@\n");
+    for line in old.lines().take(20) {
+        preview.push_str(&format!("- {}\n", truncate_chars(line, 200)));
+    }
+    for line in new.lines().take(20) {
+        preview.push_str(&format!("+ {}\n", truncate_chars(line, 200)));
+    }
+    Ok(truncate_chars(&preview, 4000))
+}
+
+/// Exact string replace, exactly one occurrence, atomic write.
+pub fn edit_file(path: &Path, old: &str, new: &str) -> Result<serde_json::Value, String> {
+    // Reuse preview validation so Approve and execution agree.
+    edit_preview(path, old, new)?;
+    let content = read_for_edit(path)?;
+    let updated = content.replacen(old, new, 1);
+    write_file(path, &updated)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "replaced": 1,
+        "size": updated.len(),
+    }))
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        text.chars().take(max).collect::<String>() + "..."
+    }
 }
 
 pub fn create_dir(path: &Path) -> Result<(), String> {
@@ -365,44 +473,172 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
     found
 }
 
+/// Content search under a checked root. Literal substring, capped
+/// results and snippet length. Every candidate file passes the same
+/// check_path gate as a direct read, so hard deny and allowlist hold
+/// per file, symlinks are not followed, binary and oversized files
+/// are skipped and counted.
+#[allow(clippy::too_many_arguments)]
+pub fn grep_files(
+    root: &Path,
+    pattern: &str,
+    max_results: usize,
+    case_sensitive: bool,
+    allowlist: &[String],
+    agent_dir: &Path,
+    bypass: bool,
+) -> Result<serde_json::Value, String> {
+    if pattern.is_empty() {
+        return Err("bad_request: empty pattern".to_string());
+    }
+    let max_results = max_results.clamp(1, GREP_MAX_RESULTS);
+    let needle = if case_sensitive {
+        pattern.to_string()
+    } else {
+        pattern.to_lowercase()
+    };
+    let mut matches = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut files_skipped = 0usize;
+    let mut truncated = false;
+    let mut stack = vec![root.to_path_buf()];
+    'walk: while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if file_type.is_dir() {
+                if !DENY_DIRS.contains(&name.to_lowercase().as_str()) {
+                    stack.push(entry.path());
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if files_scanned >= GREP_SCAN_FILE_CAP {
+                truncated = true;
+                break 'walk;
+            }
+            // Same gate as read_file: deny list and allowlist per file.
+            let path_text = entry.path().to_string_lossy().to_string();
+            let Ok(path) = check_path(allowlist, agent_dir, &path_text, false, bypass) else {
+                files_skipped += 1;
+                continue;
+            };
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size > GREP_FILE_CAP_BYTES {
+                files_skipped += 1;
+                continue;
+            }
+            files_scanned += 1;
+            let Ok(file) = std::fs::File::open(&path) else {
+                files_skipped += 1;
+                continue;
+            };
+            let mut reader = BufReader::new(file);
+            let mut line_no = 0u64;
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                line_no += 1;
+                if raw.contains(&0) {
+                    files_skipped += 1;
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw);
+                let haystack = if case_sensitive {
+                    line.as_ref().to_string()
+                } else {
+                    line.to_lowercase()
+                };
+                if haystack.contains(&needle) {
+                    matches.push(serde_json::json!({
+                        "path": path.to_string_lossy(),
+                        "line": line_no,
+                        "snippet": truncate_chars(line.trim_end(), 300),
+                    }));
+                    if matches.len() >= max_results {
+                        truncated = true;
+                        break 'walk;
+                    }
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "matches": matches,
+        "truncated": truncated,
+        "files_scanned": files_scanned,
+        "files_skipped": files_skipped,
+    }))
+}
+
 /// Live output sink for the dashboard Terminal: called with
 /// (is_stderr, chunk) as bytes arrive, before the command finishes.
 pub type OutputSink = std::sync::Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
 
+/// Drain a pipe, retain up to OUTPUT_RETAIN_BYTES for paging and
+/// count the true total. Returns (retained, total_bytes).
 fn read_capped(
     mut pipe: impl Read + Send + 'static,
     is_stderr: bool,
     sink: Option<OutputSink>,
-) -> std::thread::JoinHandle<Vec<u8>> {
+) -> std::thread::JoinHandle<(Vec<u8>, u64)> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut total: u64 = 0;
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    total += n as u64;
                     if let Some(sink) = &sink {
                         sink(is_stderr, &chunk[..n]);
                     }
-                    if buf.len() < OUTPUT_CAP_BYTES {
-                        let take = (OUTPUT_CAP_BYTES - buf.len()).min(n);
+                    if buf.len() < OUTPUT_RETAIN_BYTES {
+                        let take = (OUTPUT_RETAIN_BYTES - buf.len()).min(n);
                         buf.extend_from_slice(&chunk[..take]);
                     }
                     // Keep draining past the cap so the child never blocks.
                 }
             }
         }
-        buf
+        (buf, total)
     })
 }
 
-/// Run a PowerShell command in a checked cwd with timeout and caps.
-pub fn run_command(
+fn output_page(buf: &[u8], offset: usize, length: usize) -> String {
+    let start = offset.min(buf.len());
+    let end = start.saturating_add(length).min(buf.len());
+    String::from_utf8_lossy(&buf[start..end]).into_owned()
+}
+
+/// Run a PowerShell command in a checked cwd with timeout, an output
+/// page, and the retained stdout and stderr buffers so the caller can
+/// keep the last command pageable through command_output. Memory
+/// only, never persisted.
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_full(
     command: &str,
     cwd: &Path,
     timeout_secs: u64,
     sink: Option<OutputSink>,
-) -> Result<serde_json::Value, String> {
+    output_offset: usize,
+    output_length: Option<usize>,
+) -> Result<(serde_json::Value, Vec<u8>, Vec<u8>), String> {
     let timeout = Duration::from_secs(timeout_secs.clamp(1, COMMAND_TIMEOUT_CAP_SECS));
     #[cfg(windows)]
     let mut cmd = {
@@ -448,16 +684,53 @@ pub fn run_command(
             Err(e) => return Err(e.to_string()),
         }
     };
-    let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-    Ok(serde_json::json!({
+    let (stdout, stdout_total) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, stderr_total) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let length = output_length
+        .unwrap_or(OUTPUT_CAP_BYTES)
+        .clamp(1, OUTPUT_CAP_BYTES);
+    let page_end = output_offset.saturating_add(length);
+    let retained = stdout.len().max(stderr.len());
+    let more_retained = page_end < retained;
+    let value = serde_json::json!({
         "exit_code": status.and_then(|s| s.code()),
         "timed_out": timed_out,
-        "stdout": String::from_utf8_lossy(&stdout),
-        "stderr": String::from_utf8_lossy(&stderr),
-        "stdout_truncated": stdout.len() >= OUTPUT_CAP_BYTES,
-        "stderr_truncated": stderr.len() >= OUTPUT_CAP_BYTES,
-    }))
+        "stdout": output_page(&stdout, output_offset, length),
+        "stderr": output_page(&stderr, output_offset, length),
+        "stdout_truncated": stdout_total > page_end as u64,
+        "stderr_truncated": stderr_total > page_end as u64,
+        "stdout_total_bytes": stdout_total,
+        "stderr_total_bytes": stderr_total,
+        "output_offset": output_offset,
+        "next_output_offset": if more_retained { Some(page_end) } else { None },
+    });
+    Ok((value, stdout, stderr))
+}
+
+/// One page of retained command output, for command_output.
+pub fn command_output_page(
+    stdout: &[u8],
+    stderr: &[u8],
+    stdout_total: u64,
+    stderr_total: u64,
+    offset: usize,
+    length: Option<usize>,
+) -> serde_json::Value {
+    let length = length
+        .unwrap_or(OUTPUT_CAP_BYTES)
+        .clamp(1, OUTPUT_CAP_BYTES);
+    let page_end = offset.saturating_add(length);
+    let retained = stdout.len().max(stderr.len());
+    serde_json::json!({
+        "stdout": output_page(stdout, offset, length),
+        "stderr": output_page(stderr, offset, length),
+        "stdout_total_bytes": stdout_total,
+        "stderr_total_bytes": stderr_total,
+        "output_offset": offset,
+        "next_output_offset": if page_end < retained { Some(page_end) } else { None },
+        "stdout_truncated": stdout_total > page_end as u64,
+        "stderr_truncated": stderr_total > page_end as u64,
+    })
 }
 
 #[cfg(test)]
@@ -603,6 +876,57 @@ mod tests {
         let raw = link.join("id_ed25519").to_string_lossy().to_string();
         let err = check_path(&allowlist, &agent_dir, &raw, false, true).unwrap_err();
         assert!(err.starts_with("forbidden: "), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn read_chunk_pages_with_total_and_next_offset() {
+        let root = temp_root("read-chunk");
+        let file = root.join("big.txt");
+        std::fs::write(&file, "0123456789abcdef").unwrap();
+        let page = read_file_chunk(&file, 4, Some(4)).unwrap();
+        assert_eq!(page["text"], "4567");
+        assert_eq!(page["total_size"], 16);
+        assert_eq!(page["next_offset"], 8);
+        assert_eq!(page["truncated"], true);
+        let last = read_file_chunk(&file, 12, Some(100)).unwrap();
+        assert_eq!(last["text"], "cdef");
+        assert!(last["next_offset"].is_null());
+        assert_eq!(last["truncated"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_and_edit_exactly_once() {
+        let root = temp_root("append-edit");
+        let file = root.join("code.txt");
+        std::fs::write(&file, "alpha beta alpha\n").unwrap();
+        let size = append_file(&file, "gamma\n").unwrap();
+        assert_eq!(size, 23);
+        // Ambiguous old string is refused, file untouched.
+        let err = edit_file(&file, "alpha", "x").unwrap_err();
+        assert!(err.contains("occurs 2 times"), "got: {err}");
+        let preview = edit_preview(&file, "beta", "BETA").unwrap();
+        assert!(preview.contains("- beta") && preview.contains("+ BETA"));
+        edit_file(&file, "beta", "BETA").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "alpha BETA alpha\ngamma\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_finds_lines_and_respects_deny() {
+        let root = temp_root("grep");
+        std::fs::write(root.join("a.txt"), "first\nNeedle here\nthird\n").unwrap();
+        std::fs::write(root.join(".ssh").join("leak.txt"), "needle secret\n").unwrap();
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        let result = grep_files(&root, "needle", 10, false, &allowlist, &agent_dir, false).unwrap();
+        let matches = result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "deny dir must not be grepped: {result}");
+        assert_eq!(matches[0]["line"], 2);
+        assert!(matches[0]["snippet"].as_str().unwrap().contains("Needle"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

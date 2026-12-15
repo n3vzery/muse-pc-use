@@ -48,7 +48,7 @@ enable it. The dashboard asks once on first launch and keeps a toggle.
 
 ## Status
 
-Prototype v0.4.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -61,10 +61,16 @@ Prototype v0.4.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   granted for 15 minutes or 1 hour, and never survives an agent
   restart;
 - read tools: screenshot of the virtual screen as base64 PNG, window list,
-  `list_dir`, `read_file`, `stat`, `search_files`;
+  `list_dir`, `read_file` (chunked with `offset` and `length`, total size
+  and `next_offset` reported), `stat`, `search_files`, `grep_files`
+  (literal content search, hard deny respected per file),
+  `command_output` (page through the last command output by offset) and
+  `update_check`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key
-  combos, atomic `write_file`, `create_dir`, `delete_file`, and
-  `run_command` in PowerShell with timeout and output caps;
+  combos, atomic `write_file` (with `append` chunks for big files),
+  `edit_file` (exact string replace, exactly one occurrence, diff preview
+  on the Approve card), `create_dir`, `delete_file`, `self_update`, and
+  `run_command` in PowerShell with timeout, output totals and paging;
 - allowlist of folders, your user profile by default, editable in the
   dashboard. It confines Observe, Approve and Auto; Turbo bypasses it.
   Always denied in every mode, Turbo included: `.ssh`,
@@ -100,7 +106,16 @@ Prototype v0.4.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   get 404 outside `/v1/`, so the dashboard stays localhost-only;
 - pairing key rotation in the dashboard: the old key stops working
   immediately, the new one is shown once, the log records the event
-  without key material.
+  without key material;
+- self-update from GitHub releases (v0.4.1): the dashboard checks on
+  launch and shows when a newer release exists, but nothing installs by
+  itself. Updating is a dashboard click or an approved `self_update`
+  call; the exe downloads from the pinned n3vzery/muse-pc-use release,
+  installs only after SHA-256 verification against SHA256SUMS.txt, and
+  a watchdog restarts the agent and restores the old exe if the new one
+  does not answer. Downgrades are refused unless explicitly allowed.
+  Updating restarts the agent, so Turbo resets to Approve and the
+  terminal session ends.
 
 What does not work yet:
 

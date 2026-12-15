@@ -117,16 +117,21 @@ Current caps, honest until this ships: read_file 1 MB, write_file
 8 MB, command output 256 KB, run_command timeout 600 s. Big logs
 and files get cut. The fix is paging and search, not bigger caps.
 
-- [ ] Chunked read_file with offset and length, total size reported
-- [ ] Chunked and append write_file, so files over 8 MB are written
-      in pieces, still atomic per chunk where it matters
-- [ ] Command output paging by offset with total size, for both
-      run_command results and terminal session scrollback
-- [ ] Content grep inside the allowlist, so big files are searched,
-      not dumped into context
+- [x] Chunked read_file with offset and length, total size reported
+      (v0.4.1)
+- [x] Chunked and append write_file, so files over 8 MB are written
+      in pieces (v0.4.1)
+- [x] Command output paging by offset with total size, run_command
+      results via command_output and terminal session scrollback via
+      term_read (v0.4.1)
+- [x] Content grep inside the allowlist, so big files are searched,
+      not dumped into context (v0.4.1)
 - [ ] Long commands as background jobs with poll and cancel,
       replacing the 600 s ceiling as the only way to run them
-- [ ] Patch-style edit_file with diff preview in Approve mode
+- [x] Patch-style edit_file with diff preview in Approve mode
+      (v0.4.1)
+- [x] Self-update from GitHub releases with SHA-256 verification,
+      moved earlier from v0.6.0 by user choice 2026-12-15 (v0.4.1)
 - [ ] Process list and kill
 - [ ] File change watching
 
@@ -173,7 +178,8 @@ Honest split, so nobody waits for a fix that cannot exist:
 
 - [ ] Tray icon with mode indicator
 - [ ] Autostart toggle
-- [ ] Self-update from GitHub releases with hash verification
+- [x] Self-update from GitHub releases with hash verification
+      (shipped early in v0.4.1)
 - [ ] Code signing
 - [ ] Optional elevated agent mode, opt-in, after its own audit
       (see Windows boundaries)

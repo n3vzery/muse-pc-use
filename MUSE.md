@@ -110,6 +110,18 @@ shows only the character count, never the sent text.
   credential files, key files and the agent config directory. Paths
   are canonicalized first, so `..`, symlink, 8.3-name and
   alternate-data-stream escapes hit the deny check in final form.
-- There is no auto-update yet. Updating is rerunning the installer
-  command over the old version. Config, allowlist and pairing key
-  survive; Turbo does not, it falls back to Approve.
+- Self-update exists since v0.4.1: `update_check` reports the latest
+  GitHub release, `self_update` downloads, SHA-256 verifies and
+  installs it, then the agent restarts (Turbo resets to Approve, the
+  terminal session ends, start it again). In Approve mode it asks
+  first; Observe cannot. Downgrades need `allow_downgrade: true`.
+  Rerunning the installer command still works too. Config, allowlist
+  and pairing key survive either way.
+- Harness depth since v0.4.1: `read_file` pages with `offset` and
+  `length` and reports `total_size` and `next_offset`; `write_file`
+  with `append: true` writes big files in chunks; `grep_files`
+  searches file contents instead of dumping them; `edit_file` replaces
+  an exact string that occurs exactly once (Approve card shows a diff
+  preview); `run_command` reports output totals and the retained
+  output pages through `command_output` by offset. Prefer grep and
+  paging over reading whole logs into context.

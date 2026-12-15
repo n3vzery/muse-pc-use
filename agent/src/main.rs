@@ -12,6 +12,7 @@
 mod files;
 mod term;
 mod tunnel;
+mod update;
 #[cfg(windows)]
 mod win;
 
@@ -131,6 +132,10 @@ struct State {
     /// Persistent ConPTY terminal session (term_* tools). Memory
     /// only, dies with the agent, output never persisted.
     term_session: std::sync::Arc<term::SessionManager>,
+    /// Self-update: latest known release tag and a status line for
+    /// the dashboard. The launch check only reports, never installs.
+    update_available: Option<String>,
+    update_status: String,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -153,6 +158,9 @@ struct TermSession {
 struct Terminal {
     sessions: Vec<TermSession>,
     next_id: u64,
+    /// Retained output of the last run_command, for command_output
+    /// paging. Memory only, replaced by the next command.
+    last_output: Option<(Vec<u8>, Vec<u8>, u64, u64)>,
 }
 
 const TERMINAL_MAX_SESSIONS: usize = 20;
@@ -163,6 +171,7 @@ impl Terminal {
         Terminal {
             sessions: Vec::new(),
             next_id: 1,
+            last_output: None,
         }
     }
 
@@ -234,17 +243,39 @@ fn clean_terminal_text(bytes: &[u8]) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => {
-                // CSI sequence: ESC [ params final-byte, or a lone ESC x.
+                // CSI: ESC [ params final-byte. String sequences
+                // (OSC ESC ], DCS ESC P, SOS ESC X, PM ESC ^, APC
+                // ESC _) run until BEL or ST (ESC \\). Live leak
+                // 2026-12-15: PowerShell title OSC "]0;...BEL"
+                // reached stripped output because only CSI was eaten.
                 let mut peek = chars.clone();
-                if peek.next() == Some('[') {
-                    chars = peek;
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
+                match peek.next() {
+                    Some('[') => {
+                        chars = peek;
+                        for c in chars.by_ref() {
+                            if ('\u{40}'..='\u{7e}').contains(&c) {
+                                break;
+                            }
                         }
                     }
+                    Some(']' | 'P' | 'X' | '^' | '_') => {
+                        chars = peek;
+                        let mut prev_esc = false;
+                        for c in chars.by_ref() {
+                            if c == '\u{7}' || (prev_esc && c == '\\') {
+                                break;
+                            }
+                            prev_esc = c == '\u{1b}';
+                        }
+                    }
+                    Some(_) => {
+                        // Two-character escape, drop both.
+                        chars = peek;
+                    }
+                    None => {}
                 }
             }
+            '\u{7}' => {}
             '\r' => {}
             _ => out.push(c),
         }
@@ -274,6 +305,9 @@ struct PendingApproval {
     id: u64,
     tool: String,
     summary: String,
+    /// Dashboard-only diff preview (edit_file). Never logged: the
+    /// persisted log carries summary only, no file contents.
+    preview: Option<String>,
     /// None while waiting, Some(true) approved, Some(false) rejected.
     decision: Option<bool>,
 }
@@ -536,10 +570,12 @@ fn is_gui_tool(tool: &str) -> bool {
 fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
-        | "term_read" | "term_status" => Some(true),
-        "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "create_dir"
-        | "delete_file" | "run_command" | "term_start" | "term_send" | "term_interrupt"
-        | "term_stop" => Some(false),
+        | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status" => {
+            Some(true)
+        }
+        "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
+        | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
+        | "term_send" | "term_interrupt" | "term_stop" => Some(false),
         _ => None,
     }
 }
@@ -626,11 +662,45 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
             body.get("command").and_then(|v| v.as_str()).unwrap_or("")
         ),
         "write_file" => format!(
-            "path={} chars={}",
+            "path={} chars={} append={}",
             body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
             write_text_param(body)
                 .map(|t| t.chars().count())
+                .unwrap_or(0),
+            body.get("append")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        ),
+        // Edit strings are file contents: lengths only in the log.
+        "edit_file" => format!(
+            "path={} old_chars={} new_chars={}",
+            body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("old")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0),
+            body.get("new")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
                 .unwrap_or(0)
+        ),
+        "grep_files" => format!(
+            "path={} pattern_chars={}",
+            body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("pattern")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        ),
+        "self_update" => format!(
+            "allow_downgrade={}",
+            body.get("allow_downgrade")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        ),
+        "command_output" => format!(
+            "offset={}",
+            body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         _ => body
             .get("path")
@@ -678,16 +748,88 @@ fn run_file_tool(
         "list_dir" => checked(false)
             .and_then(|p| files::list_dir(&p))
             .map(|entries| serde_json::json!({"entries": entries})),
-        "read_file" => checked(false).and_then(|p| files::read_file(&p)),
+        "read_file" => {
+            let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let length = body
+                .get("length")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            checked(false).and_then(|p| files::read_file_chunk(&p, offset, length))
+        }
+        "grep_files" => {
+            let pattern = body.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let max_results = body
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(files::GREP_DEFAULT_RESULTS);
+            let case_sensitive = body
+                .get("case_sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            checked(false).and_then(|p| {
+                files::grep_files(
+                    &p,
+                    pattern,
+                    max_results,
+                    case_sensitive,
+                    allowlist,
+                    agent_dir,
+                    bypass,
+                )
+            })
+        }
+        "command_output" => {
+            let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let length = body
+                .get("length")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let terminal = terminal.lock().unwrap();
+            match &terminal.last_output {
+                Some((stdout, stderr, stdout_total, stderr_total)) => {
+                    Ok(files::command_output_page(
+                        stdout,
+                        stderr,
+                        *stdout_total,
+                        *stderr_total,
+                        offset,
+                        length,
+                    ))
+                }
+                None => Err("bad_request: no run_command output retained yet".to_string()),
+            }
+        }
         "stat" => checked(false).and_then(|p| files::stat(&p)),
         "write_file" => {
             // `text` is the field, `content` is an accepted alias. A
             // missing field is an error, never a silent empty write.
             match write_text_param(body) {
-                Ok(text) => checked(true)
-                    .and_then(|p| files::write_file(&p, text))
-                    .map(|_| serde_json::json!({"ok": true})),
+                Ok(text) => {
+                    let append = body
+                        .get("append")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    checked(true).and_then(|p| {
+                        if append {
+                            files::append_file(&p, text)
+                                .map(|size| serde_json::json!({"ok": true, "size": size}))
+                        } else {
+                            files::write_file(&p, text).map(|_| serde_json::json!({"ok": true}))
+                        }
+                    })
+                }
                 Err(message) => Err(message),
+            }
+        }
+        "edit_file" => {
+            let old = body.get("old").and_then(|v| v.as_str());
+            let new = body.get("new").and_then(|v| v.as_str());
+            match (old, new) {
+                (Some(old), Some(new)) => {
+                    checked(false).and_then(|p| files::edit_file(&p, old, new))
+                }
+                _ => Err("bad_request: edit_file needs old and new strings".to_string()),
             }
         }
         "create_dir" => checked(true)
@@ -726,7 +868,38 @@ fn run_file_tool(
                     let sink: files::OutputSink = std::sync::Arc::new(move |is_stderr, bytes| {
                         store.lock().unwrap().append(id, is_stderr, bytes);
                     });
-                    let result = files::run_command(command, &cwd, timeout, Some(sink));
+                    let output_offset = body
+                        .get("output_offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let output_length = body
+                        .get("output_length")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    let full = files::run_command_full(
+                        command,
+                        &cwd,
+                        timeout,
+                        Some(sink),
+                        output_offset,
+                        output_length,
+                    );
+                    let result = match full {
+                        Ok((value, stdout, stderr)) => {
+                            let stdout_total = value
+                                .get("stdout_total_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let stderr_total = value
+                                .get("stderr_total_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            terminal.lock().unwrap().last_output =
+                                Some((stdout, stderr, stdout_total, stderr_total));
+                            Ok(value)
+                        }
+                        Err(message) => Err(message),
+                    };
                     match &result {
                         Ok(value) => terminal.lock().unwrap().finish(
                             id,
@@ -759,7 +932,30 @@ fn run_tool(
     bypass: bool,
     terminal: &std::sync::Arc<Mutex<Terminal>>,
     term_session: &std::sync::Arc<term::SessionManager>,
+    port: u16,
 ) -> Result<serde_json::Value, String> {
+    if tool == "update_check" {
+        let release = update::check_latest(agent_dir)?;
+        let current = update::parse_version(VERSION).unwrap_or((0, 0, 0));
+        return Ok(serde_json::json!({
+            "current": VERSION,
+            "latest": release.tag,
+            "update_available": release.version > current,
+        }));
+    }
+    if tool == "self_update" {
+        let allow_downgrade = body
+            .get("allow_downgrade")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tag = update::perform_update(agent_dir, port, VERSION, allow_downgrade)?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "installed": tag,
+            "restarting": true,
+            "note": "agent restarts now; Turbo resets to Approve and the terminal session ends",
+        }));
+    }
     if tool.starts_with("term_") {
         return run_term_tool(tool, body, allowlist, agent_dir, bypass, term_session);
     }
@@ -900,6 +1096,7 @@ fn icon(name: &str) -> String {
         "check" => "<path d=\"M20 6 9 17l-5-5\"/>",
         "terminal" => "<path d=\"m4 17 6-6-6-6\"/><path d=\"M12 19h8\"/>",
         "trash" => "<path d=\"M3 6h18\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/>",
+        "download" => "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M12 15V3\"/>",
         "plug" => "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
         _ => "",
     };
@@ -1085,9 +1282,16 @@ fn dashboard_html(state: &mut State) -> String {
         .iter()
         .filter(|p| p.decision.is_none())
         .map(|p| {
+            let preview_html = p
+                .preview
+                .as_ref()
+                .map(|preview| {
+                    format!("<pre class=\"block\">{}</pre>", escape_html(preview))
+                })
+                .unwrap_or_default();
             format!(
                 "<section class=\"panel approval\"><h2>{} Approval needed: {}</h2>\
-                 <code class=\"block\">{}</code>\
+                 <code class=\"block\">{}</code>{preview_html}\
                  <div class=\"row\">\
                  <form method=\"post\" action=\"/dashboard/approve\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -1216,6 +1420,32 @@ fn dashboard_html(state: &mut State) -> String {
          <button type=\"submit\" class=\"danger\">{} Rotate pairing key</button></form></div>",
         icon("refresh")
     );
+    let update_button = if state.update_available.is_some() {
+        format!(
+            "<form method=\"post\" action=\"/dashboard/update\" \
+             onsubmit=\"return confirm('Update the agent now? It restarts, Turbo resets to Approve and the terminal session ends.')\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"primary\">{} Update now</button></form>",
+            icon("download")
+        )
+    } else {
+        String::new()
+    };
+    let update_html = format!(
+        "<section class=\"panel\"><h2>{} Agent update</h2>\
+         <p>Current version <strong>{VERSION}</strong>. {}</p>\
+         <p class=\"muted\">Updates download from GitHub releases of \
+         n3vzery/muse-pc-use and install only after SHA-256 verification. \
+         Nothing installs by itself. Updating restarts the agent: Turbo \
+         resets to Approve and the terminal session ends. If the new \
+         agent does not answer, the old one is restored automatically.</p>\
+         <div class=\"row\"><form method=\"post\" action=\"/dashboard/update-check\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\">{} Check for updates</button></form>{update_button}</div></section>",
+        icon("download"),
+        escape_html(&state.update_status),
+        icon("refresh")
+    );
     let log_lines: String = if state.recent_log.is_empty() {
         "<div class=\"muted\">No actions yet this run.</div>".to_string()
     } else {
@@ -1269,6 +1499,7 @@ fn dashboard_html(state: &mut State) -> String {
          config directory.</p></section>\
          <section class=\"panel\"><h2>{} Pairing key</h2>{rotate_html}\
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}</section>\
+         {update_html}\
          </div>\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
          <div class=\"log\" id=\"recent-log\">{log_lines}</div></section>\
@@ -1661,6 +1892,17 @@ fn via_tunnel(request: &tiny_http::Request, port: u16) -> bool {
     }
 }
 
+/// After a successful self_update the watchdog owns the restart:
+/// this process exits so the new agent can bind the port.
+fn schedule_exit_if_updated(tool: &str) {
+    if tool == "self_update" {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(700));
+            std::process::exit(0);
+        });
+    }
+}
+
 fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
@@ -1838,6 +2080,58 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 state.terminal.lock().unwrap().sessions.clear();
                 state.log("dashboard", "terminal cleared", "ok");
             }
+            "/dashboard/update-check" => {
+                state.update_status = "checking...".to_string();
+                let agent_dir = state.agent_dir.clone();
+                let state_mutex = state_mutex.clone();
+                std::thread::spawn(move || {
+                    let result = update::check_latest(&agent_dir);
+                    let mut state = state_mutex.lock().unwrap();
+                    match result {
+                        Ok(release) => {
+                            let current = update::parse_version(VERSION).unwrap_or((0, 0, 0));
+                            if release.version > current {
+                                state.update_status = format!(
+                                    "update available: {} (current {VERSION})",
+                                    release.tag
+                                );
+                                state.update_available = Some(release.tag);
+                            } else {
+                                state.update_status = format!("up to date ({VERSION})");
+                                state.update_available = None;
+                            }
+                        }
+                        Err(message) => {
+                            state.update_status = format!("update check failed: {message}");
+                        }
+                    }
+                });
+                state.log("dashboard", "update check", "ok");
+            }
+            "/dashboard/update" => {
+                state.update_status = "downloading and verifying update...".to_string();
+                let agent_dir = state.agent_dir.clone();
+                let port = state.port;
+                let state_mutex = state_mutex.clone();
+                std::thread::spawn(move || {
+                    match update::perform_update(&agent_dir, port, VERSION, false) {
+                        Ok(tag) => {
+                            {
+                                let mut state = state_mutex.lock().unwrap();
+                                state.update_status = format!("installed {tag}, restarting...");
+                                state.log("dashboard", &format!("self-update {tag}"), "ok");
+                            }
+                            std::thread::sleep(Duration::from_millis(700));
+                            std::process::exit(0);
+                        }
+                        Err(message) => {
+                            let mut state = state_mutex.lock().unwrap();
+                            state.update_status = format!("update failed: {message}");
+                            state.log("dashboard", "self-update", "error");
+                        }
+                    }
+                });
+            }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
             }
@@ -1946,12 +2240,41 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     };
                 if needs_approval {
                     let summary = params_summary(&tool, &body);
+                    // edit_file shows a diff preview on the card only.
+                    // It is validated now so the user never approves a
+                    // broken edit, and it never enters the log.
+                    let preview = if tool == "edit_file" {
+                        let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
+                        let new = body.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                        let checked = files::check_path(
+                            &state.config.allowlist,
+                            &state.agent_dir,
+                            raw_path,
+                            false,
+                            mode == "turbo",
+                        )
+                        .and_then(|path| files::edit_preview(&path, old, new));
+                        match checked {
+                            Ok(preview) => Some(preview),
+                            Err(message) => {
+                                let (status, code, text) = tool_error(&message);
+                                state.log(&tool, &summary, "invalid edit");
+                                let _ = request
+                                    .respond(json_response(status, error_json(code, text, false)));
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let id = state.next_approval_id;
                     state.next_approval_id += 1;
                     state.pending.push(PendingApproval {
                         id,
                         tool: tool.clone(),
                         summary: summary.clone(),
+                        preview,
                         decision: None,
                     });
                     state.log(&tool, &summary, "waiting approval");
@@ -2009,6 +2332,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     let agent_dir = state.agent_dir.clone();
                     let terminal = state.terminal.clone();
                     let term_session = state.term_session.clone();
+                    let port = state.port;
                     drop(state);
                     if is_gui_tool(&tool) {
                         touch_watch(state_mutex);
@@ -2050,12 +2374,14 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         mode == "turbo",
                         &terminal,
                         &term_session,
+                        port,
                     );
                     let mut state = state_mutex.lock().unwrap();
                     match result {
                         Ok(value) => {
                             state.log(&tool, &summary2, "ok");
                             let _ = request.respond(json_response(200, value.to_string()));
+                            schedule_exit_if_updated(&tool);
                         }
                         Err(message) => {
                             state.log(&tool, &summary2, "error");
@@ -2075,6 +2401,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let agent_dir = state.agent_dir.clone();
                 let terminal = state.terminal.clone();
                 let term_session = state.term_session.clone();
+                let port = state.port;
                 drop(state);
                 if tool == "screenshot" {
                     touch_watch(state_mutex);
@@ -2113,12 +2440,14 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     mode == "turbo",
                     &terminal,
                     &term_session,
+                    port,
                 );
                 let mut state = state_mutex.lock().unwrap();
                 match result {
                     Ok(value) => {
                         state.log(&tool, &summary, "ok");
                         let _ = request.respond(json_response(200, value.to_string()));
+                        schedule_exit_if_updated(&tool);
                     }
                     Err(message) => {
                         state.log(&tool, &summary, "error");
@@ -2190,6 +2519,7 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
 
+    update::cleanup_old_exes();
     let dir = config_dir();
     let (config, config_path, pairing_key) = match load_or_create_config(&dir) {
         Ok(v) => v,
@@ -2241,6 +2571,8 @@ fn main() {
         tailscale_state: "checking".to_string(),
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
+        update_available: None,
+        update_status: "not checked yet".to_string(),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -2263,6 +2595,31 @@ fn main() {
     {
         let state = state.clone();
         std::thread::spawn(move || probe_tailscale(state));
+    }
+    {
+        // Launch check only reports availability in the dashboard;
+        // installing always needs a dashboard click or an approved
+        // self_update call.
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let agent_dir = state.lock().unwrap().agent_dir.clone();
+            match update::check_latest(&agent_dir) {
+                Ok(release) => {
+                    let current = update::parse_version(VERSION).unwrap_or((0, 0, 0));
+                    let mut state = state.lock().unwrap();
+                    if release.version > current {
+                        state.update_status =
+                            format!("update available: {} (current {VERSION})", release.tag);
+                        state.update_available = Some(release.tag);
+                    } else {
+                        state.update_status = format!("up to date ({VERSION})");
+                    }
+                }
+                Err(message) => {
+                    state.lock().unwrap().update_status = format!("update check failed: {message}");
+                }
+            }
+        });
     }
 
     for request in server.incoming_requests() {
@@ -2347,6 +2704,8 @@ mod tests {
             tailscale_state: "not detected".to_string(),
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
+            update_available: None,
+            update_status: "not checked yet".to_string(),
         }
     }
 
@@ -2423,6 +2782,17 @@ mod tests {
     fn terminal_text_strips_ansi_and_cr() {
         let cleaned = clean_terminal_text(b"\x1b[32mCompiling\x1b[0m nztool\r\ndone\r\n");
         assert_eq!(cleaned, "Compiling nztool\ndone\n");
+    }
+
+    #[test]
+    fn terminal_text_strips_osc_title() {
+        // Regression, live 2026-12-15: PowerShell sets the window
+        // title with an OSC sequence and it leaked into term_read
+        // output as "]0;...BEL" because only CSI was stripped.
+        let cleaned = clean_terminal_text(
+            b"\x1b]0;Administrator: powershell.exe\x07PS C:\\dev> hi\n\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\n",
+        );
+        assert_eq!(cleaned, "PS C:\\dev> hi\nlink\n");
     }
 
     #[test]
