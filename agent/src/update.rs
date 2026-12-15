@@ -237,6 +237,84 @@ fn download(url: &str, target: &Path) -> Result<(), String> {
     powershell_to_file(&script, 300)
 }
 
+/// Watchdog script text. Extracted so tests can pin its shape.
+///
+/// Live failure 2026-12-15 (0.4.3 to 0.4.4): the swap succeeded but
+/// the agent never restarted and the user relaunched it by hand.
+/// Evidence on the PC: watchdog.ps1 still present, no .failed exe,
+/// new exe in place. Cause, reproduced on that PC: the default
+/// execution policy is Restricted (all scopes Undefined), so
+/// `powershell -File watchdog.ps1` is refused before line one runs.
+/// spawn_watchdog therefore passes -ExecutionPolicy Bypass, process
+/// scope only, which changes nothing on the machine. The script
+/// also logs each step to watchdog.log so a future failure leaves
+/// evidence instead of silence.
+fn watchdog_script(
+    pid: u32,
+    exe: &Path,
+    old: &Path,
+    failed: &Path,
+    log: &Path,
+    port: u16,
+    version: &str,
+) -> String {
+    format!(
+        "$ErrorActionPreference='SilentlyContinue'\n\
+         function Log($m) {{ Add-Content -Encoding utf8 {log} ((Get-Date -Format o) + ' ' + $m) }}\n\
+         Log 'watchdog start, waiting for old agent pid {pid}'\n\
+         Wait-Process -Id {pid} -Timeout 30\n\
+         Log 'old agent exited, starting new agent'\n\
+         Start-Process -FilePath {exe}\n\
+         $ok=$false\n\
+         for ($i=0; $i -lt 60; $i++) {{\n\
+         \x20 Start-Sleep -Milliseconds 500\n\
+         \x20 try {{ $html=(Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri 'http://127.0.0.1:{port}/').Content; if ($html -match 'Agent {version}') {{ $ok=$true; break }} }} catch {{}}\n\
+         }}\n\
+         if ($ok) {{ Log 'new agent answering, update ok'; Remove-Item -Force {old}; Remove-Item -Force $MyInvocation.MyCommand.Path; exit 0 }}\n\
+         Log 'new agent did not answer, rolling back'\n\
+         Get-Process | Where-Object {{ $_.Path -eq {exe} }} | Stop-Process -Force\n\
+         Start-Sleep -Milliseconds 500\n\
+         Move-Item -Force {exe} {failed}\n\
+         Move-Item -Force {old} {exe}\n\
+         Start-Process -FilePath {exe}\n\
+         Log 'rollback started'\n\
+         Remove-Item -Force $MyInvocation.MyCommand.Path\n",
+        pid = pid,
+        exe = ps_quote(exe),
+        old = ps_quote(old),
+        failed = ps_quote(failed),
+        log = ps_quote(log),
+        port = port,
+        version = version,
+    )
+}
+
+/// Spawn the watchdog detached so it survives this process exiting:
+/// no window, new process group, detached from the agent console.
+/// -ExecutionPolicy Bypass is load-bearing, see watchdog_script.
+#[cfg(windows)]
+fn spawn_watchdog(watchdog: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(watchdog)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map_err(|e| format!("update: start watchdog: {e}"))?;
+    Ok(())
+}
+
 /// Download, verify, swap, and hand over to the watchdog. On success
 /// the caller schedules this process to exit; the watchdog starts the
 /// new agent (or rolls back). Returns the installed tag.
@@ -280,43 +358,17 @@ pub fn perform_update(
 
     let version_text = release.tag.trim_start_matches('v').to_string();
     let watchdog = dir.join("watchdog.ps1");
-    let script = format!(
-        "$ErrorActionPreference='SilentlyContinue'\n\
-         Wait-Process -Id {pid} -Timeout 30\n\
-         Start-Process -FilePath {exe}\n\
-         $ok=$false\n\
-         for ($i=0; $i -lt 40; $i++) {{\n\
-         \x20 Start-Sleep -Milliseconds 500\n\
-         \x20 try {{ $html=(Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:{port}/').Content; if ($html -match 'Agent {version}') {{ $ok=$true; break }} }} catch {{}}\n\
-         }}\n\
-         if ($ok) {{ Remove-Item -Force {old}; Remove-Item -Force $MyInvocation.MyCommand.Path; exit 0 }}\n\
-         Get-Process | Where-Object {{ $_.Path -eq {exe} }} | Stop-Process -Force\n\
-         Start-Sleep -Milliseconds 500\n\
-         Move-Item -Force {exe} {failed}\n\
-         Move-Item -Force {old} {exe}\n\
-         Start-Process -FilePath {exe}\n",
-        pid = std::process::id(),
-        exe = ps_quote(&current_exe),
-        old = ps_quote(&old_exe),
-        failed = ps_quote(&dir.join("muse-host-agent.exe.failed")),
-        port = port,
-        version = version_text,
+    let script = watchdog_script(
+        std::process::id(),
+        &current_exe,
+        &old_exe,
+        &dir.join("muse-host-agent.exe.failed"),
+        &dir.join("watchdog.log"),
+        port,
+        &version_text,
     );
     std::fs::write(&watchdog, script).map_err(|e| e.to_string())?;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&watchdog)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("update: start watchdog: {e}"))?;
+    spawn_watchdog(&watchdog)?;
     Ok(release.tag)
 }
 
@@ -436,6 +488,33 @@ mod tests {
         // The exact null shape v0.4.2 produced live must refuse.
         let nulls = serde_json::json!({"tag_name": null, "draft": null});
         assert!(select_release(&nulls).is_err());
+    }
+
+    #[test]
+    fn watchdog_script_shape_and_bypass() {
+        // Regression pin for the live 2026-12-15 failure: default
+        // Restricted execution policy refused -File watchdog.ps1.
+        // The spawn must carry -ExecutionPolicy Bypass (checked in
+        // source, spawn is Windows-only) and the script must log,
+        // poll the dashboard and roll back on timeout.
+        let script = watchdog_script(
+            1234,
+            Path::new("C:\\agent\\muse-host-agent.exe"),
+            Path::new("C:\\agent\\muse-host-agent.exe.old-1234"),
+            Path::new("C:\\agent\\update\\muse-host-agent.exe.failed"),
+            Path::new("C:\\agent\\update\\watchdog.log"),
+            8765,
+            "0.4.5",
+        );
+        assert!(script.contains("Wait-Process -Id 1234"));
+        assert!(script.contains("Agent 0.4.5"));
+        assert!(script.contains("watchdog.log"));
+        assert!(script.contains("rolling back"));
+        let source = include_str!("update.rs");
+        assert!(
+            source.contains("\"-ExecutionPolicy\",\n            \"Bypass\""),
+            "watchdog spawn lost -ExecutionPolicy Bypass"
+        );
     }
 
     #[test]

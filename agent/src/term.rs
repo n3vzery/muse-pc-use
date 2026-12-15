@@ -1,4 +1,4 @@
-//! Persistent terminal session: one long-lived PowerShell per agent
+//! Persistent terminal sessions: named long-lived PowerShells
 //! over Windows ConPTY, so cwd and environment variables survive
 //! between calls and interactive prompts can be answered, like a
 //! native harness PTY. Output is a capped in-memory ring buffer with
@@ -12,7 +12,7 @@
 //! is testable locally. ConPTY itself is exercised by the
 //! Windows-only integration test in CI.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -82,61 +82,95 @@ struct Session {
     pid: Option<u32>,
 }
 
+pub const MAX_SESSIONS: usize = 4;
+pub const DEFAULT_SESSION: &str = "default";
+
+/// Session names are short labels, never paths or shell text.
+pub fn valid_session_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 pub struct SessionManager {
-    session: Mutex<Option<Session>>,
+    sessions: Mutex<HashMap<String, Session>>,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
         SessionManager {
-            session: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
         }
     }
 
-    fn running_locked(session: &Option<Session>) -> bool {
+    fn session_running(session: &Session) -> bool {
         session
+            .backend
             .as_ref()
-            .map(|s| s.backend.as_ref().map(|b| b.is_running()).unwrap_or(false))
+            .map(|b| b.is_running())
             .unwrap_or(false)
     }
 
     pub fn is_running(&self) -> bool {
-        Self::running_locked(&self.session.lock().unwrap())
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(Self::session_running)
     }
 
-    pub fn start(&self, cwd: &Path) -> Result<serde_json::Value, String> {
-        let mut slot = self.session.lock().unwrap();
-        if Self::running_locked(&slot) {
+    pub fn start(&self, name: &str, cwd: &Path) -> Result<serde_json::Value, String> {
+        if !valid_session_name(name) {
             return Err(
-                "bad_request: terminal session already running, use term_stop first".to_string(),
+                "bad_request: session name must be 1-32 chars of a-z, 0-9, - or _".to_string(),
             );
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(existing) = sessions.get(name) {
+            if Self::session_running(existing) {
+                return Err(format!(
+                    "bad_request: terminal session '{name}' already running, use term_stop first"
+                ));
+            }
+        } else if sessions.len() >= MAX_SESSIONS {
+            return Err(format!(
+                "bad_request: at most {MAX_SESSIONS} terminal sessions, stop one first"
+            ));
         }
         let buffer = Arc::new(Mutex::new(OutputBuffer::new(SESSION_BUFFER_CAP)));
         let (backend, pid) = Backend::spawn(cwd, buffer.clone())?;
-        *slot = Some(Session {
-            buffer,
-            backend: Some(backend),
-            cwd: cwd.to_string_lossy().to_string(),
-            started: Instant::now(),
-            pid,
-        });
+        sessions.insert(
+            name.to_string(),
+            Session {
+                buffer,
+                backend: Some(backend),
+                cwd: cwd.to_string_lossy().to_string(),
+                started: Instant::now(),
+                pid,
+            },
+        );
         Ok(serde_json::json!({
             "running": true,
+            "name": name,
             "cwd": cwd.to_string_lossy(),
             "pid": pid,
             "next_offset": 0,
         }))
     }
 
-    pub fn send(&self, text: &str, enter: bool) -> Result<serde_json::Value, String> {
+    pub fn send(&self, name: &str, text: &str, enter: bool) -> Result<serde_json::Value, String> {
         if text.len() > SEND_CAP_BYTES {
             return Err(format!(
                 "bad_request: term_send text over {SEND_CAP_BYTES} bytes"
             ));
         }
-        let mut slot = self.session.lock().unwrap();
-        let Some(session) = slot.as_mut() else {
-            return Err("bad_request: no terminal session, call term_start first".to_string());
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(name) else {
+            return Err(format!(
+                "bad_request: no terminal session '{name}', call term_start first"
+            ));
         };
         let Some(backend) = session.backend.as_mut() else {
             return Err("bad_request: terminal session stopped, call term_start".to_string());
@@ -145,28 +179,25 @@ impl SessionManager {
             return Err("bad_request: terminal session exited, call term_start".to_string());
         }
         backend.write_input(text, enter)?;
-        Ok(serde_json::json!({"ok": true, "chars": text.chars().count()}))
+        Ok(serde_json::json!({"ok": true, "name": name, "chars": text.chars().count()}))
     }
 
-    pub fn read(&self, offset: u64, wait_ms: u64) -> Result<serde_json::Value, String> {
+    pub fn read(&self, name: &str, offset: u64, wait_ms: u64) -> Result<serde_json::Value, String> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms.min(10_000));
         loop {
             let (value, has_new, running) = {
-                let slot = self.session.lock().unwrap();
-                let Some(session) = slot.as_ref() else {
-                    return Err(
-                        "bad_request: no terminal session, call term_start first".to_string()
-                    );
+                let sessions = self.sessions.lock().unwrap();
+                let Some(session) = sessions.get(name) else {
+                    return Err(format!(
+                        "bad_request: no terminal session '{name}', call term_start first"
+                    ));
                 };
                 let buffer = session.buffer.lock().unwrap();
                 let (bytes, next, truncated) = buffer.read(offset);
-                let running = session
-                    .backend
-                    .as_ref()
-                    .map(|b| b.is_running())
-                    .unwrap_or(false);
+                let running = Self::session_running(session);
                 let exit_code = session.backend.as_ref().and_then(|b| b.exit_code());
                 let value = serde_json::json!({
+                    "name": name,
                     // ANSI stripped consistently, same as the dashboard.
                     // Offsets count raw stream bytes, so the cursor is
                     // stable even though the text is cleaned.
@@ -186,63 +217,84 @@ impl SessionManager {
         }
     }
 
-    pub fn interrupt(&self) -> Result<serde_json::Value, String> {
-        let mut slot = self.session.lock().unwrap();
-        let Some(session) = slot.as_mut() else {
-            return Err("bad_request: no terminal session".to_string());
+    pub fn interrupt(&self, name: &str) -> Result<serde_json::Value, String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(name) else {
+            return Err(format!("bad_request: no terminal session '{name}'"));
         };
         let Some(backend) = session.backend.as_mut() else {
             return Err("bad_request: terminal session stopped".to_string());
         };
         backend.interrupt()?;
-        Ok(serde_json::json!({"ok": true}))
+        Ok(serde_json::json!({"ok": true, "name": name}))
     }
 
-    pub fn stop(&self) -> serde_json::Value {
-        let mut slot = self.session.lock().unwrap();
-        if let Some(session) = slot.as_mut() {
+    pub fn stop(&self, name: &str) -> serde_json::Value {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(name) {
             if let Some(backend) = session.backend.take() {
                 backend.stop();
             }
         }
-        serde_json::json!({"ok": true, "running": false})
+        serde_json::json!({"ok": true, "name": name, "running": false})
     }
 
-    pub fn status(&self) -> serde_json::Value {
-        let slot = self.session.lock().unwrap();
-        match slot.as_ref() {
-            None => serde_json::json!({"running": false, "state": "none"}),
+    /// Kill switch and Observe transition: every session stops.
+    pub fn stop_all(&self) {
+        let mut sessions = self.sessions.lock().unwrap();
+        for session in sessions.values_mut() {
+            if let Some(backend) = session.backend.take() {
+                backend.stop();
+            }
+        }
+    }
+
+    fn session_status(name: &str, session: &Session) -> serde_json::Value {
+        let running = Self::session_running(session);
+        let buffer = session.buffer.lock().unwrap();
+        serde_json::json!({
+            "name": name,
+            "running": running,
+            "state": if running { "running" } else { "exited" },
+            "cwd": session.cwd,
+            "pid": session.pid,
+            "exit_code": session.backend.as_ref().and_then(|b| b.exit_code()),
+            "next_offset": buffer.total,
+            "base_offset": buffer.base,
+            "uptime_secs": session.started.elapsed().as_secs(),
+        })
+    }
+
+    pub fn status(&self, name: &str) -> serde_json::Value {
+        let sessions = self.sessions.lock().unwrap();
+        let mut names: Vec<&String> = sessions.keys().collect();
+        names.sort();
+        let list: Vec<serde_json::Value> = names
+            .iter()
+            .map(|n| Self::session_status(n, &sessions[*n]))
+            .collect();
+        match sessions.get(name) {
+            None => serde_json::json!({
+                "name": name, "running": false, "state": "none", "sessions": list
+            }),
             Some(session) => {
-                let running = session
-                    .backend
-                    .as_ref()
-                    .map(|b| b.is_running())
-                    .unwrap_or(false);
-                let buffer = session.buffer.lock().unwrap();
-                serde_json::json!({
-                    "running": running,
-                    "state": if running { "running" } else { "exited" },
-                    "cwd": session.cwd,
-                    "pid": session.pid,
-                    "exit_code": session.backend.as_ref().and_then(|b| b.exit_code()),
-                    "next_offset": buffer.total,
-                    "base_offset": buffer.base,
-                    "uptime_secs": session.started.elapsed().as_secs(),
-                })
+                let mut value = Self::session_status(name, session);
+                value["sessions"] = serde_json::json!(list);
+                value
             }
         }
     }
 
     /// Snapshot for the dashboard Terminal panel: (cwd, running,
-    /// cleaned output tail). Display only, never leaves localhost.
+    /// cleaned output tail) of the default session, else any
+    /// running one. Display only, never leaves localhost.
     pub fn dashboard_snapshot(&self) -> Option<(String, bool, String)> {
-        let slot = self.session.lock().unwrap();
-        let session = slot.as_ref()?;
-        let running = session
-            .backend
-            .as_ref()
-            .map(|b| b.is_running())
-            .unwrap_or(false);
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .get(DEFAULT_SESSION)
+            .or_else(|| sessions.values().find(|s| Self::session_running(s)))
+            .or_else(|| sessions.values().next())?;
+        let running = Self::session_running(session);
         let buffer = session.buffer.lock().unwrap();
         let tail_start = buffer.total.saturating_sub(64 * 1024);
         let (bytes, _, _) = buffer.read(tail_start);
@@ -253,9 +305,9 @@ impl SessionManager {
         ))
     }
 
-    /// Clear display scrollback without killing the session.
+    /// Clear display scrollback without killing sessions.
     pub fn clear_display(&self) {
-        if let Some(session) = self.session.lock().unwrap().as_ref() {
+        for session in self.sessions.lock().unwrap().values() {
             session.buffer.lock().unwrap().clear();
         }
     }
@@ -602,7 +654,7 @@ mod tests {
     ) -> (u64, String) {
         let mut seen = String::new();
         for _ in 0..polls {
-            let value = manager.read(offset, 200).unwrap();
+            let value = manager.read(DEFAULT_SESSION, offset, 200).unwrap();
             offset = value["next_offset"].as_u64().unwrap();
             seen.push_str(value["output"].as_str().unwrap());
             if seen.contains(needle) {
@@ -619,7 +671,7 @@ mod tests {
         let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start(&cwd).unwrap();
+        manager.start(DEFAULT_SESSION, &cwd).unwrap();
         // Wait for the shell to be ready before typing: input sent
         // during PowerShell startup can be dropped by ConPTY.
         #[cfg(windows)]
@@ -628,19 +680,19 @@ mod tests {
         let mut offset = 0;
         #[cfg(windows)]
         {
-            manager.send("$x = 41", true).unwrap();
+            manager.send(DEFAULT_SESSION, "$x = 41", true).unwrap();
             let (next, _) = wait_for(&manager, offset, "PS ");
             offset = next;
-            manager.send("Write-Output ($x + 1)", true).unwrap();
+            manager.send(DEFAULT_SESSION, "Write-Output ($x + 1)", true).unwrap();
         }
         #[cfg(not(windows))]
         {
-            manager.send("x=41", true).unwrap();
-            manager.send("echo $((x + 1))", true).unwrap();
+            manager.send(DEFAULT_SESSION, "x=41", true).unwrap();
+            manager.send(DEFAULT_SESSION, "echo $((x + 1))", true).unwrap();
         }
         let (_, seen) = wait_for(&manager, offset, "42");
         assert!(seen.contains("42"), "session output: {seen}");
-        manager.stop();
+        manager.stop(DEFAULT_SESSION);
         assert!(!manager.is_running());
     }
 
@@ -650,35 +702,55 @@ mod tests {
         let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start(&cwd).unwrap();
+        manager.start(DEFAULT_SESSION, &cwd).unwrap();
         let (offset, _) = wait_for(&manager, 0, "PS ");
         // Interactive prompt answered through term_send. The marker
         // is computed, so the echoed input line cannot fake success.
         manager
-            .send("$a = Read-Host 'answer'; Write-Output ('got:' + $a)", true)
+            .send(DEFAULT_SESSION, "$a = Read-Host 'answer'; Write-Output ('got:' + $a)", true)
             .unwrap();
         let (offset, seen) = wait_for(&manager, offset, "answer");
         assert!(seen.contains("answer"), "prompt output: {seen}");
-        manager.send("yes", true).unwrap();
+        manager.send(DEFAULT_SESSION, "yes", true).unwrap();
         let (offset, seen) = wait_for(&manager, offset, "got:yes");
         assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
-        manager.send("Start-Sleep -Seconds 30", true).unwrap();
+        manager.send(DEFAULT_SESSION, "Start-Sleep -Seconds 30", true).unwrap();
         std::thread::sleep(Duration::from_millis(1000));
         // Ctrl+C can land before the sleep starts on a slow runner;
         // retry until the prompt comes back.
         let mut offset = offset;
         for _ in 0..6 {
-            manager.interrupt().unwrap();
+            manager.interrupt(DEFAULT_SESSION).unwrap();
             let (next, seen) = wait_for_polls(&manager, offset, "PS ", 25);
             offset = next;
             if seen.contains("PS ") {
                 break;
             }
         }
-        manager.send("Write-Output ('al' + 'ive')", true).unwrap();
+        manager.send(DEFAULT_SESSION, "Write-Output ('al' + 'ive')", true).unwrap();
         let (_, seen) = wait_for(&manager, offset, "alive");
         assert!(seen.contains("alive"), "after interrupt: {seen}");
-        manager.stop();
+        manager.stop(DEFAULT_SESSION);
+    }
+
+    #[test]
+    fn named_sessions_are_independent() {
+        assert!(valid_session_name("build-1"));
+        assert!(!valid_session_name(""));
+        assert!(!valid_session_name("../evil"));
+        assert!(!valid_session_name("a b"));
+        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manager = SessionManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        manager.start("one", &cwd).unwrap();
+        manager.start("two", &cwd).unwrap();
+        assert!(manager.start("one", &cwd).is_err());
+        let status = manager.status("one");
+        assert_eq!(status["sessions"].as_array().unwrap().len(), 2);
+        manager.stop("one");
+        assert!(manager.status("two")["running"].as_bool().unwrap());
+        manager.stop_all();
+        assert!(!manager.is_running());
     }
 }

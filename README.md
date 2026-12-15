@@ -91,9 +91,10 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   Last 20 commands, 256 KB of output each, memory only with a Clear
   button, never persisted and never exposed on the API: the
   scrollback stays on localhost;
-- persistent terminal session over Windows ConPTY (`term_start`,
+- persistent terminal sessions over Windows ConPTY (`term_start`,
   `term_send`, `term_read`, `term_interrupt`, `term_stop`,
-  `term_status`): one long-lived PowerShell where cwd and environment
+  `term_status`): named long-lived PowerShells (optional `name`,
+  default session when omitted, at most 4) where cwd and environment
   variables survive between calls, interactive prompts can be
   answered, output is read incrementally by byte offset from a 1 MB
   ring buffer, and Ctrl+C interrupts a hung command. The dashboard
@@ -101,6 +102,13 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   length only, output is memory only, and the session dies with the
   agent: it never survives a restart. `run_command` stays for
   one-shot calls;
+- file change watching (v0.4.5): `watch_start` snapshots a file or
+  folder tree, `watch_poll` reports created, modified and deleted
+  paths since the last poll (`wait_ms` waits for the first change),
+  `watch_stop` ends it. Snapshot polling with caps (8 watchers,
+  5000 entries), symlinks never followed, hard deny applies inside
+  the watched tree, watchers die with the agent and on the kill
+  switch;
 - background jobs (v0.4.4): `job_start` runs a PowerShell command
   detached from the request and returns a job id at once, so long
   builds are not bound by the 600 second run_command ceiling.
@@ -127,7 +135,8 @@ Prototype v0.4.1. v0.3.0 was verified live from the Muse cloud on a real Windows
   call; the exe downloads from the pinned n3vzery/muse-pc-use release,
   installs only after SHA-256 verification against SHA256SUMS.txt, and
   a watchdog restarts the agent and restores the old exe if the new one
-  does not answer. Downgrades are refused unless explicitly allowed.
+  does not answer (v0.4.5 fixes the watchdog spawn under the default
+  Restricted execution policy and logs to `update/watchdog.log`). Downgrades are refused unless explicitly allowed.
   Updating restarts the agent, so Turbo resets to Approve and the
   terminal session ends.
 

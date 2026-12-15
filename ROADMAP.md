@@ -104,7 +104,8 @@ for the whole job. This release closes that gap.
 - [x] Approval modes apply to session start and to each input in
       Approve mode; hard deny unchanged; run_command stays for
       one-shot calls
-- [ ] Multiple named sessions later, once one session is solid
+- [x] Multiple named sessions (v0.4.5: optional `name` on every
+      term_* tool, default session unchanged, at most 4 sessions)
 
 Exit criterion: Muse sets a variable and changes directory in one
 call, answers a y/n prompt in the next, and interrupts a hung command
@@ -136,7 +137,14 @@ and files get cut. The fix is paging and search, not bigger caps.
       moved earlier from v0.6.0 by user choice 2026-12-15 (v0.4.1)
 - [x] Process list and kill (v0.4.4: list_processes with filter,
       kill_process approval-gated, system and agent pids refused)
-- [ ] File change watching
+- [x] File change watching (v0.4.5: watch_start, watch_poll with
+      wait_ms, watch_stop; snapshot polling, created/modified/deleted
+      events, hard deny inside the tree, caps on watchers and entries)
+- [x] Self-update watchdog restart fix (v0.4.5: the live 0.4.3 to
+      0.4.4 update swapped the exe but never restarted, because the
+      default Restricted execution policy refused watchdog.ps1;
+      the watchdog now spawns with -ExecutionPolicy Bypass, process
+      scope only, detached, and logs to update/watchdog.log)
 
 Exit criterion: Muse can do a full edit, build and test loop on the PC
 without the user touching the keyboard, and a 50 MB log is paged or

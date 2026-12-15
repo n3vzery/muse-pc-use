@@ -72,7 +72,9 @@ streams there while it runs, so tell the user they can watch builds
 and their output in the dashboard. The scrollback is memory only and
 localhost only; the API response shape did not change.
 
-Since v0.4.0 there is also a persistent terminal session over ConPTY.
+Since v0.4.0 there is also a persistent terminal session over ConPTY,
+named sessions since v0.4.5 (optional `name` on every term_* tool,
+default session when omitted, at most 4).
 Prefer it for multi-step work: `term_start` once (optional cwd), then
 `term_send` with `text` and `enter` (default true), and `term_read`
 with the `offset` cursor from the previous read's `next_offset`, so
@@ -134,3 +136,11 @@ shows only the character count, never the sent text.
   `list_processes` takes an optional `filter` substring and `limit`;
   `kill_process` takes a `pid`, asks in Approve and Auto, and
   refuses system pids and the agent itself.
+
+- File watching since v0.4.5: `watch_start` with `path` and optional
+  `recursive` (default true) snapshots a tree; `watch_poll` with
+  `watch_id` and optional `wait_ms` returns created, modified and
+  deleted events since the last poll; `watch_stop` ends it.
+  watch_start asks in Approve and is denied in Observe, watch_poll
+  is a read. Hard deny applies inside the tree, watchers die with
+  the agent and on the kill switch.

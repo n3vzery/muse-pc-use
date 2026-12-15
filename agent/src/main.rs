@@ -14,6 +14,7 @@ mod jobs;
 mod term;
 mod tunnel;
 mod update;
+mod watch;
 #[cfg(windows)]
 mod win;
 
@@ -142,6 +143,9 @@ struct State {
     /// Background jobs (job_* tools). Memory only, die with the
     /// agent, output never persisted.
     jobs: std::sync::Arc<jobs::JobManager>,
+    /// File change watchers (watch_* tools). Memory only, die with
+    /// the agent and on the kill switch.
+    watchers: std::sync::Arc<watch::WatchManager>,
     /// Self-update: latest known release tag and a status line for
     /// the dashboard. The launch check only reports, never installs.
     update_available: Option<String>,
@@ -581,13 +585,13 @@ fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat" | "search_files"
         | "grep_files" | "command_output" | "update_check" | "term_read" | "term_status"
-        | "job_status" | "job_output" | "list_processes" => {
+        | "job_status" | "job_output" | "list_processes" | "watch_poll" => {
             Some(true)
         }
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
         | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
-        | "kill_process" => Some(false),
+        | "kill_process" | "watch_start" | "watch_stop" => Some(false),
         _ => None,
     }
 }
@@ -654,15 +658,26 @@ fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         // Sent input is logged by length only, like typed text: it
         // can be a prompt answer or a password.
         "term_send" => format!(
-            "chars={}",
+            "name={} chars={}",
+            body.get("name").and_then(|v| v.as_str()).unwrap_or("default"),
             body.get("text")
                 .and_then(|v| v.as_str())
                 .map(|t| t.chars().count())
                 .unwrap_or(0)
         ),
         "term_start" => format!(
-            "cwd={}",
+            "name={} cwd={}",
+            body.get("name").and_then(|v| v.as_str()).unwrap_or("default"),
             body.get("cwd").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "watch_start" => format!(
+            "path={} recursive={}",
+            body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true)
+        ),
+        "watch_poll" | "watch_stop" => format!(
+            "watch_id={}",
+            body.get("watch_id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "term_read" => format!(
             "offset={}",
@@ -966,6 +981,7 @@ fn run_tool(
     terminal: &std::sync::Arc<Mutex<Terminal>>,
     term_session: &std::sync::Arc<term::SessionManager>,
     jobs: &std::sync::Arc<jobs::JobManager>,
+    watchers: &std::sync::Arc<watch::WatchManager>,
     port: u16,
 ) -> Result<serde_json::Value, String> {
     if tool == "update_check" {
@@ -995,6 +1011,9 @@ fn run_tool(
     }
     if tool.starts_with("term_") {
         return run_term_tool(tool, body, allowlist, agent_dir, bypass, term_session);
+    }
+    if tool.starts_with("watch_") {
+        return run_watch_tool(tool, body, allowlist, agent_dir, bypass, watchers);
     }
     if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass, terminal) {
         return result;
@@ -1088,6 +1107,10 @@ fn run_term_tool(
     bypass: bool,
     term_session: &std::sync::Arc<term::SessionManager>,
 ) -> Result<serde_json::Value, String> {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(term::DEFAULT_SESSION);
     match tool {
         "term_start" => {
             let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
@@ -1103,7 +1126,7 @@ fn run_term_tool(
             } else {
                 files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?
             };
-            term_session.start(&cwd)
+            term_session.start(name, &cwd)
         }
         "term_send" => {
             let text = body
@@ -1111,17 +1134,62 @@ fn run_term_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "bad_request: term_send needs a text field".to_string())?;
             let enter = body.get("enter").and_then(|v| v.as_bool()).unwrap_or(true);
-            term_session.send(text, enter)
+            term_session.send(name, text, enter)
         }
         "term_read" => {
             let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let wait_ms = body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-            term_session.read(offset, wait_ms)
+            term_session.read(name, offset, wait_ms)
         }
-        "term_interrupt" => term_session.interrupt(),
-        "term_stop" => Ok(term_session.stop()),
-        "term_status" => Ok(term_session.status()),
+        "term_interrupt" => term_session.interrupt(name),
+        "term_stop" => Ok(term_session.stop(name)),
+        "term_status" => Ok(term_session.status(name)),
         _ => Err(format!("unknown tool: {tool}")),
+    }
+}
+
+/// File watching tools. watch_start and watch_stop are mutating
+/// (Observe denied, Approve asks); watch_poll is a read. Every
+/// scanned path passes check_path, so hard deny applies inside the
+/// watched tree in every mode including Turbo.
+fn run_watch_tool(
+    tool: &str,
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+    bypass: bool,
+    watchers: &std::sync::Arc<watch::WatchManager>,
+) -> Result<serde_json::Value, String> {
+    let allowed = |path: &std::path::Path| {
+        files::check_path(
+            allowlist,
+            agent_dir,
+            &path.to_string_lossy(),
+            false,
+            bypass,
+        )
+        .is_ok()
+    };
+    match tool {
+        "watch_start" => {
+            let raw = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let root = files::check_path(allowlist, agent_dir, raw, false, bypass)?;
+            let recursive = body
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            watchers.start(&root, recursive, &allowed)
+        }
+        "watch_poll" => {
+            let id = body.get("watch_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let wait_ms = body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            watchers.poll(id, wait_ms, &allowed)
+        }
+        "watch_stop" => {
+            let id = body.get("watch_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            Ok(watchers.stop(id))
+        }
+        _ => Err(format!("bad_request: unknown tool {tool}")),
     }
 }
 
@@ -2077,8 +2145,9 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     state.config.mode = mode.clone();
                     if mode == "observe" {
                         state.session_approved_tools.clear();
-                        state.term_session.stop();
+                        state.term_session.stop_all();
                         state.jobs.cancel_all();
+                        state.watchers.stop_all();
                     }
                     let path = state.config_path.clone();
                     let config = state.config.clone();
@@ -2087,8 +2156,9 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 }
             }
             "/dashboard/kill" => {
-                state.term_session.stop();
+                state.term_session.stop_all();
                 state.jobs.cancel_all();
+                state.watchers.stop_all();
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
                 state.session_approved_tools.clear();
@@ -2447,6 +2517,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     let terminal = state.terminal.clone();
                     let term_session = state.term_session.clone();
                     let jobs = state.jobs.clone();
+                    let watchers = state.watchers.clone();
                     let port = state.port;
                     drop(state);
                     if is_gui_tool(&tool) {
@@ -2490,6 +2561,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                         &terminal,
                         &term_session,
                         &jobs,
+                        &watchers,
                         port,
                     );
                     let mut state = state_mutex.lock().unwrap();
@@ -2518,6 +2590,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let terminal = state.terminal.clone();
                 let term_session = state.term_session.clone();
                 let jobs = state.jobs.clone();
+                let watchers = state.watchers.clone();
                 let port = state.port;
                 drop(state);
                 if tool == "screenshot" {
@@ -2558,6 +2631,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                     &terminal,
                     &term_session,
                     &jobs,
+                    &watchers,
                     port,
                 );
                 let mut state = state_mutex.lock().unwrap();
@@ -2690,6 +2764,7 @@ fn main() {
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
         jobs: std::sync::Arc::new(jobs::JobManager::new()),
+        watchers: std::sync::Arc::new(watch::WatchManager::new()),
         update_available: None,
         update_status: "not checked yet".to_string(),
     }));
@@ -2828,6 +2903,7 @@ mod tests {
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
             jobs: std::sync::Arc::new(jobs::JobManager::new()),
+            watchers: std::sync::Arc::new(watch::WatchManager::new()),
             update_available: None,
             update_status: "not checked yet".to_string(),
         }
