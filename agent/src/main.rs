@@ -728,6 +728,10 @@ fn tool_error(message: &str) -> (u16, &'static str, String) {
         (403, "forbidden", rest.to_string())
     } else if let Some(rest) = message.strip_prefix("bad_request: ") {
         (400, "bad_request", rest.to_string())
+    } else if message.starts_with("update: ") || message.starts_with("update check: ") {
+        // Upstream (GitHub/PowerShell) failure, not an agent crash:
+        // 502 with the real message instead of a bare 500.
+        (502, "update_failed", message.to_string())
     } else {
         (500, "tool_failed", message.to_string())
     }
@@ -2677,6 +2681,10 @@ mod tests {
         assert_eq!((status, code), (400, "bad_request"));
         let (status, code, _) = tool_error("disk on fire");
         assert_eq!((status, code), (500, "tool_failed"));
+        let (status, code, message) =
+            tool_error("update check: unexpected GitHub response");
+        assert_eq!((status, code), (502, "update_failed"));
+        assert!(message.contains("unexpected GitHub response"));
     }
 
     fn test_state() -> State {

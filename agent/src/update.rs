@@ -69,9 +69,20 @@ pub fn asset_url(tag: &str, asset: &str) -> Result<String, String> {
 /// Pick the freshest non-draft release (prereleases included, the
 /// installer does the same; /releases/latest would skip them).
 pub fn select_release(api_json: &serde_json::Value) -> Result<Release, String> {
-    let list = api_json
-        .as_array()
-        .ok_or_else(|| "update check: unexpected GitHub response".to_string())?;
+    // Windows PowerShell 5.1 ConvertTo-Json shapes seen live: a plain
+    // array, a single object (one-element array unwrapped), and an
+    // object wrapping the array as {"value": [...], "Count": n}.
+    let single;
+    let list: &[serde_json::Value] = if let Some(array) = api_json.as_array() {
+        array
+    } else if let Some(array) = api_json.get("value").and_then(|v| v.as_array()) {
+        array
+    } else if api_json.get("tag_name").is_some() {
+        single = [api_json.clone()];
+        &single
+    } else {
+        return Err("update check: unexpected GitHub response".to_string());
+    };
     for item in list {
         if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
@@ -190,19 +201,13 @@ pub fn check_latest(agent_dir: &Path) -> Result<Release, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("releases.json");
     let script = format!(
-        "$ProgressPreference='SilentlyContinue'; Invoke-RestMethod -Uri '{RELEASES_API}' -Headers @{{'User-Agent'='muse-pc-use'}} | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 {}",
+        "$ProgressPreference='SilentlyContinue'; Invoke-RestMethod -Uri '{RELEASES_API}' -Headers @{{'User-Agent'='muse-pc-use'}} | Select-Object tag_name,draft | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8 {}",
         ps_quote(&file)
     );
     powershell_to_file(&script, 30)?;
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-    // ConvertTo-Json unwraps a one-element array; normalize.
     let value: serde_json::Value =
         serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-    let value = if value.is_array() {
-        value
-    } else {
-        serde_json::json!([value])
-    };
     select_release(&value)
 }
 
@@ -388,5 +393,33 @@ mod tests {
             {"tag_name": "v0.4.0", "draft": false, "prerelease": true}
         ]);
         assert_eq!(select_release(&api).unwrap().tag, "v0.4.1");
+    }
+
+    #[test]
+    fn select_release_handles_powershell_json_shapes() {
+        // Single object: ConvertTo-Json unwraps a one-element array.
+        let single = serde_json::json!({"tag_name": "v0.4.2", "draft": false});
+        assert_eq!(select_release(&single).unwrap().tag, "v0.4.2");
+        // Value-wrapped object: Windows PowerShell 5.1 wraps the
+        // piped array as {"value": [...], "Count": n} (live bug,
+        // update_check 500 on the user PC 2026-12-15).
+        let wrapped = serde_json::json!({
+            "value": [
+                {"tag_name": "v0.4.2", "draft": false},
+                {"tag_name": "v0.4.1", "draft": false}
+            ],
+            "Count": 2
+        });
+        assert_eq!(select_release(&wrapped).unwrap().tag, "v0.4.2");
+        // Drafts still skipped inside the wrapped shape.
+        let wrapped_draft = serde_json::json!({
+            "value": [
+                {"tag_name": "v0.5.0", "draft": true},
+                {"tag_name": "v0.4.2", "draft": false}
+            ],
+            "Count": 2
+        });
+        assert_eq!(select_release(&wrapped_draft).unwrap().tag, "v0.4.2");
+        assert!(select_release(&serde_json::json!({"nope": 1})).is_err());
     }
 }

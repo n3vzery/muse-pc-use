@@ -93,5 +93,6 @@ if ($ready) {
     Write-Host "Agent installed but the dashboard did not answer at $dashboard yet." -ForegroundColor Yellow
     Write-Host "Start it manually: Start-Process `"$targetExe`""
 }
+Write-Host "Dashboard: $dashboard"
 Write-Host 'Connection: Tailscale Serve is the working transport (see docs/CONNECT.md).'
 Write-Host 'In the dashboard: copy the pairing key into the Muse custom connector card. Never paste the key in chat.'
