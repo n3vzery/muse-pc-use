@@ -58,8 +58,11 @@ Prototype v0.5.2. v0.3.0 was verified live from the Muse cloud on a real Windows
   allowlist but still asks for deletes and dangerous shell commands,
   **Turbo** is bypass permissions: never asks and the allowlist does
   not confine it, so files and shell reach the whole disk. It can be
-  granted for 15 minutes or 1 hour, and never survives an agent
-  restart;
+  granted for 15 minutes or 1 hour, and by default never survives an
+  agent restart. A dashboard checkbox ("I understand what I am doing:
+  keep Turbo on after restarts and updates", off by default) makes
+  Turbo persistent across restarts and updates; the kill switch
+  still drops to Observe at once for the current run;
 - read tools: screenshot of the virtual screen as base64 PNG or JPEG
   (`format`, `scale` 0.1 to 1.0, `quality`, optional `monitor` index;
   DXGI Desktop Duplication capture with GDI fallback, the answer names
@@ -148,8 +151,9 @@ Prototype v0.5.2. v0.3.0 was verified live from the Muse cloud on a real Windows
   a watchdog restarts the agent and restores the old exe if the new one
   does not answer (v0.4.5 fixes the watchdog spawn under the default
   Restricted execution policy and logs to `update/watchdog.log`). Downgrades are refused unless explicitly allowed.
-  Updating restarts the agent, so Turbo resets to Approve and the
-  terminal session ends.
+  Updating restarts the agent, so Turbo resets to Approve (unless
+  persistent Turbo is ticked in the dashboard) and the terminal
+  session ends.
 
 Releases are full GitHub releases since v0.5.0 (earlier ones were
 prereleases). The installer and self-update already take the newest

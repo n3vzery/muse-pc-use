@@ -193,6 +193,11 @@ which is E_INVALIDARG; with an adapter the type must be UNKNOWN
 (proven live 2026-12-15 on Intel UHD, duplicate and acquire then
 succeed). Device failures now name the adapter in
 `capture_fallback_reason` instead of a bare no-outputs message.
+It also adds persistent Turbo: a dashboard checkbox ("I understand
+what I am doing: keep Turbo on after restarts and updates"), off
+by default, stored in config, dashboard only. Kill switch still
+drops to Observe immediately for the current run and persistent
+Turbo re-applies on the next start.
 
 Releases are full GitHub releases since v0.5.0, no longer
 prereleases. The installer and self-update already read the release

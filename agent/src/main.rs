@@ -50,6 +50,11 @@ struct Config {
     /// Unix seconds when Turbo falls back to Approve, None means until off.
     #[serde(default)]
     turbo_until: Option<u64>,
+    /// Explicit dashboard opt-in: keep Turbo across restarts and
+    /// updates. Default off, Turbo is a session grant that resets
+    /// to Approve on restart. Dashboard only, never via the API.
+    #[serde(default)]
+    turbo_persistent: bool,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     key_hash: String,
     /// Folders Muse may access. Hard deny rules apply inside them too.
@@ -406,6 +411,7 @@ fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<Strin
         port: DEFAULT_PORT,
         mode: default_mode(),
         turbo_until: None,
+        turbo_persistent: false,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
@@ -1657,13 +1663,13 @@ fn dashboard_html(state: &mut State) -> String {
             Some(until) => format!(
                 "<p class=\"turbo-note\">{} Turbo bypass permissions is on until unix time {until}, \
                  then it falls back to Approve: no approvals, whole disk \
-                 except sensitive paths. It never survives a restart.</p>",
+                 except sensitive paths. It does not survive a restart unless persistent Turbo below is on.</p>",
                 icon("zap")
             ),
             None => format!(
                 "<p class=\"turbo-note\">{} Turbo bypass permissions is on until you turn it off: no \
-                 approvals, whole disk except sensitive paths. It never \
-                 survives a restart.</p>",
+                 approvals, whole disk except sensitive paths. It does \
+                 not survive a restart unless persistent Turbo below is on.</p>",
                 icon("zap")
             ),
         }
@@ -1685,6 +1691,23 @@ fn dashboard_html(state: &mut State) -> String {
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <button type=\"submit\" class=\"danger\">{} Kill switch: Observe</button></form>",
         icon("power")
+    );
+    let turbo_persistent_html = format!(
+        "<form method=\"post\" action=\"/dashboard/turbo-persistent\" class=\"persist-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
+         onchange=\"this.form.submit()\"> I understand what I am doing: keep Turbo on \
+         after restarts and updates</label>\
+         <p class=\"muted\">Off by default: Turbo resets to Approve when the agent \
+         restarts. On: every start begins in Turbo, no approvals, whole disk \
+         except sensitive paths. The kill switch still drops to Observe at \
+         once for this run; persistent Turbo re-applies on the next start. \
+         Untick to return to the default.</p></form>",
+        checked = if state.config.turbo_persistent {
+            " checked"
+        } else {
+            ""
+        }
     );
     let pending_cards: String = state
         .pending
@@ -1889,7 +1912,7 @@ fn dashboard_html(state: &mut State) -> String {
          <div class=\"grid\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
-         <div class=\"row\">{turbo_buttons}</div>{turbo_note}\
+         <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}\
          <p class=\"muted\">Observe is read only. Approve asks before every \
          mutating call. Auto runs inside the allowlist, deletes and dangerous \
          shell commands still ask. Turbo is bypass permissions: it never \
@@ -2086,6 +2109,9 @@ button.danger:hover{border-color:var(--danger)}
 button.small{min-height:30px;padding:3px 10px;font-size:13px}
 .turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
 .turbo-note .ic{width:16px;height:16px;flex:none}
+.persist-row{margin-top:10px;border:1px solid var(--amber-line);border-radius:10px;padding:10px 12px}
+.persist-label{display:flex;gap:8px;align-items:flex-start;font-weight:600;cursor:pointer}
+.persist-label input{width:18px;height:18px;margin-top:1px;accent-color:var(--turbo);flex:none}
 .ok-line{color:var(--accent);font-weight:600;display:flex;gap:8px;align-items:center}
 .ok-line .ic{width:16px;height:16px}
 code{font-family:ui-monospace,Consolas,monospace;font-size:13px}
@@ -2401,6 +2427,22 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 let _ = save_config(&path, &config);
                 state.log("dashboard", "kill switch to observe", "ok");
             }
+            "/dashboard/turbo-persistent" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                state.config.turbo_persistent = enabled;
+                if enabled {
+                    state.config.mode = "turbo".to_string();
+                    state.config.turbo_until = None;
+                }
+                let path = state.config_path.clone();
+                let config = state.config.clone();
+                let _ = save_config(&path, &config);
+                state.log(
+                    "dashboard",
+                    &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
+                    "ok",
+                );
+            }
             "/dashboard/approve" => {
                 let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
                 let decision = form_value(&body_text, "decision").unwrap_or_default();
@@ -2600,6 +2642,7 @@ fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, mut request: tiny_http::Re
                 "version": VERSION,
                 "pc_name": pc,
                 "mode": mode,
+                "turbo_persistent": state.config.turbo_persistent,
                 "tunnel_enabled": state.config.tunnel_enabled,
                 "tunnel_url": state.tunnel_url,
             });
@@ -2959,6 +3002,20 @@ fn rotate_pairing_key(config: &mut Config) -> Result<String, String> {
     Ok(key)
 }
 
+/// Startup mode rule, pure for tests: persistent Turbo opt-in
+/// re-applies Turbo with no expiry; otherwise a saved Turbo resets
+/// to Approve. Kill switch keeps the flag but stays Observe for
+/// the rest of the run; it re-applies only on the next start.
+fn apply_startup_mode(config: &mut Config) {
+    if config.turbo_persistent {
+        config.mode = "turbo".to_string();
+        config.turbo_until = None;
+    } else if config.mode == "turbo" {
+        config.mode = "approve".to_string();
+        config.turbo_until = None;
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     win::init_dpi();
@@ -2972,14 +3029,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    // Turbo never survives a restart: it is a session grant only. A
-    // persistent non-Turbo mode set by the user is kept as is.
+    // Turbo is a session grant and resets to Approve on restart,
+    // unless the user ticked the dashboard opt-in to keep it
+    // forever. A persistent non-Turbo mode is kept as is.
     let (mut config, config_path, pairing_key) = (config, config_path, pairing_key);
-    if config.mode == "turbo" {
-        config.mode = "approve".to_string();
-        config.turbo_until = None;
-        let _ = save_config(&config_path, &config);
-        println!("Turbo does not survive a restart, mode is back to Approve.");
+    apply_startup_mode(&mut config);
+    let _ = save_config(&config_path, &config);
+    if config.turbo_persistent {
+        println!("Persistent Turbo is on (dashboard opt-in), mode is Turbo.");
     }
     let port = std::env::var("MUSE_PC_USE_PORT")
         .ok()
@@ -3083,12 +3140,31 @@ mod tests {
             port: DEFAULT_PORT,
             mode: default_mode(),
             turbo_until: None,
+            turbo_persistent: false,
             key_hash: sha256_hex("old-key"),
             allowlist: Vec::new(),
             autostart_asked: false,
             tunnel_enabled: false,
             crypto: CryptoConfig::default(),
         }
+    }
+
+    #[test]
+    fn persistent_turbo_startup_rule() {
+        let mut config = test_config();
+        config.mode = "turbo".to_string();
+        config.turbo_until = Some(1);
+        apply_startup_mode(&mut config);
+        assert_eq!(config.mode, "approve");
+        assert_eq!(config.turbo_until, None);
+
+        let mut config = test_config();
+        config.mode = "observe".to_string();
+        config.turbo_persistent = true;
+        config.turbo_until = Some(1);
+        apply_startup_mode(&mut config);
+        assert_eq!(config.mode, "turbo");
+        assert_eq!(config.turbo_until, None);
     }
 
     #[test]

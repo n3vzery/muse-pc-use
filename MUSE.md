@@ -58,7 +58,9 @@ Only these steps, in order, one at a time. Everything else is yours.
    before every mutating call. Auto runs inside the allowlist and
    still asks for deletes and dangerous shell commands. Turbo is
    bypass permissions: no approvals, whole disk except the hard deny
-   list, and it resets to Approve on agent or PC restart. The mode
+   list, and it resets to Approve on agent or PC restart unless the
+   user ticked persistent Turbo in the dashboard (off by default,
+   health reports turbo_persistent). The mode
    changes only in the dashboard or config.json, never through the
    API. Never ask the user to bypass that, and never try.
 6. If the pairing key ever appeared in a screenshot, rotate it in the
@@ -114,7 +116,8 @@ shows only the character count, never the sent text.
   alternate-data-stream escapes hit the deny check in final form.
 - Self-update exists since v0.4.1: `update_check` reports the latest
   GitHub release, `self_update` downloads, SHA-256 verifies and
-  installs it, then the agent restarts (Turbo resets to Approve, the
+  installs it, then the agent restarts (Turbo resets to Approve
+  unless persistent Turbo is on, the
   terminal session ends, start it again). In Approve mode it asks
   first; Observe cannot. Downgrades need `allow_downgrade: true`.
   Rerunning the installer command still works too. Config, allowlist
