@@ -22,7 +22,14 @@ jobs:
 
       - name: Run tests
         working-directory: agent
-        run: cargo test --locked
+        shell: pwsh
+        run: |
+          cargo test --locked 2>&1 | Tee-Object test.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path test.log -Pattern 'FAILED|panicked|failures:' |
+              ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit $LASTEXITCODE
+          }
 
       - name: Build release
         working-directory: agent
