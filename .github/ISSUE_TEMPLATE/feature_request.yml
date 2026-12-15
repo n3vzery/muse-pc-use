@@ -1,0 +1,21 @@
+name: Feature request
+description: A tool, mode or transport you want Muse to have on your PC
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: The task Muse cannot finish today, in concrete terms.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed tool or behavior
+      description: Name, parameters, and which mode should gate it (Observe, Approve, Auto, Turbo).
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety notes
+      description: What could go wrong if Muse calls this, and what the hard limits should be.

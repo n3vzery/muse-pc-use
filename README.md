@@ -8,7 +8,19 @@ This project is the host agent on your PC plus a local dashboard where you
 control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Roadmap: [ROADMAP.md](ROADMAP.md).
 Setting this up as a Muse agent? Read [MUSE.md](MUSE.md) first.
 
+![Local dashboard: Observe, Approve, Auto and Turbo modes, persistent Turbo and elevated opt-in checkboxes, Tailscale connection steps](docs/assets/dashboard.png)
+
+Muse runs a command, the dashboard Terminal streams it live, the file
+lands on disk:
+
+![Dashboard Terminal streaming a command that creates hello-from-muse.txt](docs/assets/demo.gif)
+
 ## Install
+
+About 5 minutes if Tailscale is already installed and logged in,
+longer the first time: the Tailscale login, approving the Muse
+device in your tailnet and the SmartScreen click are manual steps no
+installer can do for you.
 
 One command in PowerShell:
 

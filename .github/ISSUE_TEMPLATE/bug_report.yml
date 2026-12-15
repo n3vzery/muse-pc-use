@@ -1,0 +1,34 @@
+name: Bug report
+description: Something in the agent, dashboard or installer does not work
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Agent version
+      description: Shown in the dashboard header, for example 0.6.0
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Observe
+        - Approve
+        - Auto
+        - Turbo
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What Muse called, what you expected, what happened instead. Never paste your pairing key.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Recent actions log lines
+      description: Relevant lines from the dashboard Recent actions panel. Remove anything private first.
