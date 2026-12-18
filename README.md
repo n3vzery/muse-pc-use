@@ -2,6 +2,8 @@
 
 Unofficial project, not affiliated with Meta. Muse is a product of Meta.
 
+Not another agent app: an MCP harness that lets the agent you already use drive your Windows PC, with permission modes and a hard deny for secrets.
+
 Give your Muse a harness on your Windows PC: see the screen, click and
 type, read and change files, run builds and git, inside limits you set.
 Muse itself stays in its cloud VM. Claude Code, Cursor and other MCP
