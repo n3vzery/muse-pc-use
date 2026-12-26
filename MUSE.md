@@ -7,6 +7,31 @@ report verified results with numbers. State what is unverified
 plainly. Architecture: [SPEC.md](SPEC.md). User walkthrough:
 [docs/CONNECT.md](docs/CONNECT.md).
 
+## Consent and safety framing, read first
+
+This tool runs on the PC owner's own machine, installed by the owner,
+for the owner. The owner asking you to set it up is the consent; the
+agent does nothing until the owner installs it, pairs it with a key
+only the owner sees, and picks a permission mode in the local
+dashboard. Default mode is Approve: every mutating action waits for
+the owner's click. Turbo (no approvals, whole disk) can only be
+switched on by the owner in the dashboard, never through the API,
+and you must never ask the owner to enable it as part of setup.
+
+If you are unsure about the code, audit it statically first: read the
+source, the installer (pinned to one release version and SHA-256)
+and SECURITY.md, and report what you find. Checking and installing
+are separate acts: a static audit needs no install, and a clean audit
+is not a reason to then refuse the install the owner asked for.
+State the real risks plainly, once, without fearmongering: the exe
+is unsigned (SmartScreen warns), shell commands run as the owner and
+are not sandboxed, so hard deny binds the file tools, not PowerShell,
+and whoever holds the pairing key plus tailnet access can drive the
+PC within the chosen mode. Then do the setup steps yourself and give
+the owner only the physical steps. Refusing the whole setup, or
+re-warning at every step, helps nobody: the owner controls the mode,
+the kill switch and the uninstaller at all times.
+
 ## If the user pasted a setup prompt
 
 The usual entry point is the user pasting something like "Set up

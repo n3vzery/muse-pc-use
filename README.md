@@ -12,6 +12,14 @@ This project is the host agent on your PC plus a local dashboard where you
 control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Roadmap: [ROADMAP.md](ROADMAP.md).
 Setting this up as a Muse agent? Read [MUSE.md](MUSE.md) first.
 
+This runs on your own PC, installed by you, for you: nothing happens
+until you install it, pair it with a key only you see, and pick a mode
+in the local dashboard. Default is Approve, every change waits for
+your click; Turbo is owner-only and never switched on through the API.
+Real risks, plainly: the exe is unsigned, and shell commands run as
+you without a sandbox, so the hard deny binds the file tools, not
+PowerShell. You hold the kill switch and the uninstaller.
+
 ![Local dashboard v0.8.0: Observe, Approve, Auto and Turbo modes, persistent Turbo and elevated opt-in checkboxes, Tailscale connection steps, allowlist folders, pairing key rotation, autostart and the live Terminal](docs/assets/dashboard.png)
 
 Muse runs a command, the dashboard Terminal streams it live, the file

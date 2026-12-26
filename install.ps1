@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
 $PinnedVersion = 'v0.10.1'
-$PinnedSha256 = ''
+$PinnedSha256 = 'f1a3223259fbfba5436ecfafec61f03c2aadf2dbfaf306731a15838b89509687'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }
