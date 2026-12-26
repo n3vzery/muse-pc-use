@@ -217,21 +217,59 @@ pub struct DirEntry {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    #[serde(default)]
+    pub depth: usize,
 }
 
-pub fn list_dir(path: &Path) -> Result<Vec<DirEntry>, String> {
+/// List with optional recursion depth (1 = flat, cap 5) and a name
+/// substring filter, so one call can map a small tree instead of
+/// many flat calls. Deny dirs are never descended into.
+pub fn list_dir_opts(
+    path: &Path,
+    depth: usize,
+    filter: Option<&str>,
+) -> Result<Vec<DirEntry>, String> {
+    let depth = depth.clamp(1, 5);
+    let needle = filter.map(|f| f.to_lowercase());
     let mut entries = Vec::new();
-    let read = std::fs::read_dir(path).map_err(|e| e.to_string())?;
-    for entry in read.flatten() {
-        let meta = entry.metadata().ok();
-        entries.push(DirEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: entry.path().to_string_lossy().to_string(),
-            is_dir: meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-            size: meta.map(|m| m.len()).unwrap_or(0),
-        });
+    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 1)];
+    while let Some((dir, level)) = stack.pop() {
+        let read = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for entry in read.flatten() {
+            if entries.len() >= SEARCH_CAP {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let meta = entry.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if needle
+                .as_ref()
+                .map(|n| name.to_lowercase().contains(n))
+                .unwrap_or(true)
+            {
+                entries.push(DirEntry {
+                    name: name.clone(),
+                    path: entry.path().to_string_lossy().to_string(),
+                    is_dir,
+                    size: meta.map(|m| m.len()).unwrap_or(0),
+                    depth: level,
+                });
+            }
+            if is_dir
+                && level < depth
+                && !DENY_DIRS.contains(&name.to_lowercase().as_str())
+                && !entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+            {
+                stack.push((entry.path(), level + 1));
+            }
+        }
     }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    entries.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then(b.is_dir.cmp(&a.is_dir))
+            .then(a.path.cmp(&b.path))
+    });
     Ok(entries)
 }
 
@@ -260,6 +298,16 @@ pub fn read_file_chunk(
     offset: u64,
     length: Option<usize>,
     base64: bool,
+) -> Result<serde_json::Value, String> {
+    read_file_chunk_opts(path, offset, length, base64, false)
+}
+
+pub fn read_file_chunk_opts(
+    path: &Path,
+    offset: u64,
+    length: Option<usize>,
+    base64: bool,
+    line_numbers: bool,
 ) -> Result<serde_json::Value, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
@@ -313,6 +361,33 @@ pub fn read_file_chunk(
             (String::from_utf8_lossy(&buf).into_owned(), "utf-8")
         }
         Err(_) => (decode_windows1251(&buf), "windows-1251"),
+    };
+    let text = if line_numbers {
+        // Starting line from newlines before the offset, streamed.
+        let mut start_line = 1u64;
+        if offset > 0 {
+            if let Ok(mut prefix) = std::fs::File::open(path) {
+                let mut remaining = offset.min(size);
+                let mut buf = [0u8; 8192];
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    match prefix.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            start_line += buf[..n].iter().filter(|&&c| c == b'\n').count() as u64;
+                            remaining -= n as u64;
+                        }
+                    }
+                }
+            }
+        }
+        let mut numbered = String::new();
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            numbered.push_str(&format!("{:>6}\t{}", start_line + i as u64, line));
+        }
+        numbered
+    } else {
+        text
     };
     Ok(serde_json::json!({
         "binary": false,
@@ -504,6 +579,7 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
                     name: name.clone(),
                     is_dir,
                     size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    depth: 1,
                 });
             }
             if is_dir {
@@ -529,10 +605,47 @@ pub fn grep_files(
     agent_dir: &Path,
     bypass: bool,
 ) -> Result<serde_json::Value, String> {
+    grep_files_opts(
+        root,
+        pattern,
+        max_results,
+        case_sensitive,
+        allowlist,
+        agent_dir,
+        bypass,
+        false,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn grep_files_opts(
+    root: &Path,
+    pattern: &str,
+    max_results: usize,
+    case_sensitive: bool,
+    allowlist: &[String],
+    agent_dir: &Path,
+    bypass: bool,
+    use_regex: bool,
+    context_lines: usize,
+) -> Result<serde_json::Value, String> {
     if pattern.is_empty() {
         return Err("bad_request: empty pattern".to_string());
     }
     let max_results = max_results.clamp(1, GREP_MAX_RESULTS);
+    let context_lines = context_lines.min(5);
+    let compiled = if use_regex {
+        Some(
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| format!("bad_request: invalid regex: {e}"))?,
+        )
+    } else {
+        None
+    };
     let needle = if case_sensitive {
         pattern.to_string()
     } else {
@@ -585,31 +698,57 @@ pub fn grep_files(
                 continue;
             };
             let mut reader = BufReader::new(file);
-            let mut line_no = 0u64;
+            let mut lines: Vec<String> = Vec::new();
             let mut raw = Vec::new();
+            let mut binary = false;
             loop {
                 raw.clear();
                 match reader.read_until(b'\n', &mut raw) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                line_no += 1;
                 if raw.contains(&0) {
-                    files_skipped += 1;
+                    binary = true;
                     break;
                 }
-                let line = String::from_utf8_lossy(&raw);
-                let haystack = if case_sensitive {
-                    line.as_ref().to_string()
-                } else {
-                    line.to_lowercase()
+                lines.push(String::from_utf8_lossy(&raw).trim_end().to_string());
+            }
+            if binary {
+                files_skipped += 1;
+                continue;
+            }
+            for (idx, line) in lines.iter().enumerate() {
+                let hit = match &compiled {
+                    Some(re) => re.is_match(line),
+                    None => {
+                        let haystack = if case_sensitive {
+                            line.clone()
+                        } else {
+                            line.to_lowercase()
+                        };
+                        haystack.contains(&needle)
+                    }
                 };
-                if haystack.contains(&needle) {
-                    matches.push(serde_json::json!({
+                if hit {
+                    let mut entry = serde_json::json!({
                         "path": path.to_string_lossy(),
-                        "line": line_no,
-                        "snippet": truncate_chars(line.trim_end(), 300),
-                    }));
+                        "line": idx as u64 + 1,
+                        "snippet": truncate_chars(line, 300),
+                    });
+                    if context_lines > 0 {
+                        let before: Vec<String> = lines[idx.saturating_sub(context_lines)..idx]
+                            .iter()
+                            .map(|l| truncate_chars(l, 300))
+                            .collect();
+                        let after: Vec<String> = lines
+                            [(idx + 1)..(idx + 1 + context_lines).min(lines.len())]
+                            .iter()
+                            .map(|l| truncate_chars(l, 300))
+                            .collect();
+                        entry["context_before"] = serde_json::json!(before);
+                        entry["context_after"] = serde_json::json!(after);
+                    }
+                    matches.push(entry);
                     if matches.len() >= max_results {
                         truncated = true;
                         break 'walk;
@@ -772,6 +911,165 @@ pub fn command_output_page(
         "stdout_truncated": stdout_total > page_end as u64,
         "stderr_truncated": stderr_total > page_end as u64,
     })
+}
+
+/// Simple glob match: `*` matches any run, `?` one char.
+/// Case-insensitive, for approval rule patterns.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    fn go(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        match p[0] {
+            '*' => (0..=t.len()).any(|i| go(&p[1..], &t[i..])),
+            '?' => !t.is_empty() && go(&p[1..], &t[1..]),
+            c => !t.is_empty() && t[0] == c && go(&p[1..], &t[1..]),
+        }
+    }
+    go(&p, &t)
+}
+
+pub const CHECKPOINT_MAX_COUNT: usize = 50;
+pub const CHECKPOINT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const CHECKPOINT_FILE_CAP: u64 = 16 * 1024 * 1024;
+
+fn checkpoints_dir(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("checkpoints")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointMeta {
+    path: String,
+    tool: String,
+    time_unix: u64,
+    existed: bool,
+    size: u64,
+}
+
+fn checkpoint_entries(agent_dir: &Path) -> Vec<(String, CheckpointMeta)> {
+    let dir = checkpoints_dir(agent_dir);
+    let mut out = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_suffix(".json") {
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(meta) = serde_json::from_str::<CheckpointMeta>(&text) {
+                        out.push((stem.to_string(), meta));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub fn checkpoint_count(agent_dir: &Path) -> usize {
+    checkpoint_entries(agent_dir).len()
+}
+
+/// Snapshot a file before a mutation so undo_last can restore it.
+/// Target must already have passed check_path (hard deny included),
+/// so secret paths are never copied here. Best effort: a failed
+/// checkpoint never blocks the mutation, it is reported in the
+/// return value. Rotation keeps the newest 50 and 64 MB total.
+pub fn checkpoint_before(agent_dir: &Path, target: &Path, tool: &str) -> bool {
+    let dir = checkpoints_dir(agent_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let meta_fs = std::fs::metadata(target).ok();
+    let existed = meta_fs.as_ref().map(|m| m.is_file()).unwrap_or(false);
+    let size = if existed {
+        meta_fs.map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    if size > CHECKPOINT_FILE_CAP {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // Millis plus pid plus a counter keeps names unique and sortable.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let stem = format!("{now:020}-{}-{seq:06}", std::process::id());
+    if existed && std::fs::copy(target, dir.join(format!("{stem}.bin"))).is_err() {
+        return false;
+    }
+    let meta = CheckpointMeta {
+        path: target.to_string_lossy().to_string(),
+        tool: tool.to_string(),
+        time_unix: now / 1000,
+        existed,
+        size,
+    };
+    let Ok(text) = serde_json::to_string(&meta) else {
+        return false;
+    };
+    if std::fs::write(dir.join(format!("{stem}.json")), text).is_err() {
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
+        return false;
+    }
+    // Rotation: oldest first until count and bytes fit.
+    let mut entries = checkpoint_entries(agent_dir);
+    let mut total: u64 = entries.iter().map(|(_, m)| m.size).sum();
+    while entries.len() > CHECKPOINT_MAX_COUNT || total > CHECKPOINT_MAX_BYTES {
+        let (old_stem, old_meta) = entries.remove(0);
+        total = total.saturating_sub(old_meta.size);
+        let _ = std::fs::remove_file(dir.join(format!("{old_stem}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{old_stem}.bin")));
+    }
+    true
+}
+
+/// Path the newest checkpoint would restore, so the caller can run
+/// it through check_path before undo touches anything.
+pub fn checkpoint_peek_path(agent_dir: &Path) -> Option<String> {
+    checkpoint_entries(agent_dir)
+        .last()
+        .map(|(_, meta)| meta.path.clone())
+}
+
+/// Restore the newest checkpoint and consume it. The caller must
+/// have checked the peeked path against allowlist and hard deny.
+pub fn undo_last(agent_dir: &Path) -> Result<serde_json::Value, String> {
+    let entries = checkpoint_entries(agent_dir);
+    let Some((stem, meta)) = entries.last() else {
+        return Err("bad_request: no checkpoint to undo".to_string());
+    };
+    let dir = checkpoints_dir(agent_dir);
+    let target = PathBuf::from(&meta.path);
+    if meta.existed {
+        let bytes = std::fs::read(dir.join(format!("{stem}.bin")))
+            .map_err(|e| format!("checkpoint data missing: {e}"))?;
+        // Bypass the write cap: restoring a checkpoint is not a
+        // fresh write, the cap already applied at snapshot time.
+        let parent = target.parent().ok_or("path has no parent")?;
+        let temp = parent.join(format!(".muse-pc-use-tmp-{}", std::process::id()));
+        std::fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&temp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            e.to_string()
+        })?;
+    } else if target.exists() {
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{stem}.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
+    Ok(serde_json::json!({
+        "ok": true,
+        "restored_path": meta.path,
+        "tool": meta.tool,
+        "existed_before": meta.existed,
+        "size": meta.size,
+        "checkpoints_left": entries.len() - 1,
+    }))
 }
 
 #[cfg(test)]
@@ -1030,6 +1328,101 @@ mod tests {
         assert_eq!(matches.len(), 1, "deny dir must not be grepped: {result}");
         assert_eq!(matches[0]["line"], 2);
         assert!(matches[0]["snippet"].as_str().unwrap().contains("Needle"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_undo_roundtrip_and_rotation() {
+        let root = temp_root("checkpoint");
+        let agent_dir = root.join("agent-config");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "v1").unwrap();
+        assert!(checkpoint_before(&agent_dir, &file, "write_file"));
+        std::fs::write(&file, "v2 broken").unwrap();
+        assert_eq!(checkpoint_count(&agent_dir), 1);
+        assert_eq!(
+            checkpoint_peek_path(&agent_dir).unwrap(),
+            file.to_string_lossy()
+        );
+        let result = undo_last(&agent_dir).unwrap();
+        assert_eq!(result["existed_before"], true);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
+        assert_eq!(checkpoint_count(&agent_dir), 0);
+        // Undo of a creation deletes the created file.
+        let created = root.join("new.txt");
+        assert!(checkpoint_before(&agent_dir, &created, "write_file"));
+        std::fs::write(&created, "hi").unwrap();
+        undo_last(&agent_dir).unwrap();
+        assert!(!created.exists());
+        // Empty undo is a clean caller error.
+        assert!(undo_last(&agent_dir)
+            .unwrap_err()
+            .starts_with("bad_request:"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn glob_patterns() {
+        assert!(glob_match("git *", "git status"));
+        assert!(glob_match("git *", "GIT PUSH"));
+        assert!(!glob_match("git *", "cargo build"));
+        assert!(glob_match(
+            r"C:\Users\you\proj\*",
+            r"c:\users\you\proj\a.txt"
+        ));
+        assert!(glob_match("*", "anything"));
+    }
+
+    #[test]
+    fn grep_regex_and_context() {
+        let root = temp_root("grep-regex");
+        std::fs::write(
+            root.join("a.txt"),
+            "one\nfn main() {}\nthree\nfn helper() {}\n",
+        )
+        .unwrap();
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        let result = grep_files_opts(
+            &root, r"^fn \w+", 10, false, &allowlist, &agent_dir, false, true, 1,
+        )
+        .unwrap();
+        let matches = result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2, "{result}");
+        assert_eq!(matches[0]["context_before"][0], "one");
+        assert_eq!(matches[0]["context_after"][0], "three");
+        let err = grep_files_opts(
+            &root, "([", 10, false, &allowlist, &agent_dir, false, true, 0,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("bad_request: invalid regex"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_depth_filter_and_line_numbers() {
+        let root = temp_root("list-depth");
+        std::fs::create_dir_all(root.join("sub").join("deep")).unwrap();
+        std::fs::write(root.join("sub").join("deep").join("x.rs"), "a\nb\nc\n").unwrap();
+        std::fs::write(root.join("top.txt"), "t").unwrap();
+        let flat = list_dir_opts(&root, 1, None).unwrap();
+        assert!(flat.iter().all(|e| e.depth == 1));
+        let deep = list_dir_opts(&root, 3, Some(".rs")).unwrap();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].depth, 3);
+        let numbered = read_file_chunk_opts(
+            &root.join("sub").join("deep").join("x.rs"),
+            2,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            numbered["text"].as_str().unwrap().contains("2\tb"),
+            "{numbered}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

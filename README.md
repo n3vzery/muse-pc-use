@@ -114,7 +114,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.9.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.10.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -144,9 +144,9 @@ Prototype v0.9.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   control type and automation id substrings), `find_element`
   (the same server-side search as its own read tool, capped
   results, ids ready for `click_element`), `clipboard_get`,
-  `list_dir`, `read_file` (chunked with `offset` and `length` in raw bytes, `encoding: "base64"` for binary content, total size
+  `list_dir` (optional `depth` and name `filter`), `read_file` (chunked with `offset` and `length` in raw bytes, `encoding: "base64"` for binary content, optional `line_numbers`, total size
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
-  (literal content search, hard deny respected per file),
+  (literal or `regex` content search with optional `context_lines`, hard deny respected per file),
   `command_output` (page through the last command output by offset),
   `job_status` and `job_output` (poll background jobs), `list_processes`
   (pid, name, memory and CPU, substring filter) and `update_check`;
@@ -157,7 +157,9 @@ Prototype v0.9.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   stops at the first error and on the kill switch), `clipboard_set`
   (content logged by character count only), atomic `write_file` (with `append` chunks for big files, `encoding: "base64"` writes decoded binary bytes),
   `edit_file` (exact string replace, exactly one occurrence, diff preview
-  on the Approve card), `create_dir`, `delete_file`, `self_update`,
+  on the Approve card), `create_dir`, `delete_file`, `undo_last`
+  (write, edit and delete snapshot the prior file first, newest 50
+  checkpoints, undo restores the latest), `self_update`,
   `run_command` in PowerShell with timeout, output totals and paging,
   `job_start` and `job_cancel` for background jobs, and `kill_process`;
 - allowlist of folders, your user profile by default, editable in the
@@ -181,6 +183,10 @@ Prototype v0.9.0. v0.3.0 was verified live from the Muse cloud on a real Windows
   calls), memory used and total, free and total space on the
   system drive, and agent uptime; the dashboard header shows the
   same numbers on one line;
+- approval rules in the dashboard: allow or deny per tool with a glob
+  pattern over the command or path, deny wins; session approvals
+  remember the pattern (approving `git status` covers `git *`, not
+  every shell command);
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`;

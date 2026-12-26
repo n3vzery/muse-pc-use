@@ -171,9 +171,9 @@ pub fn tool_definitions() -> Vec<Value> {
         tool("clipboard_set", "Set clipboard text, content never logged", schema(json!({
             "text": s("Clipboard text"),
         }), &["text"]), false, false),
-        tool("list_dir", "List a folder", schema(json!({"path": path()}), &["path"]), true, false),
+        tool("list_dir", "List a folder, optional depth (cap 5) and name filter for one-call tree mapping", schema(json!({"path": path(), "depth": i("Recursion depth, default 1, cap 5"), "filter": s("Name substring")}), &["path"]), true, false),
         tool("read_file", "Read a file chunk with offset and length paging in raw bytes; encoding base64 returns binary content as content_base64", schema(json!({
-            "path": path(), "offset": i("Byte offset"), "length": i("Bytes to read, cap 1 MB"),
+            "path": path(), "offset": i("Byte offset"), "length": i("Bytes to read, cap 1 MB"), "line_numbers": b("Prefix lines with numbers"),
             "encoding": {"type": "string", "enum": ["text", "base64"]},
         }), &["path"]), true, false),
         tool("write_file", "Write a file atomically, or append a chunk with append=true; encoding base64 writes decoded binary bytes from the text field", schema(json!({
@@ -184,15 +184,16 @@ pub fn tool_definitions() -> Vec<Value> {
             "path": path(), "old": s("Exact string to replace, must occur once"), "new": s("Replacement"),
         }), &["path", "old", "new"]), false, false),
         tool("create_dir", "Create a folder", schema(json!({"path": path()}), &["path"]), false, false),
-        tool("delete_file", "Delete a file or an empty folder", schema(json!({"path": path()}), &["path"]), false, true),
+        tool("delete_file", "Delete a file or an empty folder; a checkpoint is taken first, undo_last restores it", schema(json!({"path": path()}), &["path"]), false, true),
+        tool("undo_last", "Restore the newest file checkpoint taken before a write, edit or delete; consumes the checkpoint", schema(json!({}), &[]), false, false),
         tool("stat", "File or folder metadata", schema(json!({"path": path()}), &["path"]), true, false),
         tool("search_files", "Search file names under a folder", schema(json!({
             "path": path(), "query": s("Name substring"),
         }), &["path", "query"]), true, false),
-        tool("grep_files", "Literal content search under a folder, hard deny respected per file", schema(json!({
+        tool("grep_files", "Content search under a folder, literal by default, regex=true for regex, context_lines adds surrounding lines, hard deny respected per file", schema(json!({
             "path": path(), "pattern": s("Literal substring"),
             "max_results": i("Default 100, cap 500"),
-            "case_sensitive": b("Default false"),
+            "case_sensitive": b("Default false"), "regex": b("Treat pattern as regex"), "context_lines": i("Context lines around matches, cap 5"),
         }), &["path", "pattern"]), true, false),
         tool("run_command", "Run a PowerShell command, output streams to the dashboard Terminal", schema(json!({
             "cwd": s("Working folder"), "command": s("PowerShell command"),
@@ -384,13 +385,15 @@ mod tests {
             "click_element",
             "clipboard_get",
             "watch_start",
+            "undo_last",
+            "undo_last",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
         for def in &defs {
             assert_eq!(def["inputSchema"]["type"], "object");
         }
-        assert_eq!(defs.len(), 44, "tool count changed, update docs too");
+        assert_eq!(defs.len(), 45, "tool count changed, update docs too");
     }
 
     #[test]

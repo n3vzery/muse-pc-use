@@ -345,8 +345,30 @@ Exit criterion: find_element on a real desktop returns matches
 with ids click_element accepts, and health resources read sane
 numbers after self-update.
 
+## v0.10.0 Harness gaps, quick wins (shipped)
+
+- [x] Honest shell boundary in README and SECURITY.md: hard deny
+      binds the file tools, shell runs as the user; Auto detector
+      is token-based (aliases, .NET file APIs, encoded commands,
+      secret paths route to Approve)
+- [x] File checkpoints before write, edit and delete (newest 50,
+      64 MB) with `undo_last` tool, REST and MCP
+- [x] Approval rules with patterns: persisted allow and deny
+      rules in the dashboard, deny wins; session approvals
+      remember tool plus pattern, not just the tool
+- [x] Token economy: `read_file` line_numbers, `grep_files`
+      regex and context_lines, `list_dir` depth and filter
+- [x] Tool count 45 in README, MUSE.md and the MCP registry test
+
+Exit criterion: undo roundtrip on a real PC after self-update,
+and a secret-reading shell command asks in Auto.
+
 ## v1.0.0
 
+- [ ] Windows sandbox for shell in Approve and Auto (restricted
+      token plus ACLs); Turbo stays bypass by explicit choice
+- [ ] apply_patch multi-file transaction, persistent jobs journal,
+      MCP progress and cancellation, hooks
 - [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs
 - [ ] Stable API promise
