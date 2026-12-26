@@ -1,67 +1,76 @@
 # muse-pc-use installer
 # Usage: irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
-# Downloads the latest release, verifies SHA-256, installs per-user, starts the agent.
+# Pinned install: this script installs exactly $PinnedVersion and
+# verifies the exe against $PinnedSha256 below. It never takes the
+# newest release and never a prerelease, so an audited copy of this
+# script installs the audited binary. To install another version on
+# purpose, download this file and run: .\install.ps1 -Version vX.Y.Z
+# (the hash then comes from that release's SHA256SUMS.txt).
+param(
+    [string]$Version = '',
+    [string]$ExpectedSha256 = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
+$PinnedVersion = 'v0.10.1'
+$PinnedSha256 = ''
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
+if (-not $Version) { $Version = $PinnedVersion }
+if ($Version -notmatch '^v\d+\.\d+\.\d+$') {
+    Write-Host "ERROR: Version must look like v1.2.3, got $Version" -ForegroundColor Red
+    return
+}
+$IsPinned = ($Version -eq $PinnedVersion)
+if (-not $ExpectedSha256 -and $IsPinned) { $ExpectedSha256 = $PinnedSha256 }
 
 function Fail($Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
     return
 }
 
-Write-Host 'muse-pc-use installer' -ForegroundColor Cyan
+Write-Host "muse-pc-use installer, pinned version $Version" -ForegroundColor Cyan
 
-# 1. Find the latest release and its assets.
-try {
-    # Take the newest release of any kind from the list endpoint.
-    # Full releases since v0.5.0; older ones were prereleases, and
-    # /releases/latest would have skipped those.
-    $releases = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'muse-pc-use-installer' }
-    $release = $releases | Select-Object -First 1
-    if (-not $release) { throw 'no releases' }
-} catch {
-    Fail "No release found for $Repo yet. The project is still in design stage."
-    return
-}
-
-$asset = $release.assets | Where-Object { $_.name -eq $ExeName } | Select-Object -First 1
-$sums = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
-if (-not $asset -or -not $sums) {
-    Fail "Release $($release.tag_name) has no $ExeName or SHA256SUMS.txt asset."
-    return
-}
+# 1. Direct asset URLs of the pinned release. No releases list, no
+# latest lookup: the version above is the whole decision.
+$base = "https://github.com/$Repo/releases/download/$Version"
+$assetUrl = "$base/$ExeName"
+$sumsUrl = "$base/SHA256SUMS.txt"
 
 # 2. Download to a temp folder and verify the hash before touching anything.
 $tempDir = Join-Path $env:TEMP ("muse-pc-use-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 try {
     $tempExe = Join-Path $tempDir $ExeName
-    Invoke-WebRequest -UseBasicParsing $asset.browser_download_url -OutFile $tempExe
+    Invoke-WebRequest -UseBasicParsing $assetUrl -OutFile $tempExe
     # Windows PowerShell 5.1 without -UseBasicParsing returns parsed content
     # or raw bytes for text files, which broke the hash parse. Download the
     # sums file and read it as text instead.
     $tempSums = Join-Path $tempDir 'SHA256SUMS.txt'
-    Invoke-WebRequest -UseBasicParsing $sums.browser_download_url -OutFile $tempSums
+    Invoke-WebRequest -UseBasicParsing $sumsUrl -OutFile $tempSums
     $sumsText = Get-Content $tempSums -Raw
     $expected = $null
     if ($sumsText -match ('(?m)^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($ExeName) + '\s*$')) {
         $expected = $Matches[1]
     }
     $actual = (Get-FileHash $tempExe -Algorithm SHA256).Hash
+    if ($ExpectedSha256 -and $actual -ne $ExpectedSha256.ToUpper()) {
+        Fail "Pinned SHA-256 mismatch. Expected $ExpectedSha256, got $actual. Nothing was installed."
+        return
+    }
     if (-not $expected -or $actual -ne $expected.ToUpper()) {
         Fail "SHA-256 mismatch. Expected $expected, got $actual. Nothing was installed."
         return
     }
-    Write-Host "Verified $ExeName $($release.tag_name), SHA-256 OK."
+    Write-Host "Verified $ExeName $Version, SHA-256 OK ($actual)."
 
     # 3. Install per-user, no admin rights needed.
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $targetExe = Join-Path $InstallDir $ExeName
     if (Test-Path $targetExe) {
-        Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue | Stop-Process -Force
+        Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $targetExe } | Stop-Process -Force
         Start-Sleep -Milliseconds 500
     }
     Copy-Item $tempExe $targetExe -Force

@@ -15,6 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          foreach ($f in 'install.ps1', 'uninstall.ps1') {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f), [ref]$null, [ref]$errs)
+            if ($errs) { $errs | ForEach-Object { Write-Output "::error::$f $($_.Message)" }; exit 1 }
+            Write-Output "$f parses clean"
+          }
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

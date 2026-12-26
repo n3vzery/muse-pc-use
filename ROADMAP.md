@@ -363,6 +363,19 @@ numbers after self-update.
 Exit criterion: undo roundtrip on a real PC after self-update,
 and a secret-reading shell command asks in Auto.
 
+## v0.10.1 Pinned installer and uninstaller (shipped)
+
+- [x] install.ps1 pinned to a concrete release version and its
+      SHA-256 in the script; never newest, never prerelease;
+      `-Version` override for a conscious different choice
+- [x] uninstall.ps1: confirmation prompt, stops agent and
+      watchdog from the install dir only, removes autostart,
+      desktop shortcut and the install folder, reports each step
+
+Exit criterion: a fresh install from the pinned script verifies
+the pinned hash, and uninstall leaves no process, Run entry,
+shortcut or folder behind.
+
 ## v1.0.0
 
 - [ ] Windows sandbox for shell in Approve and Auto (restricted
