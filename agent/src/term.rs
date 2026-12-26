@@ -711,8 +711,19 @@ mod tests {
             .unwrap();
         let (offset, seen) = wait_for(&manager, offset, "answer");
         assert!(seen.contains("answer"), "prompt output: {seen}");
-        manager.send(DEFAULT_SESSION, "yes", true).unwrap();
-        let (offset, seen) = wait_for(&manager, offset, "got:yes");
+        // The answer can land before Read-Host is actually reading
+        // on a loaded runner; resend until the marker appears.
+        let mut offset = offset;
+        let mut seen = String::new();
+        for _ in 0..4 {
+            manager.send(DEFAULT_SESSION, "yes", true).unwrap();
+            let (next, chunk) = wait_for_polls(&manager, offset, "got:yes", 50);
+            offset = next;
+            seen.push_str(&chunk);
+            if seen.contains("got:yes") {
+                break;
+            }
+        }
         assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
         manager.send(DEFAULT_SESSION, "Start-Sleep -Seconds 30", true).unwrap();

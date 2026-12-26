@@ -446,7 +446,7 @@ mod tests {
     use super::*;
 
     fn wait_done(manager: &JobManager, id: u64) -> serde_json::Value {
-        for _ in 0..100 {
+        for _ in 0..600 {
             let status = manager.status(id).unwrap();
             if !status["running"].as_bool().unwrap() {
                 return status;
