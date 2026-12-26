@@ -1881,7 +1881,7 @@ fn icon(name: &str) -> String {
         _ => "",
     };
     format!(
-        "<svg class=\"ic\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
+        "<svg class=\"ic\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
          stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" \
          aria-hidden=\"true\">{paths}</svg>"
     )
@@ -2547,6 +2547,7 @@ margin:0;padding:20px 16px 40px;font-size:15px;line-height:1.45}
 .top{max-width:1040px;margin:0 auto 16px;display:flex;align-items:center;
 justify-content:space-between;gap:16px}
 .brand{display:flex;align-items:center;gap:12px}
+.ic{width:16px;height:16px;flex:none;vertical-align:-3px}
 .brand .ic{width:28px;height:28px;color:var(--accent)}
 h1{font-size:20px;margin:0;letter-spacing:-.01em}
 .sub{margin:2px 0 0;color:var(--muted);font-size:13px}
@@ -2612,8 +2613,9 @@ border-radius:var(--radius);padding:10px 12px;word-break:break-all;margin:8px 0}
 .code-row{display:flex;gap:8px;align-items:stretch;margin:8px 0}
 .code-row code{flex:1;background:var(--code);border:1px solid var(--line);
 border-radius:var(--radius);padding:10px 12px;word-break:break-all}
-.steps{margin:8px 0;padding-left:20px}
-.steps li{margin:4px 0}
+.steps{list-style:none;margin:8px 0;padding:0}
+.steps li{position:relative;margin:8px 0;padding-left:26px}
+.steps li>.ic{position:absolute;left:0;top:3px;width:17px;height:17px;color:var(--accent)}
 .experimental{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
 .experimental summary{cursor:pointer;font-size:13.5px;color:var(--muted);min-height:28px}
 .folders{list-style:none;margin:0 0 10px;padding:0}
@@ -4174,6 +4176,13 @@ mod tests {
         assert!(html.contains("id=\"ts-host\""));
         assert!(html.contains("Copy hostname"));
         assert!(html.contains("pc.tail1234.ts.net"));
+        // Regression: checklist icons had no size rule and rendered
+        // hundreds of pixels tall. Every icon carries explicit
+        // width/height and the dashboard CSS caps .ic by default.
+        assert!(html.contains("width=\"16\" height=\"16\""));
+        let page = dashboard_html(&mut state);
+        assert!(page.contains(".ic{width:16px;height:16px;flex:none"));
+        assert!(page.contains(".steps li>.ic{position:absolute"));
     }
 
     #[test]
