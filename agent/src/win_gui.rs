@@ -746,13 +746,18 @@ fn describe(element: &IUIAutomationElement, depth: u32) -> UiElement {
 }
 
 /// Walk the control-view tree from the foreground window (default)
-/// or the desktop root. Caps keep one call bounded; `truncated`
-/// says the cap cut the walk, never silently.
-pub fn ui_tree(
+/// or the desktop root. With a query, only matching elements are
+/// described and returned, so the caller pays tokens for matches
+/// only; the walk itself visits up to `visit_cap` nodes either
+/// way. `truncated` says a cap cut the walk or the result list,
+/// never silently. Password values stay omitted in describe().
+fn walk_elements(
     root: &str,
     max_depth: u32,
-    max_nodes: usize,
-) -> Result<(Vec<UiElement>, bool), String> {
+    visit_cap: usize,
+    result_cap: usize,
+    query: Option<&crate::gui::ElementQuery>,
+) -> Result<(Vec<UiElement>, bool, usize), String> {
     let _com = ComGuard::init()?;
     let automation = automation()?;
     unsafe {
@@ -777,14 +782,30 @@ pub fn ui_tree(
             .map_err(|e| format!("uia walker: {e}"))?;
         let mut out = Vec::new();
         let mut truncated = false;
+        let mut visited = 0usize;
         // Iterative DFS so depth caps and node caps are exact.
         let mut stack: Vec<(IUIAutomationElement, u32)> = vec![(start, 0)];
         while let Some((element, depth)) = stack.pop() {
-            if out.len() >= max_nodes {
+            if visited >= visit_cap {
                 truncated = true;
                 break;
             }
-            out.push(describe(&element, depth));
+            visited += 1;
+            let matches = match query {
+                None => true,
+                Some(q) => q.matches(
+                    &bstr_text(element.CurrentName()),
+                    &bstr_text(element.CurrentLocalizedControlType()),
+                    &bstr_text(element.CurrentAutomationId()),
+                ),
+            };
+            if matches {
+                if out.len() >= result_cap {
+                    truncated = true;
+                    break;
+                }
+                out.push(describe(&element, depth));
+            }
             if depth >= max_depth {
                 continue;
             }
@@ -797,7 +818,7 @@ pub fn ui_tree(
                         Ok(sibling) => child = sibling,
                         Err(_) => break,
                     }
-                    if children.len() > max_nodes {
+                    if children.len() > visit_cap {
                         break;
                     }
                 }
@@ -806,8 +827,33 @@ pub fn ui_tree(
                 stack.push((child, depth + 1));
             }
         }
-        Ok((out, truncated))
+        Ok((out, truncated, visited))
     }
+}
+
+/// ui_tree: unfiltered keeps the old shape exactly (max_nodes caps
+/// both the walk and the answer). Filtered, the walk may visit up
+/// to 5000 nodes to find matches, max_nodes caps the answer.
+pub fn ui_tree(
+    root: &str,
+    max_depth: u32,
+    max_nodes: usize,
+    query: Option<&crate::gui::ElementQuery>,
+) -> Result<(Vec<UiElement>, bool, usize), String> {
+    let visit_cap = if query.is_some() { 5000 } else { max_nodes };
+    walk_elements(root, max_depth, visit_cap, max_nodes, query)
+}
+
+/// find_element: server-side search, capped results. The ids are
+/// the same stable ids ui_tree issues, so click_element and
+/// type_element take them directly.
+pub fn find_elements(
+    root: &str,
+    max_depth: u32,
+    max_results: usize,
+    query: &crate::gui::ElementQuery,
+) -> Result<(Vec<UiElement>, bool, usize), String> {
+    walk_elements(root, max_depth, 5000, max_results, Some(query))
 }
 
 /// Re-find an element by the id a previous ui_tree issued. The walk

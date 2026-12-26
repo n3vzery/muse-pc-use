@@ -324,6 +324,27 @@ and health answers again within about a minute, in the same mode
 Exit criterion: binary roundtrip with zero bytes and a region
 screenshot verified live on a real PC after self-update.
 
+## v0.9.0 Agent usefulness (shipped)
+
+- [x] `find_element` read tool (REST and MCP, Observe allowed):
+      server-side UI Automation search by name, control type and
+      automation id substrings, capped results with the same
+      stable ids ui_tree issues, so agents stop paying tokens
+      for a full tree to find one button
+- [x] `ui_tree` optional `query` filter with the same matching,
+      backward compatible; visited count and truncation reported
+      honestly
+- [x] Health `resources`: CPU percent sampled between calls,
+      memory used and total, system drive free and total, agent
+      uptime; one line in the dashboard header, Win32 counters
+      only, no new dependency
+- [x] Tool count 44 in README, MUSE.md and the MCP registry
+      test, so the lists cannot drift silently
+
+Exit criterion: find_element on a real desktop returns matches
+with ids click_element accepts, and health resources read sane
+numbers after self-update.
+
 ## v1.0.0
 
 - [ ] Public tunnel or relay mode hardened after a separate security audit

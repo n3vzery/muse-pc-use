@@ -183,6 +183,124 @@ pub fn element_id(
     format!("e{hex}")
 }
 
+/// Server-side UI element filter for find_element and the ui_tree
+/// query parameter. Every set field must match (AND); name and
+/// automation_id are case-insensitive substrings, control_type is
+/// a case-insensitive substring of the localized type ("button"
+/// matches "button"). Matching runs in the agent so the caller
+/// pays tokens only for the elements it asked for.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct ElementQuery {
+    pub name: Option<String>,
+    pub control_type: Option<String>,
+    pub automation_id: Option<String>,
+}
+
+impl ElementQuery {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.control_type.is_none() && self.automation_id.is_none()
+    }
+
+    pub fn matches(&self, name: &str, control_type: &str, automation_id: &str) -> bool {
+        let hit = |needle: &Option<String>, haystack: &str| match needle {
+            None => true,
+            Some(n) => haystack.to_lowercase().contains(&n.to_lowercase()),
+        };
+        hit(&self.name, name)
+            && hit(&self.control_type, control_type)
+            && hit(&self.automation_id, automation_id)
+    }
+
+    /// Short log summary: which fields were set, never the values,
+    /// a searched name can be screen content the caller typed.
+    pub fn summary(&self) -> String {
+        let mut fields = Vec::new();
+        if self.name.is_some() {
+            fields.push("name");
+        }
+        if self.control_type.is_some() {
+            fields.push("control_type");
+        }
+        if self.automation_id.is_some() {
+            fields.push("automation_id");
+        }
+        if fields.is_empty() {
+            "none".to_string()
+        } else {
+            fields.join("+")
+        }
+    }
+}
+
+/// Parse the optional query filter. Accepted shapes, backward
+/// compatible with callers that send none of them: "query" as a
+/// name substring string, "query" as an object with name,
+/// control_type and automation_id fields, or those fields at
+/// top level (find_element style, merged over the query object).
+/// Empty strings count as unset. A present but empty filter is
+/// a caller error for find_element (require=true) and means no
+/// filtering for ui_tree (require=false).
+pub fn parse_element_query(
+    body: &serde_json::Value,
+    require: bool,
+) -> Result<Option<ElementQuery>, String> {
+    fn field(v: Option<&serde_json::Value>, name: &str) -> Result<Option<String>, String> {
+        match v {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(text)) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    Ok(None)
+                } else if text.chars().count() > 200 {
+                    Err(format!("bad_request: element query {name} is too long"))
+                } else {
+                    Ok(Some(text.to_string()))
+                }
+            }
+            Some(_) => Err(format!(
+                "bad_request: element query {name} must be a string"
+            )),
+        }
+    }
+    let mut query = ElementQuery::default();
+    match body.get("query") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(_)) => {
+            query.name = field(body.get("query"), "query")?;
+        }
+        Some(obj @ serde_json::Value::Object(_)) => {
+            query.name = field(obj.get("name"), "name")?;
+            query.control_type = field(obj.get("control_type"), "control_type")?;
+            query.automation_id = field(obj.get("automation_id"), "automation_id")?;
+        }
+        Some(_) => {
+            return Err(
+                "bad_request: query must be a string or an object with name, control_type, automation_id"
+                    .to_string(),
+            )
+        }
+    }
+    if let Some(v) = field(body.get("name"), "name")? {
+        query.name = Some(v);
+    }
+    if let Some(v) = field(body.get("control_type"), "control_type")? {
+        query.control_type = Some(v);
+    }
+    if let Some(v) = field(body.get("automation_id"), "automation_id")? {
+        query.automation_id = Some(v);
+    }
+    if query.is_empty() {
+        if require {
+            return Err(
+                "bad_request: find_element needs a query, name, control_type or automation_id"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    Ok(Some(query))
+}
+
 /// GUI actions allowed inside a batch. Deliberately no file, shell
 /// or update tools: a batch is one GUI gesture sequence, approved
 /// as a whole, and must not smuggle a command past the card.
@@ -403,6 +521,41 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.starts_with('e'));
+    }
+
+    #[test]
+    fn element_query_parse_and_match() {
+        let by_string = parse_element_query(&serde_json::json!({"query": "Save"}), true)
+            .unwrap()
+            .unwrap();
+        assert!(by_string.matches("Save file", "button", "saveBtn"));
+        assert!(!by_string.matches("Open", "button", "openBtn"));
+        let by_object = parse_element_query(
+            &serde_json::json!({"query": {"control_type": "button", "automation_id": "save"}}),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(by_object.matches("anything", "Button", "saveBtn"));
+        assert!(!by_object.matches("anything", "edit", "saveBtn"));
+        // Top-level fields merge over the query object.
+        let merged = parse_element_query(
+            &serde_json::json!({"query": "open", "name": "save", "control_type": "button"}),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(merged.matches("Save", "button", ""));
+        assert!(!merged.matches("Open", "button", ""));
+        // Empty filter: fine for ui_tree, an error for find_element.
+        assert_eq!(
+            parse_element_query(&serde_json::json!({}), false).unwrap(),
+            None
+        );
+        assert!(parse_element_query(&serde_json::json!({}), true).is_err());
+        assert!(parse_element_query(&serde_json::json!({"query": 42}), false).is_err());
+        assert!(parse_element_query(&serde_json::json!({"name": 42}), false).is_err());
+        assert_eq!(by_object.summary(), "control_type+automation_id");
     }
 
     #[test]

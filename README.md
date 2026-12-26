@@ -114,7 +114,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.8.3. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.9.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -140,7 +140,10 @@ Prototype v0.8.3. v0.3.0 was verified live from the Muse cloud on a real Windows
   window list, `list_monitors`, `ui_tree` (UI Automation tree of the
   foreground window or desktop with stable element ids, names,
   control types, rectangles and patterns, capped and honest about
-  truncation), `clipboard_get`,
+  truncation; optional `query` filters server-side by name,
+  control type and automation id substrings), `find_element`
+  (the same server-side search as its own read tool, capped
+  results, ids ready for `click_element`), `clipboard_get`,
   `list_dir`, `read_file` (chunked with `offset` and `length` in raw bytes, `encoding: "base64"` for binary content, total size
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
   (literal content search, hard deny respected per file),
@@ -174,6 +177,10 @@ Prototype v0.8.3. v0.3.0 was verified live from the Muse cloud on a real Windows
   windows accept input. Health reports `elevated` and `elevated_opt_in`.
   Startup never prompts by itself, hard deny stays, and shell then runs
   with admin rights, which is exactly why it is opt-in;
+- health reports host resources: CPU percent (sampled between
+  calls), memory used and total, free and total space on the
+  system drive, and agent uptime; the dashboard header shows the
+  same numbers on one line;
 - local dashboard with mode switch, approval cards, allowlist editor,
   kill switch back to Observe and the recent action log. Every call,
   mode change and approval decision is appended to `actions.log`;
