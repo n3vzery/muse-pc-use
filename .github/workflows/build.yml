@@ -26,6 +26,21 @@ jobs:
             Write-Output "$f parses clean"
           }
 
+
+      - name: Check installer pin
+        shell: pwsh
+        run: |
+          $script = Get-Content install.ps1 -Raw
+          if ($script -notmatch "\$PinnedVersion = '(v\d+\.\d+\.\d+)'") { Write-Output '::error::PinnedVersion missing'; exit 1 }
+          $pinned = $Matches[1]
+          $cargo = Get-Content agent/Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "(\d+\.\d+\.\d+)"') { Write-Output '::error::Cargo version missing'; exit 1 }
+          if ($pinned -ne "v$($Matches[1])") { Write-Output "::error::PinnedVersion $pinned does not match Cargo version $($Matches[1])"; exit 1 }
+          if ($script -match "\$PinnedSha256 = '([0-9a-fA-F]*)'") { $hash = $Matches[1] } else { Write-Output '::error::PinnedSha256 missing'; exit 1 }
+          if ($hash -and $hash -notmatch '^[0-9a-fA-F]{64}$') { Write-Output '::error::PinnedSha256 is not a SHA-256'; exit 1 }
+          if (-not $hash) { Write-Output '::warning::PinnedSha256 empty: pinned install fails closed until the hash follow-up commit on main' }
+          Write-Output "pin ok: $pinned hash length $($hash.Length)"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

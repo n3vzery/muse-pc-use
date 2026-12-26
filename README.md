@@ -52,16 +52,28 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.10.1) and to that
+variable at the top of install.ps1, currently v0.10.2) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
 install.ps1 and run it with `-Version vX.Y.Z`; the hash then comes from
-that release's SHA256SUMS.txt. The installer verifies the SHA-256, installs to `%LOCALAPPDATA%\muse-pc-use`, starts
+that release's SHA256SUMS.txt. Already have the agent? Check the
+version in the dashboard header or health first, then update with
+the installer or `self_update`; never copy a downloaded exe over a
+running agent by hand, the file is in use and the copy fails. The
+installer stops a running agent and watchdog from the install dir,
+waits for them to exit, retries the copy and verifies the hash on
+disk before claiming success. The installer verifies the SHA-256, installs to `%LOCALAPPDATA%\muse-pc-use`, starts
 the agent detached (closing the installer window does not kill it) and
 verifies the dashboard answers at http://127.0.0.1:8765/ . On first start
 the dashboard shows a pairing key once. Only the hash of the key is
-stored on disk, and the key can be rotated in the dashboard at any time.
+stored on disk, so an existing key can never be shown again; if it
+is lost, rotate it in the dashboard Pairing key section and paste
+the new key into a fresh connector card. The old key dies at once,
+access returns when the new key is saved, nothing else resets. The
+dashboard Connection section is a checklist with live step
+statuses and a Copy hostname button for the exact connector card
+value.
 
 Connection is Tailscale Serve: the agent stays on 127.0.0.1 and Tailscale
 publishes it inside your own tailnet at an https://name.tailnet.ts.net
@@ -73,11 +85,15 @@ cannot do for you:
 - give Muse the ts.net address and paste the pairing key into the Muse
   custom connector card (never paste the key in chat). Exact steps:
   [docs/CONNECT.md](docs/CONNECT.md);
-- click through SmartScreen, the binary is not signed yet. A self-signed
-  certificate would not remove the warning, so none is shipped. The free
-  route is SignPath Foundation signing for open source projects, which
-  needs an application and reputation; until then releases stay unsigned
-  and SHA-256 verified.
+- click through SmartScreen, the binary is not signed yet. Expect
+  this friction on every fresh install until signing lands: Windows
+  shows "Windows protected your PC", More info, Run anyway. A
+  self-signed certificate would not remove the warning, so none is
+  shipped. The free route is SignPath Foundation signing for open
+  source projects; the application is the project owner's step and
+  needs reputation, see docs/signing.md. Until then releases stay
+  unsigned and SHA-256 verified, and the pinned hash in install.ps1
+  is the integrity check that matters.
 
 ## Uninstall
 
@@ -144,7 +160,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.10.1. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.10.2. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;

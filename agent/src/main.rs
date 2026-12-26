@@ -175,6 +175,10 @@ struct State {
     /// probe at startup: None while unknown or not installed.
     tailscale_dns: Option<String>,
     tailscale_state: String,
+    /// Serve probe: Some(true) when `tailscale serve status`
+    /// mentions this agent port, Some(false) when it does not,
+    /// None while unknown or Tailscale is absent.
+    tailscale_serve: Option<bool>,
     /// Live Terminal sessions for the dashboard. Memory only, capped,
     /// never persisted and never exposed on /v1/*: command output can
     /// contain anything Muse printed, so it stays on localhost.
@@ -1972,6 +1976,77 @@ fn terminal_html(state: &State) -> String {
     }
 }
 
+
+/// Connection checklist for the dashboard: one screen, every setup
+/// step with its live status, so the longest stage (Tailscale) is
+/// never guesswork. The connector card needs the bare hostname,
+/// so it gets its own copy button next to the full URL.
+fn connection_checklist_html(state: &State) -> String {
+    let done = |label: &str| format!("<li>{} {label}</li>", icon("check"));
+    let todo = |label: String| format!("<li>{} {label}</li>", icon("activity"));
+    let mut items = String::new();
+    items.push_str(&done(&format!(
+        "Agent running, version {VERSION}, dashboard on 127.0.0.1:{}",
+        state.port
+    )));
+    match &state.tailscale_dns {
+        Some(dns) => {
+            items.push_str(&done(&format!(
+                "Tailscale logged in on this PC ({})",
+                escape_html(&state.tailscale_state)
+            )));
+            match state.tailscale_serve {
+                Some(true) => items.push_str(&done(
+                    "Serve publishes this agent inside your tailnet",
+                )),
+                _ => items.push_str(&todo(format!(
+                    "Publish the agent inside the tailnet, one command:<br>\
+                     <code>tailscale serve --bg http://127.0.0.1:{}</code>",
+                    state.port
+                ))),
+            }
+            items.push_str(&todo(format!(
+                "Connector card hostname, exact value for api_hosts:<br>\
+                 <span class=\"code-row\"><code id=\"ts-host\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('ts-host',this)\">{} Copy hostname</button></span>\
+                 <span class=\"code-row\"><code id=\"ts-url\">https://{}</code>\
+                 <button type=\"button\" onclick=\"copyText('ts-url',this)\">{} Copy URL</button></span>",
+                escape_html(dns),
+                icon("copy"),
+                escape_html(dns),
+                icon("copy")
+            )));
+        }
+        None => {
+            items.push_str(&todo(format!(
+                "Install Tailscale and log in on this PC (status here: {}), \
+                 then restart the agent so this checklist re-checks",
+                escape_html(&state.tailscale_state)
+            )));
+            items.push_str(&todo(format!(
+                "Publish the agent inside the tailnet, one command:<br>\
+                 <code>tailscale serve --bg http://127.0.0.1:{}</code>",
+                state.port
+            )));
+            items.push_str(&todo(
+                "Connector card hostname appears here once Tailscale is \
+                 detected: the bare name.tailnet.ts.net, no https://"
+                    .to_string(),
+            ));
+        }
+    }
+    items.push_str(&todo(
+        "Pairing key into the connector card only, never chat. Shown \
+         once at first start; lost or leaked means rotate in the \
+         Pairing key section below"
+            .to_string(),
+    ));
+    format!(
+        "<p>Tailscale Serve is the working transport. Nothing is \
+         exposed to the public internet.</p><ol class=\"steps\">{items}</ol>"
+    )
+}
+
 fn dashboard_html(state: &mut State) -> String {
     let csrf = state.csrf_token.clone();
     let pairing = match &state.pairing_key {
@@ -2180,34 +2255,7 @@ fn dashboard_html(state: &mut State) -> String {
          the command or path. Deny wins. Example: deny write_file C:\\Users\\you\\docs\\*</p>",
         escape_html(&approval_rules_text)
     );
-    let tailscale_html = match &state.tailscale_dns {
-        Some(dns) => format!(
-            "<p class=\"ok-line\">{} Tailscale detected ({})</p>\
-             <div class=\"code-row\"><code id=\"ts-url\">https://{}</code>\
-             <button type=\"button\" onclick=\"copyText('ts-url',this)\">{} Copy URL</button></div>\
-             <p class=\"muted\">Give this URL to Muse. If Serve is not on yet, \
-             run the command below once.</p>\
-             <code class=\"block\">tailscale serve --bg http://127.0.0.1:{}</code>",
-            icon("check"),
-            escape_html(&state.tailscale_state),
-            escape_html(dns),
-            icon("copy"),
-            state.port
-        ),
-        None => format!(
-            "<p>Tailscale is the working transport. Status here: <strong>{}</strong>.</p>\
-             <ol class=\"steps\">\
-             <li>Install Tailscale and log in on this PC.</li>\
-             <li>Ask Muse to join your tailnet and approve its device.</li>\
-             <li>Publish the agent inside the tailnet:</li></ol>\
-             <code class=\"block\">tailscale serve --bg http://127.0.0.1:{}</code>\
-             <p class=\"muted\">Then give Muse the https://name.tailnet.ts.net \
-             address from <code>tailscale serve status</code>. Nothing is exposed \
-             to the public internet.</p>",
-            escape_html(&state.tailscale_state),
-            state.port
-        ),
-    };
+    let tailscale_html = connection_checklist_html(state);
     let tunnel_html = {
         let url_part = match &state.tunnel_url {
             Some(url) => format!(
@@ -2267,8 +2315,12 @@ fn dashboard_html(state: &mut State) -> String {
         )
     };
     let rotate_html = format!(
-        "<p class=\"muted\">Rotate if the key ever leaked. The old key stops \
-         working immediately, the new one is shown once here.</p>\
+        "<p class=\"muted\">Existing config: the current key cannot be \
+         shown again, only its hash is on disk. If you lost it, rotate \
+         here when you are ready to paste the new key into a fresh \
+         connector card: the old key stops working immediately, the \
+         new one is shown once here, and access returns as soon as \
+         the new key is saved in the card. Nothing else is reset.</p>\
          <div class=\"row\"><form method=\"post\" action=\"/dashboard/rotate-key\" \
          onsubmit=\"return confirm('Rotate the pairing key? The old key stops working now.')\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -3766,9 +3818,20 @@ fn probe_tailscale(state_mutex: std::sync::Arc<Mutex<State>>) {
         }
         _ => (None, "not detected".to_string()),
     };
+    let port = state_mutex.lock().unwrap().port;
+    let serve = std::process::Command::new("tailscale")
+        .args(["serve", "status"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.contains(&format!("127.0.0.1:{port}"))
+        });
     let mut state = state_mutex.lock().unwrap();
     state.tailscale_dns = dns;
     state.tailscale_state = label;
+    state.tailscale_serve = serve;
 }
 
 /// Rotate the pairing key in config: new hash in, old key invalid at
@@ -3862,6 +3925,7 @@ fn main() {
         tunnel_child: std::sync::Arc::new(Mutex::new(None)),
         tailscale_dns: None,
         tailscale_state: "checking".to_string(),
+        tailscale_serve: None,
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
         jobs: std::sync::Arc::new(jobs::JobManager::new()),
@@ -4084,6 +4148,7 @@ mod tests {
             tunnel_child: std::sync::Arc::new(Mutex::new(None)),
             tailscale_dns: None,
             tailscale_state: "not detected".to_string(),
+            tailscale_serve: None,
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
             jobs: std::sync::Arc::new(jobs::JobManager::new()),
@@ -4092,6 +4157,23 @@ mod tests {
             update_status: "not checked yet".to_string(),
             started_at: Instant::now(),
         }
+    }
+
+    #[test]
+    fn connection_checklist_shows_steps_and_hostname_copy() {
+        let mut state = test_state();
+        let html = connection_checklist_html(&state);
+        assert!(html.contains("Agent running"));
+        assert!(html.contains("Install Tailscale and log in"));
+        assert!(html.contains("tailscale serve --bg"));
+        state.tailscale_dns = Some("pc.tail1234.ts.net".to_string());
+        state.tailscale_state = "Running".to_string();
+        state.tailscale_serve = Some(true);
+        let html = connection_checklist_html(&state);
+        assert!(html.contains("Serve publishes this agent"));
+        assert!(html.contains("id=\"ts-host\""));
+        assert!(html.contains("Copy hostname"));
+        assert!(html.contains("pc.tail1234.ts.net"));
     }
 
     #[test]

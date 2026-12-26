@@ -13,17 +13,30 @@ clients.
 
 ## User steps (about three minutes)
 
-1. Install or update the agent:
+One command per step, each a single PowerShell line. The dashboard
+Connection section shows this whole sequence as a checklist with
+live statuses and a Copy hostname button.
+
+1. Install or update the agent. Already installed? Check the
+   version in the dashboard header first and use the installer or
+   `self_update`; never copy a downloaded exe over a running
+   agent by hand, the file is in use:
 
    ```powershell
    irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
    ```
 
-   Click through SmartScreen if it appears, the binary is not signed yet.
-   The installer starts the agent detached, verifies the dashboard at
-   http://127.0.0.1:8765/ and opens it. Copy the pairing key from the
-   dashboard. It is shown once; if you lose it or it leaks, rotate it in
-   the dashboard (the old key stops working immediately).
+   Click through SmartScreen if it appears, the binary is not signed
+   yet: More info, Run anyway. Expect this on fresh installs until
+   SignPath signing lands, it is the owner's application step, see
+   signing.md. The installer starts the agent detached, verifies
+   the dashboard at http://127.0.0.1:8765/ and opens it. Copy the
+   pairing key from the dashboard. It is shown once and only its
+   hash is stored, so an existing key cannot be shown again; if you
+   lose it or it leaks, rotate it in the dashboard Pairing key
+   section when ready to paste the new key into a fresh connector
+   card. The old key stops working immediately, access returns
+   when the new key is saved, nothing else resets.
 
 2. Install Tailscale from https://tailscale.com/download/windows and
    log in, if it is not running yet.
@@ -35,6 +48,11 @@ clients.
 
    ```powershell
    tailscale serve --bg http://127.0.0.1:8765
+   ```
+
+   Then check it, also one line:
+
+   ```powershell
    tailscale serve status
    ```
 
@@ -43,10 +61,13 @@ clients.
    `https://your-pc.tail1234.ts.net`. The dashboard Connection section
    also detects Tailscale and shows this address when it can.
 
-5. Tell Muse the ts.net address (not a secret). Muse opens the custom
-   connector card; paste the pairing key into that card only. Never
-   paste the key in chat, files or logs, and do not screenshot the
-   dashboard section that shows it.
+5. Copy the exact hostname with the Copy hostname button in the
+   dashboard Connection checklist (bare name.tailnet.ts.net, no
+   https://) and tell Muse that value, it is not a secret and the
+   connector card needs it exactly in api_hosts. Muse opens the
+   custom connector card; paste the pairing key into that card
+   only. Never paste the key in chat, files or logs, and do not
+   screenshot the dashboard section that shows it.
 
 6. Approve the first mutating calls in the dashboard. Mode Approve is
    the default; switch to Auto or Turbo only when you mean it. Turbo is

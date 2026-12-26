@@ -13,8 +13,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
-$PinnedVersion = 'v0.10.1'
-$PinnedSha256 = 'f1a3223259fbfba5436ecfafec61f03c2aadf2dbfaf306731a15838b89509687'
+$PinnedVersion = 'v0.10.2'
+# Filled from the published release in a follow-up commit on main.
+# While empty, the pinned install refuses to run (fail closed):
+# use install.ps1 from main, not from a release tag.
+$PinnedSha256 = ''
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }
@@ -24,6 +27,13 @@ if ($Version -notmatch '^v\d+\.\d+\.\d+$') {
 }
 $IsPinned = ($Version -eq $PinnedVersion)
 if (-not $ExpectedSha256 -and $IsPinned) { $ExpectedSha256 = $PinnedSha256 }
+if ($IsPinned -and $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    Write-Host "ERROR: pinned SHA-256 is not filled in this copy of install.ps1." -ForegroundColor Red
+    Write-Host 'This happens in a release tag before the hash follow-up commit.'
+    Write-Host 'Use the script from main instead: https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1'
+    Write-Host 'Nothing was installed.'
+    return
+}
 
 function Fail($Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
@@ -63,18 +73,45 @@ try {
         Fail "SHA-256 mismatch. Expected $expected, got $actual. Nothing was installed."
         return
     }
-    Write-Host "Verified $ExeName $Version, SHA-256 OK ($actual)."
+    Write-Host "Downloaded $ExeName $Version, SHA-256 OK ($actual). Installing..."
 
     # 3. Install per-user, no admin rights needed.
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $targetExe = Join-Path $InstallDir $ExeName
-    if (Test-Path $targetExe) {
-        Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq $targetExe } | Stop-Process -Force
-        Start-Sleep -Milliseconds 500
+    # A running agent (and its watchdog) locks the exe. Stop only
+    # processes from the install dir, wait until they are really
+    # gone, and retry the copy: the watchdog may revive the agent
+    # between stop and copy. Never claim success on a failed copy.
+    $installed = $false
+    foreach ($attempt in 1..5) {
+        $running = Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $targetExe }
+        if ($running) {
+            Write-Host "Stopping running agent/watchdog from $InstallDir ..."
+            $running | Stop-Process -Force -ErrorAction SilentlyContinue
+            foreach ($wait in 1..20) {
+                Start-Sleep -Milliseconds 250
+                $left = Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Path -eq $targetExe }
+                if (-not $left) { break }
+            }
+        }
+        try {
+            Copy-Item $tempExe $targetExe -Force -ErrorAction Stop
+            $installedHash = (Get-FileHash $targetExe -Algorithm SHA256).Hash
+            if ($installedHash -ne $actual) { throw "installed hash $installedHash does not match verified $actual" }
+            $installed = $true
+            break
+        } catch {
+            Write-Host "Copy attempt $attempt failed: $_" -ForegroundColor Yellow
+            Start-Sleep -Seconds 1
+        }
     }
-    Copy-Item $tempExe $targetExe -Force
-    Write-Host "Installed to $targetExe"
+    if (-not $installed) {
+        Fail "Could not replace $targetExe (file in use?). Stop the agent from the dashboard (Stop agent and watchdog), then run the installer again. Nothing was updated."
+        return
+    }
+    Write-Host "Installed to $targetExe, hash verified on disk."
 } finally {
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -595,6 +595,7 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
 /// check_path gate as a direct read, so hard deny and allowlist hold
 /// per file, symlinks are not followed, binary and oversized files
 /// are skipped and counted.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn grep_files(
     root: &Path,

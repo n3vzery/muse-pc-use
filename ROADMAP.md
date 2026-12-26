@@ -376,6 +376,25 @@ Exit criterion: a fresh install from the pinned script verifies
 the pinned hash, and uninstall leaves no process, Run entry,
 shortcut or folder behind.
 
+## v0.10.2 Setup friction fixes (shipped)
+
+- [x] Installer stops a running agent and watchdog, waits, retries
+      the copy, verifies the installed hash, never claims success
+      on a failed copy; docs say update via installer or
+      self_update, never manual exe copy over a running agent
+- [x] Empty pinned hash fails closed with a clear message; CI
+      checks the pin against Cargo version and tag
+- [x] Dashboard Connection checklist with live step statuses,
+      Serve probe and Copy hostname button for the connector card
+- [x] MUSE.md: owner paste is consent, one-screen sequence, one
+      command per step, mode reported once, screenshot test warns
+      and deletes, existing key rotation path spelled out
+- [x] SmartScreen friction documented honestly, SignPath stays
+      the owner's application step
+
+Exit criterion: a fresh setup by another Muse hits no silent
+failure and no repeated warning.
+
 ## v1.0.0
 
 - [ ] Windows sandbox for shell in Approve and Auto (restricted
