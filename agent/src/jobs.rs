@@ -81,7 +81,7 @@ impl JobManager {
         }
         #[cfg(windows)]
         let mut cmd = {
-            let mut c = Command::new("powershell.exe");
+            let mut c = Command::new(crate::files::shell_program());
             c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
             c
         };
@@ -367,7 +367,7 @@ fn collect_processes() -> Result<Vec<serde_json::Value>, String> {
     let script = "$p = Get-Process; $p | ForEach-Object { \
         [pscustomobject]@{pid=$_.Id; name=$_.ProcessName; \
         memory_bytes=$_.WorkingSet64; cpu_secs=$_.CPU} } | ConvertTo-Json";
-    let output = Command::new("powershell.exe")
+    let output = Command::new(crate::files::shell_program())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .output()

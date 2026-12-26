@@ -399,8 +399,8 @@ failure and no repeated warning.
 
 - [ ] Windows sandbox for shell in Approve and Auto (restricted
       token plus ACLs); Turbo stays bypass by explicit choice
-- [ ] apply_patch multi-file transaction, persistent jobs journal,
-      MCP progress and cancellation, hooks
+- [ ] apply_patch multi-file transaction, persistent jobs journal, hooks
+- [x] MCP progress notifications and cancellation (v0.11.0, SSE)
 - [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs
 - [ ] Stable API promise
@@ -409,10 +409,19 @@ Exit criterion: the API is documented and versioned.
 
 ## Later ideas, not promised
 
-- Own relay, self-hosted: agent holds an outbound WebSocket to a
-  relay the user hosts, blind pipe with AES-256-GCM payload
-  encryption and hybrid X25519MLKEM768 pairing. Design first,
-  issue #5; needs a public server, so no hosted relay is promised
+- Own relay, self-hosted: shipped v0.11.0 as muse-relay with
+  outbound long-poll from the agent (docs/RELAY.md). Blind pipe
+  AES-256-GCM payload encryption and hybrid X25519MLKEM768
+  pairing remain future work; no hosted relay is promised
 - Multiple PCs under one Muse
 - Linux and macOS agents
 - Optional WebRTC live view in the dashboard
+
+## v0.11.0 Structural (shipped)
+
+- [x] axum/tokio async HTTP replacing tiny_http, same guards
+- [x] MCP SSE progress notifications and cancellation
+- [x] main.rs split into config, dashboard, tools, server modules
+- [x] pwsh preferred over Windows PowerShell 5.1 when installed
+- [x] Approval balloon toast and tray blink, tool name only
+- [x] Self-host relay binary, agent outbound long-poll, docs

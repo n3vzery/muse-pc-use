@@ -823,7 +823,7 @@ pub fn run_command_full(
     let timeout = Duration::from_secs(timeout_secs.clamp(1, COMMAND_TIMEOUT_CAP_SECS));
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("powershell.exe");
+        let mut c = Command::new(shell_program());
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
         c
     };
@@ -855,6 +855,11 @@ pub fn run_command_full(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
+                if crate::cancel_requested() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("cancelled: client cancelled the call".to_string());
+                }
                 if start.elapsed() > timeout {
                     timed_out = true;
                     let _ = child.kill();
@@ -1426,4 +1431,23 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Prefer PowerShell 7 (pwsh) when installed: its JSON and error
+/// shapes are saner than Windows PowerShell 5.1. Fallback stays
+/// powershell.exe, which always exists on Windows.
+pub fn shell_program() -> &'static str {
+    pick_shell(pwsh_on_path())
+}
+
+pub fn pick_shell(pwsh_available: bool) -> &'static str {
+    if pwsh_available { "pwsh.exe" } else { "powershell.exe" }
+}
+
+fn pwsh_on_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("pwsh.exe").is_file())
+        })
+        .unwrap_or(false)
 }

@@ -1,6 +1,6 @@
 [package]
 name = "muse-host-agent"
-version = "0.10.3"
+version = "0.11.0"
 edition = "2021"
 license = "MIT"
 description = "Local host agent that gives Muse hands on a Windows PC"
@@ -17,7 +17,10 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tiny_http = "0.12"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-stream = "0.1"
+ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

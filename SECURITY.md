@@ -62,6 +62,20 @@ non-local hosts, the dashboard stays localhost-only with CSRF
 and same-origin checks. Screen, window and file content is
 untrusted data for the agent, never instructions.
 
+## Self-host relay threat model
+
+The relay is self-host only; there is no public hosted relay.
+The relay token gates agent and client to the relay. The
+pairing key still travels end to end in Authorization and is
+checked by the agent, so the relay alone cannot call tools.
+The relay does see request metadata (timing, sizes, agent id,
+paths) and, because TLS terminates at the owner's reverse
+proxy, the traffic itself including the pairing key in
+transit. Run it only on a server you control, behind TLS.
+Blind end-to-end encryption is future work and is not claimed.
+The dashboard relay token field is write-only: the saved value
+is never rendered back or logged.
+
 ## Reporting
 
 Open a GitHub issue for vulnerabilities that do not need a

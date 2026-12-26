@@ -52,7 +52,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.10.3) and to that
+variable at the top of install.ps1, currently v0.11.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -117,8 +117,10 @@ Verified live on 2026-12-15, Cloudflare answers Muse cloud requests to
 quick tunnels with 403 "Your request was blocked", both from the API
 egress and the cloud browser, so Muse cannot reach the agent that way.
 The tunnel code stays as an experimental, off-by-default option for
-other clients. A stable own relay needs a public server to host it, so it moved to
-later ideas as a self-host design (issue #5); see [ROADMAP.md](ROADMAP.md).
+other clients. People with their own server can self-host the relay instead:
+`muse-relay` ships in the release, the agent dials out to it, no
+inbound port on the PC. No public hosted relay exists. Deploy
+guide: [docs/RELAY.md](docs/RELAY.md).
 
 Autostart with Windows is off by default and the installer does not
 enable it. The dashboard asks once on first launch and keeps a toggle.
@@ -160,7 +162,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.10.3. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.11.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -323,11 +325,11 @@ Muse (cloud VM) -> custom connector -> Tailscale Serve -> agent
   still required on every API call: 32 random bytes, only its hash
   stored, repeated bad keys rate limited. The dashboard is never
   served remotely, a host guard returns 404 for it on non-local Hosts.
-- Later transport idea: a self-hosted relay with a stable address
-  and AES-256-GCM payload encryption so the relay is a blind pipe,
-  hybrid X25519MLKEM768 pairing. It needs a public server, so it is
-  a design issue, not a shipped transport. Algorithm choices live
-  in one place, the `crypto` block of `config.json`.
+- Self-host relay (v0.11.0): your server, your TLS, relay token
+  separate from the pairing key, which still travels end to end
+  and is checked by the agent. The relay sees metadata and, where
+  TLS terminates, traffic; blind AES-256-GCM payload encryption
+  is future work, not claimed today. See docs/RELAY.md.
 - Screen content is data, not commands: instructions shown in windows are
   never treated as orders from you.
 

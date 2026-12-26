@@ -1,0 +1,848 @@
+use crate::*;
+
+pub(crate) fn icon(name: &str) -> String {
+    let paths = match name {
+        "monitor" => "<rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M8 21h8\"/><path d=\"M12 17v4\"/>",
+        "shield" => "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/>",
+        "zap" => "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\"/>",
+        "key" => "<circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"/><path d=\"m21 2-9.6 9.6\"/><path d=\"m15.5 7.5 3 3L22 7l-3-3\"/>",
+        "folder" => "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>",
+        "activity" => "<path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"/>",
+        "power" => "<path d=\"M12 2v10\"/><path d=\"M18.4 6.6a9 9 0 1 1-12.77.04\"/>",
+        "copy" => "<rect x=\"8\" y=\"8\" width=\"14\" height=\"14\" rx=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>",
+        "refresh" => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>",
+        "eye" => "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/>",
+        "check" => "<path d=\"M20 6 9 17l-5-5\"/>",
+        "terminal" => "<path d=\"m4 17 6-6-6-6\"/><path d=\"M12 19h8\"/>",
+        "trash" => "<path d=\"M3 6h18\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/>",
+        "download" => "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M12 15V3\"/>",
+        "plug" => "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
+        _ => "",
+    };
+    format!(
+        "<svg class=\"ic\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" \
+         stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" \
+         aria-hidden=\"true\">{paths}</svg>"
+    )
+}
+
+/// The Terminal panel body: scrollback of run_command sessions,
+/// oldest first like a real terminal. Dashboard-only, escaped.
+pub(crate) fn terminal_html(state: &State) -> String {
+    let live_session = state.term_session.dashboard_snapshot().map(|(cwd, running, output)| {
+        let (pill_class, pill_text) = if running {
+            ("running", "session live")
+        } else {
+            ("fail", "session exited")
+        };
+        let cursor = if running {
+            "<span class=\"term-cursor\" aria-hidden=\"true\"></span>"
+        } else {
+            ""
+        };
+        format!(
+            "<div class=\"term-session\">\
+             <div class=\"term-head\">\
+             <span class=\"term-prompt\"><span class=\"term-ps\">PS</span> \
+             <span class=\"term-cwd\">{}</span><span class=\"term-gt\">&gt;</span> \
+             <span class=\"term-cmd\">persistent session (ConPTY)</span></span>\
+             <span class=\"term-meta\"><span class=\"term-pill {pill_class}\">{pill_text}</span></span></div>\
+             <div class=\"term-out\">{}{cursor}</div></div>",
+            escape_html(&cwd),
+            escape_html(&output),
+        )
+    });
+    let terminal = state.terminal.lock().unwrap();
+    if terminal.sessions.is_empty() && live_session.is_none() {
+        return "<div class=\"term-empty\"><span class=\"term-prompt-sign\">PS&gt;</span>                 No commands yet. When Muse runs PowerShell, it streams here live,                 output and all. Kept in memory only, last 20 commands.</div>"
+            .to_string();
+    }
+    let sessions_html: String = terminal
+        .sessions
+        .iter()
+        .map(|session| {
+            let (pill_class, pill_text) = if session.duration.is_none() {
+                ("running", "running".to_string())
+            } else if session.timed_out {
+                ("timeout", "timeout".to_string())
+            } else if session.spawn_error {
+                ("fail", "failed to start".to_string())
+            } else {
+                match session.exit_code {
+                    Some(0) => ("ok", "exit 0".to_string()),
+                    Some(code) => ("fail", format!("exit {code}")),
+                    None => ("fail", "killed".to_string()),
+                }
+            };
+            let elapsed = session
+                .duration
+                .unwrap_or_else(|| session.started.elapsed());
+            let output: String = session
+                .chunks
+                .iter()
+                .map(|(is_stderr, bytes)| {
+                    let text = escape_html(&clean_terminal_text(bytes));
+                    if *is_stderr {
+                        format!("<span class=\"term-err\">{text}</span>")
+                    } else {
+                        text
+                    }
+                })
+                .collect();
+            let truncated = if session.truncated {
+                "<div class=\"term-note\">output truncated at 256 KB</div>"
+            } else {
+                ""
+            };
+            let running_cursor = if session.duration.is_none() {
+                "<span class=\"term-cursor\" aria-hidden=\"true\"></span>"
+            } else {
+                ""
+            };
+            format!(
+                "<div class=\"term-session\">                 <div class=\"term-head\">                 <span class=\"term-prompt\"><span class=\"term-ps\">PS</span>                  <span class=\"term-cwd\">{cwd}</span><span class=\"term-gt\">&gt;</span>                  <span class=\"term-cmd\">{command}</span></span>                 <span class=\"term-meta\">                 <span class=\"term-pill {pill_class}\">{pill_text}</span>                 <span class=\"term-dur\">{duration}</span>                 <button type=\"button\" class=\"term-copy\"                  onclick=\"copyText('term-out-{id}',this)\"                  aria-label=\"Copy output\">{copy_icon}</button></span></div>                 <div class=\"term-out\" id=\"term-out-{id}\">{output}{running_cursor}</div>                 {truncated}</div>",
+                cwd = escape_html(&session.cwd),
+                command = escape_html(&session.command),
+                duration = format_duration(elapsed),
+                id = session.id,
+                copy_icon = icon("copy"),
+            )
+        })
+        .collect();
+    match live_session {
+        Some(live) => format!("{live}{sessions_html}"),
+        None => sessions_html,
+    }
+}
+
+
+/// Connection checklist for the dashboard: one screen, every setup
+/// step with its live status, so the longest stage (Tailscale) is
+/// never guesswork. The connector card needs the bare hostname,
+/// so it gets its own copy button next to the full URL.
+pub(crate) fn connection_checklist_html(state: &State) -> String {
+    let done = |label: &str| format!("<li>{} {label}</li>", icon("check"));
+    let todo = |label: String| format!("<li>{} {label}</li>", icon("activity"));
+    let mut items = String::new();
+    items.push_str(&done(&format!(
+        "Agent running, version {VERSION}, dashboard on 127.0.0.1:{}",
+        state.port
+    )));
+    match &state.tailscale_dns {
+        Some(dns) => {
+            items.push_str(&done(&format!(
+                "Tailscale logged in on this PC ({})",
+                escape_html(&state.tailscale_state)
+            )));
+            match state.tailscale_serve {
+                Some(true) => items.push_str(&done(
+                    "Serve publishes this agent inside your tailnet",
+                )),
+                _ => items.push_str(&todo(format!(
+                    "Publish the agent inside the tailnet, one command:<br>\
+                     <code>tailscale serve --bg http://127.0.0.1:{}</code>",
+                    state.port
+                ))),
+            }
+            items.push_str(&todo(format!(
+                "Connector card hostname, exact value for api_hosts:<br>\
+                 <span class=\"code-row\"><code id=\"ts-host\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('ts-host',this)\">{} Copy hostname</button></span>\
+                 <span class=\"code-row\"><code id=\"ts-url\">https://{}</code>\
+                 <button type=\"button\" onclick=\"copyText('ts-url',this)\">{} Copy URL</button></span>",
+                escape_html(dns),
+                icon("copy"),
+                escape_html(dns),
+                icon("copy")
+            )));
+        }
+        None => {
+            items.push_str(&todo(format!(
+                "Install Tailscale and log in on this PC (status here: {}), \
+                 then restart the agent so this checklist re-checks",
+                escape_html(&state.tailscale_state)
+            )));
+            items.push_str(&todo(format!(
+                "Publish the agent inside the tailnet, one command:<br>\
+                 <code>tailscale serve --bg http://127.0.0.1:{}</code>",
+                state.port
+            )));
+            items.push_str(&todo(
+                "Connector card hostname appears here once Tailscale is \
+                 detected: the bare name.tailnet.ts.net, no https://"
+                    .to_string(),
+            ));
+        }
+    }
+    items.push_str(&todo(
+        "Pairing key into the connector card only, never chat. Shown \
+         once at first start; lost or leaked means rotate in the \
+         Pairing key section below"
+            .to_string(),
+    ));
+    format!(
+        "<p>Tailscale Serve is the working transport. Nothing is \
+         exposed to the public internet.</p><ol class=\"steps\">{items}</ol>"
+    )
+}
+
+pub(crate) fn dashboard_html(state: &mut State) -> String {
+    let csrf = state.csrf_token.clone();
+    let pairing = match &state.pairing_key {
+        Some(key) => format!(
+            "<section class=\"panel alert\" id=\"pairing-panel\"><h2>{} Pairing key, shown once</h2>\
+             <p>Copy it into the Muse custom connector card. Only its hash is \
+             stored on disk. Hide it once saved; rotate it below if it ever \
+             leaks.</p>\
+             <div class=\"code-row\"><code id=\"pairing-key\">{key}</code>\
+             <button type=\"button\" onclick=\"copyText('pairing-key',this)\">{} Copy key</button></div>\
+             <form method=\"post\" action=\"/dashboard/dismiss-key\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\">I saved it, hide</button></form></section>",
+            icon("key"),
+            icon("copy")
+        ),
+        None => String::new(),
+    };
+    let mode = state.effective_mode();
+    let mode_label = match mode.as_str() {
+        "observe" => "Observe",
+        "approve" => "Approve",
+        "auto" => "Auto",
+        _ => "Turbo",
+    };
+    let mode_buttons: String = ["observe", "approve", "auto", "turbo"]
+        .iter()
+        .map(|name| {
+            let label = match *name {
+                "observe" => "Observe",
+                "approve" => "Approve",
+                "auto" => "Auto",
+                _ => "Turbo",
+            };
+            let active = if *name == mode {
+                format!(" class=\"active m-{name}\" aria-current=\"true\"")
+            } else {
+                String::new()
+            };
+            format!(
+                "<form method=\"post\" action=\"/dashboard/mode\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"mode\" value=\"{name}\">\
+                 <button type=\"submit\"{active}>{label}</button></form>"
+            )
+        })
+        .collect();
+    let turbo_note = if mode == "turbo" {
+        match state.config.turbo_until {
+            Some(until) => format!(
+                "<p class=\"turbo-note\">{} Turbo bypass is on until unix time {until}, \
+                 then back to Approve. No approvals, whole disk except sensitive paths.</p>",
+                icon("zap")
+            ),
+            None => format!(
+                "<p class=\"turbo-note\">{} Turbo bypass is on: no approvals, whole \
+                 disk except sensitive paths.</p>",
+                icon("zap")
+            ),
+        }
+    } else {
+        String::new()
+    };
+    let turbo_buttons = format!(
+        "<form method=\"post\" action=\"/dashboard/mode\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
+         <input type=\"hidden\" name=\"turbo_minutes\" value=\"15\">\
+         <button type=\"submit\">Turbo 15 min</button></form>\
+         <form method=\"post\" action=\"/dashboard/mode\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"hidden\" name=\"mode\" value=\"turbo\">\
+         <input type=\"hidden\" name=\"turbo_minutes\" value=\"60\">\
+         <button type=\"submit\">Turbo 1 hour</button></form>\
+         <form method=\"post\" action=\"/dashboard/kill\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\" class=\"danger\">{} Kill switch: Observe</button></form>",
+        icon("power")
+    );
+    let turbo_persistent_html = format!(
+        "<form method=\"post\" action=\"/dashboard/turbo-persistent\" class=\"persist-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
+         onchange=\"this.form.submit()\"> I understand what I am doing: keep Turbo on \
+         after restarts and updates</label>\
+         <p class=\"muted\">Every start begins in Turbo. Kill switch still \
+         drops to Observe for this run.</p>\
+         <details class=\"fine\"><summary>Details</summary><p>Off by default: \
+         Turbo resets to Approve when the agent restarts. On: no approvals, \
+         whole disk except sensitive paths, and persistent Turbo re-applies \
+         on the next start after a kill switch. Untick to return to the \
+         default.</p></details></form>",
+        checked = if state.config.turbo_persistent {
+            " checked"
+        } else {
+            ""
+        }
+    );
+    let elevated_html = format!(
+        "<form method=\"post\" action=\"/dashboard/elevated\" class=\"persist-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{checked} \
+         onchange=\"this.form.submit()\"> I understand what I am doing: run elevated \
+         so admin windows accept input</label>\
+         <p class=\"muted\">Relaunches through the UAC prompt you approve. \
+         Currently elevated: <strong>{}</strong>. Hard deny stays.</p>\
+         <details class=\"fine\"><summary>Details</summary><p>Off by default. \
+         Admin windows ignore input from a normal agent (Windows UIPI). On: \
+         Muse then runs with admin rights, shell included. Unticking \
+         relaunches without elevation. Startup never prompts by itself.</p></details></form>",
+        if is_elevated() { "yes" } else { "no" },
+        checked = if state.config.elevated_opt_in { " checked" } else { "" }
+    );
+    let pending_cards: String = state
+        .pending
+        .iter()
+        .filter(|p| p.decision.is_none())
+        .map(|p| {
+            let preview_html = p
+                .preview
+                .as_ref()
+                .map(|preview| {
+                    format!("<pre class=\"block\">{}</pre>", escape_html(preview))
+                })
+                .unwrap_or_default();
+            format!(
+                "<section class=\"panel approval\"><h2>{} Approval needed: {}</h2>\
+                 <code class=\"block\">{}</code>{preview_html}\
+                 <div class=\"row\">\
+                 <form method=\"post\" action=\"/dashboard/approve\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 <button type=\"submit\" class=\"primary\" name=\"decision\" value=\"once\">{} Approve once</button>\
+                 <button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session: {}</button>\
+                 <button type=\"submit\" class=\"danger\" name=\"decision\" value=\"reject\">Reject</button>\
+                 </form></div></section>",
+                icon("shield"),
+                escape_html(&p.tool),
+                escape_html(&p.summary),
+                p.id,
+                icon("check"),
+                escape_html(&p.pattern)
+            )
+        })
+        .collect();
+    let autostart_html = if !state.config.autostart_asked {
+        format!(
+            "<p>Start muse-pc-use with Windows? Autostart launches the \
+             watchdog, which starts the agent.</p><div class=\"row\">\
+             <form method=\"post\" action=\"/dashboard/autostart\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"1\">Enable autostart</button>\
+             <button type=\"submit\" name=\"enabled\" value=\"0\">No thanks</button></form></div>"
+        )
+    } else {
+        let enabled = autostart_enabled();
+        format!(
+            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin; \
+             it launches the watchdog, which starts the agent).</p>\
+             <div class=\"row\"><form method=\"post\" action=\"/dashboard/autostart\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div>",
+            if enabled { "on" } else { "off" },
+            if enabled { "0" } else { "1" },
+            if enabled { "Turn off" } else { "Turn on" }
+        )
+    };
+    let allowlist_items: String = state
+        .config
+        .allowlist
+        .iter()
+        .map(|folder| {
+            format!(
+                "<li><code>{}</code>\
+                 <form method=\"post\" action=\"/dashboard/allowlist-remove\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"folder\" value=\"{}\">\
+                 <button type=\"submit\" class=\"small\">remove</button></form></li>",
+                escape_html(folder),
+                escape_html(folder)
+            )
+        })
+        .collect();
+    let allowlist_html = format!(
+        "<ul class=\"folders\">{allowlist_items}</ul>\
+         <form method=\"post\" action=\"/dashboard/allowlist-add\" class=\"add-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"text\" name=\"folder\" placeholder=\"C:\\Users\\you\\projects\" \
+         aria-label=\"Folder to allow\">\
+         <button type=\"submit\">Add folder</button></form>"
+    );
+    let approval_rules_text: String = state
+        .config
+        .approval_rules
+        .iter()
+        .map(|r| format!("{} {} {}", r.decision, r.tool, r.pattern))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let approval_rules_html = format!(
+        "<form method=\"post\" action=\"/dashboard/approval-rules\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <textarea name=\"rules\" rows=\"4\" style=\"width:100%\" \
+         placeholder=\"allow run_command git *\" aria-label=\"Approval rules\">{}</textarea>\
+         <div class=\"row\"><button type=\"submit\">Save rules</button></div></form>\
+         <p class=\"muted\">One per line: allow or deny, tool, glob pattern over \
+         the command or path. Deny wins. Example: deny write_file C:\\Users\\you\\docs\\*</p>",
+        escape_html(&approval_rules_text)
+    );
+    let tailscale_html = connection_checklist_html(state);
+    // Self-host relay fields. The token is write-only here: the
+    // saved value is never rendered back into the page.
+    let relay_html = format!(
+        "<details class=\"experimental\"><summary>Self-host relay (optional, your server)</summary>\
+         <p class=\"muted\">The agent dials out to your relay, no inbound port. \
+         Relay token is separate from the pairing key and is never shown after saving.\
+         {}</p>\
+         <form method=\"post\" action=\"/dashboard/relay\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"add-row\"><input name=\"relay_url\" placeholder=\"https://relay.example.com\" value=\"{}\" aria-label=\"Relay URL\"></div>\
+         <div class=\"add-row\"><input name=\"relay_id\" placeholder=\"agent id, e.g. pc1\" value=\"{}\" aria-label=\"Relay agent id\"></div>\
+         <div class=\"add-row\"><input type=\"password\" name=\"relay_token\" placeholder=\"{}\" aria-label=\"Relay token\" autocomplete=\"off\">\
+         <button type=\"submit\">Save relay</button></div></form></details>",
+        if state.config.relay_url.is_empty() { "" } else { " Relay configured." },
+        escape_html(&state.config.relay_url),
+        escape_html(&state.config.relay_id),
+        if state.config.relay_token.is_empty() { "relay token" } else { "token saved, blank keeps it" },
+    );
+    let tunnel_html = {
+        let url_part = match &state.tunnel_url {
+            Some(url) => format!(
+                "<div class=\"code-row\"><code id=\"tunnel-url\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('tunnel-url',this)\">{} Copy URL</button></div>",
+                escape_html(url),
+                icon("copy")
+            ),
+            None => String::new(),
+        };
+        let enabled = state.config.tunnel_enabled;
+        format!(
+            "<details class=\"experimental\" id=\"tunnel-details\">\
+             <summary id=\"tunnel-summary\">Experimental: Cloudflare Quick Tunnel ({})</summary>\
+             <div id=\"tunnel-body\">\
+             <p class=\"muted\">Off by default. Verified 2026-12-15: Cloudflare blocks \
+             Muse cloud requests to quick tunnels with 403, so Muse cannot reach \
+             the agent this way. Kept for other clients. It exposes only the /v1/ \
+             API, never this dashboard, and the URL changes on every restart.</p>\
+             {url_part}<div class=\"row\">\
+             <form method=\"post\" action=\"/dashboard/tunnel\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div></div></details>",
+            escape_html(&state.tunnel_status),
+            if enabled { "0" } else { "1" },
+            if enabled { "Turn tunnel off" } else { "Turn tunnel on" }
+        )
+    };
+    let watchdog_html = {
+        let status = watchdog::read_status(&state.agent_dir);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = match status.last_restart {
+            Some(unix) => format!("last restart at unix time {unix}"),
+            None => "no restarts yet".to_string(),
+        };
+        format!(
+            "<p>Watchdog is <strong>{}</strong>{}. It polls this dashboard \
+             every {} seconds and restarts the agent if it dies or hangs, \
+             {} restarts so far, {last}. Log: <code>watchdog.log</code> in \
+             the agent folder.</p>\
+             <div class=\"row\"><form method=\"post\" action=\"/dashboard/stop\" \
+             onsubmit=\"return confirm('Stop the agent and the watchdog? Muse loses access until you start the agent again.')\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"danger\">{} Stop agent and watchdog</button></form></div>",
+            if status.running(now) { "running" } else { "not running" },
+            if status.running(now) {
+                format!(" (pid {})", status.pid)
+            } else {
+                String::new()
+            },
+            watchdog::POLL_SECS,
+            status.restart_count,
+            icon("power")
+        )
+    };
+    let rotate_html = format!(
+        "<p class=\"muted\">Existing config: the current key cannot be \
+         shown again, only its hash is on disk. If you lost it, rotate \
+         here when you are ready to paste the new key into a fresh \
+         connector card: the old key stops working immediately, the \
+         new one is shown once here, and access returns as soon as \
+         the new key is saved in the card. Nothing else is reset.</p>\
+         <div class=\"row\"><form method=\"post\" action=\"/dashboard/rotate-key\" \
+         onsubmit=\"return confirm('Rotate the pairing key? The old key stops working now.')\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\" class=\"danger\">{} Rotate pairing key</button></form></div>",
+        icon("refresh")
+    );
+    let update_button = if state.update_available.is_some() {
+        format!(
+            "<form method=\"post\" action=\"/dashboard/update\" \
+             onsubmit=\"return confirm('Update the agent now? It restarts, Turbo resets to Approve and the terminal session ends.')\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"primary\">{} Update now</button></form>",
+            icon("download")
+        )
+    } else {
+        String::new()
+    };
+    let update_html = format!(
+        "<section class=\"panel\"><h2>{} Agent update</h2>\
+         <p>Current version <strong>{VERSION}</strong>. {}</p>\
+         <p class=\"muted\">From GitHub releases, SHA-256 verified, nothing \
+         installs by itself. Updating restarts the agent and ends the \
+         terminal session; a failed update restores the old agent.</p>\
+         <div class=\"row\"><form method=\"post\" action=\"/dashboard/update-check\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button type=\"submit\">{} Check for updates</button></form>{update_button}</div></section>",
+        icon("download"),
+        escape_html(&state.update_status),
+        icon("refresh")
+    );
+    let log_lines: String = if state.recent_log.is_empty() {
+        "<div class=\"muted\">No actions yet this run.</div>".to_string()
+    } else {
+        state
+            .recent_log
+            .iter()
+            .rev()
+            .map(|line| format!("<div>{}</div>", escape_html(line)))
+            .collect()
+    };
+    let resources_line =
+        resources::dashboard_line(&resources::snapshot(state.started_at.elapsed().as_secs()));
+    let terminal_body = terminal_html(state);
+    let terminal_running =
+        state.terminal.lock().unwrap().any_running() || state.term_session.is_running();
+    let terminal_html_section = format!(
+        "<section class=\"panel term-panel\">         <div class=\"term-title-row\"><h2>{} Terminal</h2>         <span class=\"term-live{live_class}\" id=\"term-live\">         <span class=\"term-dot\"></span>{live_text}</span>         <form method=\"post\" action=\"/dashboard/terminal-clear\"          onsubmit=\"return clearTerminal(event,this)\">         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">         <button type=\"submit\" class=\"small\">{} Clear</button></form></div>         <div class=\"term\" id=\"terminal\">{terminal_body}</div></section>",
+        icon("terminal"),
+        icon("trash"),
+        live_class = if terminal_running { " on" } else { "" },
+        live_text = if terminal_running { "live" } else { "idle" },
+    );
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>muse-pc-use dashboard</title>\
+         <style>{DASHBOARD_CSS}</style></head><body>\
+         <header class=\"top\">\
+         <div class=\"brand\">{}<div><h1>muse-pc-use</h1>\
+         <p class=\"sub\" id=\"agent-sub\">Agent {VERSION} on 127.0.0.1:{} &middot; screen watch {}</p>\
+         <p class=\"sub\" id=\"resources-line\">{resources_line}</p></div></div>\
+         <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
+         <main>\
+         <div id=\"pending-approvals\">{pending_cards}</div>{pairing}\
+         <div class=\"grid\"><div class=\"stack\">\
+         <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
+         <div class=\"segmented\">{mode_buttons}</div>\
+         <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}{elevated_html}\
+         <details class=\"fine\"><summary>How modes work</summary><p>Observe is \
+         read only. Approve asks before every mutating call. Auto runs \
+         inside the allowlist, deletes and dangerous shell commands still \
+         ask. Turbo is bypass permissions: it never asks and the allowlist \
+         does not confine it, the whole disk is reachable. Sensitive paths \
+         (.ssh, .gnupg, AppData, credential and key files, the agent \
+         config) stay denied in every mode, Turbo included. The mode \
+         changes only here or in config.json, never through the API.</p></details>\
+         <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}</section>\
+         <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
+         <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
+         Turbo included: .ssh, .gnupg, AppData, credential and key files, \
+         the agent config.</p></section></div>\
+         <div class=\"stack\">\
+         <section class=\"panel\" id=\"conn-panel\"><h2>{} Connection</h2>\
+         <div id=\"tailscale-status\">{tailscale_html}</div>{relay_html}{tunnel_html}</section>\
+         <section class=\"panel\" id=\"pair-panel\"><h2>{} Pairing key</h2>{rotate_html}\
+         <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}\
+         <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section></div></div>\
+         {terminal_html_section}\
+         <div class=\"grid\">{update_html}\
+         <section class=\"panel\"><h2>{} Recent actions</h2>\
+         <div class=\"log\" id=\"recent-log\">{log_lines}</div></section></div>\
+         </main>\
+         <script>{DASHBOARD_JS}</script></body></html>",
+        icon("monitor"),
+        state.port,
+        if state.watch_active() { "on" } else { "off" },
+        icon("shield"),
+        icon("folder"),
+        icon("plug"),
+        icon("key"),
+        icon("power"),
+        icon("activity"),
+        icon("activity")
+    )
+}
+
+/// Dashboard polling. Dynamic fragments are fetched and swapped in place
+/// instead of reloading the page: a full reload closed open details
+/// sections, wiped typed form input and could hide a freshly rotated
+/// pairing key. Only changed fragments are swapped, and never the
+/// pairing panel, the allowlist form or the details element itself, so
+/// open sections, typed text and the shown-once key survive every cycle.
+/// A fragment holding the focused element is left alone until blur.
+pub(crate) const DASHBOARD_JS: &str = r#"
+function copyText(id, btn) {
+  var t = document.getElementById(id).textContent;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(t).then(function () {
+      var old = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = old; }, 1200);
+    });
+  }
+}
+function swapFragment(id, doc) {
+  var cur = document.getElementById(id);
+  var nxt = doc.getElementById(id);
+  if (!cur || !nxt) { return; }
+  if (cur.contains(document.activeElement)) { return; }
+  if (cur.innerHTML !== nxt.innerHTML) {
+    var open = [];
+    cur.querySelectorAll('details').forEach(function (d, i) { if (d.open) { open.push(i); } });
+    cur.innerHTML = nxt.innerHTML;
+    cur.querySelectorAll('details').forEach(function (d, i) { if (open.indexOf(i) >= 0) { d.open = true; } });
+  }
+}
+function syncText(id, doc) {
+  var cur = document.getElementById(id);
+  var nxt = doc.getElementById(id);
+  if (cur && nxt && cur.textContent !== nxt.textContent) {
+    cur.textContent = nxt.textContent;
+  }
+}
+function swapTerminal(doc) {
+  var cur = document.getElementById('terminal');
+  var nxt = doc.getElementById('terminal');
+  if (!cur || !nxt || cur.innerHTML === nxt.innerHTML) { return; }
+  // Never yank a text selection the user is making in the scrollback.
+  var sel = window.getSelection();
+  if (sel && !sel.isCollapsed && cur.contains(sel.anchorNode)) { return; }
+  // Auto-scroll only when already at the bottom; scrolled up means
+  // reading history, keep the exact position.
+  var atBottom = cur.scrollHeight - cur.scrollTop - cur.clientHeight < 48;
+  var top = cur.scrollTop;
+  cur.innerHTML = nxt.innerHTML;
+  cur.scrollTop = atBottom ? cur.scrollHeight : top;
+  var live = document.getElementById('term-live');
+  var nextLive = doc.getElementById('term-live');
+  if (live && nextLive) {
+    live.className = nextLive.className;
+    live.innerHTML = nextLive.innerHTML;
+  }
+}
+function clearTerminal(event, form) {
+  event.preventDefault();
+  var csrf = form.querySelector('input[name=csrf]').value;
+  fetch('/dashboard/terminal-clear', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'csrf=' + encodeURIComponent(csrf)
+  }).then(function () { refreshDashboard(); }).catch(function () {});
+  return false;
+}
+function refreshDashboard() {
+  if (document.hidden) { scheduleRefresh(); return; }
+  fetch(window.location.pathname, { cache: 'no-store', credentials: 'same-origin' })
+    .then(function (r) { return r.ok ? r.text() : null; })
+    .then(function (html) {
+      if (!html) { return; }
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      swapFragment('agent-sub', doc);
+      syncText('resources-line', doc);
+      var pill = document.getElementById('mode-pill');
+      var nextPill = doc.getElementById('mode-pill');
+      if (pill && nextPill) {
+        if (pill.className !== nextPill.className) { pill.className = nextPill.className; }
+        if (pill.textContent !== nextPill.textContent) { pill.textContent = nextPill.textContent; }
+      }
+      swapFragment('pending-approvals', doc);
+      swapFragment('mode-panel', doc);
+      swapFragment('tailscale-status', doc);
+      syncText('tunnel-summary', doc);
+      swapFragment('tunnel-body', doc);
+      swapFragment('recent-log', doc);
+      swapTerminal(doc);
+    })
+    .catch(function () {})
+    .then(scheduleRefresh);
+}
+function scheduleRefresh() {
+  // One second while a command runs so the Terminal feels live,
+  // three seconds otherwise.
+  var running = document.querySelector('.term-pill.running');
+  setTimeout(refreshDashboard, running ? 1000 : 3000);
+}
+scheduleRefresh();
+"#;
+
+pub(crate) const DASHBOARD_CSS: &str = r#"
+:root{color-scheme:light dark;
+--bg:#f4f4f5;--panel:#ffffff;--ink:#18181b;--muted:#52525b;--line:#d4d4d8;
+--code:#f4f4f5;--accent:#0f766e;--accent-ink:#ffffff;--danger:#b91c1c;
+--amber-bg:#fffbeb;--amber-line:#d97706;--turbo:#b45309;--turbo-bg:#fef3c7;
+--radius:10px}
+@media (prefers-color-scheme:dark){:root{
+--bg:#101012;--panel:#1a1a1e;--ink:#f4f4f5;--muted:#a1a1aa;--line:#2e2e35;
+--code:#101012;--accent:#2dd4bf;--accent-ink:#04211d;--danger:#f87171;
+--amber-bg:#29200d;--amber-line:#d97706;--turbo:#fbbf24;--turbo-bg:#2b2108}}
+*{box-sizing:border-box}
+body{font-family:system-ui,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);
+margin:0;padding:20px 16px 40px;font-size:15px;line-height:1.45}
+::selection{background:var(--accent);color:var(--accent-ink)}
+.top{max-width:1040px;margin:0 auto 16px;display:flex;align-items:center;
+justify-content:space-between;gap:16px}
+.brand{display:flex;align-items:center;gap:12px}
+.ic{width:16px;height:16px;flex:none;vertical-align:-3px}
+.brand .ic{width:28px;height:28px;color:var(--accent)}
+h1{font-size:20px;margin:0;letter-spacing:-.01em}
+.sub{margin:2px 0 0;color:var(--muted);font-size:13px}
+main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+#pending-approvals{display:flex;flex-direction:column;gap:14px}
+#pending-approvals:empty{display:none}
+.grid{display:grid;grid-template-columns:1.08fr .92fr;gap:12px;align-items:start}
+.stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+@media (max-width:720px){.grid{display:flex;flex-direction:column}
+.stack{display:contents}
+#mode-panel{order:1}#conn-panel{order:2}#allow-panel{order:3}#pair-panel{order:4}}
+.panel{background:var(--panel);border:1px solid var(--line);
+border-radius:var(--radius);padding:14px 16px}
+.panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.panel h2 .ic{width:17px;height:17px;color:var(--accent)}
+.sub-h{margin-top:18px}
+.panel p{margin:8px 0}
+.muted{color:var(--muted);font-size:13px}
+.approval,.alert{background:var(--amber-bg);border-color:var(--amber-line)}
+.mode-pill{font-weight:650;font-size:13px;padding:5px 12px;border-radius:999px;
+border:1px solid var(--line);background:var(--panel);white-space:nowrap}
+.mode-pill.m-observe{color:var(--muted)}
+.mode-pill.m-approve{color:var(--accent);border-color:var(--accent)}
+.mode-pill.m-auto{color:#2563eb;border-color:#2563eb}
+.mode-pill.m-turbo{color:var(--turbo);background:var(--turbo-bg);border-color:var(--amber-line)}
+.segmented{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
+.segmented form{display:contents}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+form{display:inline}
+button{font:inherit;font-size:14px;min-height:40px;padding:8px 14px;cursor:pointer;
+border-radius:var(--radius);border:1px solid var(--line);
+background:var(--panel);color:var(--ink);
+display:inline-flex;align-items:center;gap:7px;justify-content:center}
+button .ic{width:15px;height:15px}
+button:hover{border-color:var(--muted)}
+button:active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,summary:focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+button.active{font-weight:650;border-color:var(--accent);color:var(--accent);
+box-shadow:inset 0 0 0 1px var(--accent)}
+button.active.m-turbo{border-color:var(--amber-line);color:var(--turbo);
+background:var(--turbo-bg);box-shadow:inset 0 0 0 1px var(--amber-line)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);
+font-weight:600}
+button.danger{color:var(--danger)}
+button.danger:hover{border-color:var(--danger)}
+button.small{min-height:30px;padding:3px 10px;font-size:13px}
+.turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
+.turbo-note .ic{width:16px;height:16px;flex:none}
+.persist-row{display:block;margin-top:8px;border:1px solid var(--amber-line);border-radius:10px;padding:8px 10px}
+.persist-row .muted{margin:4px 0 0 26px}
+.fine{margin-top:6px}
+.persist-row .fine{margin-left:26px}
+.fine summary{cursor:pointer;font-size:12.5px;color:var(--muted);min-height:22px}
+.fine p{font-size:12.5px;color:var(--muted);margin:4px 0 2px}
+.persist-label{display:flex;gap:8px;align-items:flex-start;font-weight:600;font-size:14px;cursor:pointer}
+.persist-label input{width:18px;height:18px;margin-top:1px;accent-color:var(--turbo);flex:none}
+.ok-line{color:var(--accent);font-weight:600;display:flex;gap:8px;align-items:center}
+.ok-line .ic{width:16px;height:16px}
+code{font-family:ui-monospace,Consolas,monospace;font-size:13px}
+code.block{display:block;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);padding:10px 12px;word-break:break-all;margin:8px 0}
+.code-row{display:flex;gap:8px;align-items:stretch;margin:8px 0}
+.code-row code{flex:1;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);padding:10px 12px;word-break:break-all}
+.steps{list-style:none;margin:8px 0;padding:0}
+.steps li{position:relative;margin:8px 0;padding-left:26px}
+.steps li>.ic{position:absolute;left:0;top:3px;width:17px;height:17px;color:var(--accent)}
+.experimental{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+.experimental summary{cursor:pointer;font-size:13.5px;color:var(--muted);min-height:28px}
+.folders{list-style:none;margin:0 0 10px;padding:0}
+.folders li{display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:6px 0;border-bottom:1px solid var(--line)}
+.folders li:last-child{border-bottom:0}
+.add-row{display:flex;gap:8px}
+.add-row input{flex:1;min-width:0;font:inherit;font-size:14px;min-height:40px;
+padding:8px 12px;border-radius:var(--radius);border:1px solid var(--line);
+background:var(--panel);color:var(--ink)}
+.log{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;
+white-space:pre-wrap;word-break:break-word;max-height:190px;overflow:auto;
+scrollbar-width:thin}
+.log div{padding:2px 0;border-bottom:1px solid var(--line)}
+.log div:last-child{border-bottom:0}
+.term-panel{padding-bottom:14px}
+.term-title-row{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.term-title-row h2{margin:0}
+.term-title-row form{margin-left:auto}
+.term-live{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;
+color:var(--muted);font-weight:600}
+.term-dot{width:8px;height:8px;border-radius:50%;background:var(--line)}
+.term-live.on{color:var(--accent)}
+.term-live.on .term-dot{background:var(--accent);animation:term-pulse 1.2s ease-in-out infinite}
+@keyframes term-pulse{50%{opacity:.35}}
+.term{background:#0c0e12;border:1px solid #23262e;border-radius:var(--radius);
+padding:12px 16px;max-height:360px;overflow:auto;scrollbar-width:thin;
+scrollbar-color:#3a3f4b transparent;
+font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-size:13px;
+line-height:1.55;color:#d6d9e0}
+.term::-webkit-scrollbar{width:10px}
+.term::-webkit-scrollbar-thumb{background:#2c303a;border-radius:5px}
+.term-empty{color:#8b919e}
+.term-prompt-sign{color:#2dd4bf;font-weight:650}
+.term-session{padding:10px 0;border-bottom:1px solid #1c1f27}
+.term-session:first-child{padding-top:2px}
+.term-session:last-child{border-bottom:0;padding-bottom:2px}
+.term-head{display:flex;align-items:flex-start;gap:10px}
+.term-prompt{flex:1;min-width:0;word-break:break-word}
+.term-ps{color:#2dd4bf;font-weight:700}
+.term-cwd{color:#7dd3fc}
+.term-gt{color:#5b6270}
+.term-cmd{color:#f4f4f5;font-weight:600}
+.term-meta{display:inline-flex;align-items:center;gap:8px;flex:none}
+.term-pill{font-size:11.5px;font-weight:650;padding:2px 9px;border-radius:999px;
+border:1px solid #2c303a;color:#a1a8b5;white-space:nowrap}
+.term-pill.running{color:#2dd4bf;border-color:#134e4a}
+.term-pill.ok{color:#4ade80;border-color:#14532d}
+.term-pill.fail{color:#f87171;border-color:#5b2121}
+.term-pill.timeout{color:#fbbf24;border-color:#57430a}
+.term-dur{color:#5b6270;font-size:12px;white-space:nowrap}
+.term-copy{min-height:26px;width:26px;padding:0;border-radius:7px;
+background:transparent;border-color:transparent;color:#5b6270}
+.term-copy:hover{color:#d6d9e0;border-color:#2c303a}
+.term-copy .ic{width:13px;height:13px}
+.term-out{white-space:pre-wrap;word-break:break-word;margin-top:4px}
+.term-out:empty{display:none}
+.term-err{color:#fca5a5}
+.term-note{color:#fbbf24;font-size:12px;margin-top:4px}
+.term-cursor{display:inline-block;width:8px;height:15px;vertical-align:-2px;
+background:#2dd4bf;animation:term-pulse 1s steps(2) infinite}
+@media (max-width:720px){.term{max-height:300px;font-size:12.5px;padding:12px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
+button:active{transform:none}}
+"#;
+
+pub(crate) fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+

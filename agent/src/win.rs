@@ -681,6 +681,9 @@ pub fn tray_tooltip(mode: &str, elevated: bool) -> String {
 
 struct TrayCallbacks {
     mode: Box<dyn Fn() -> String + Send>,
+    pending: Box<dyn Fn() -> Option<(u64, String)> + Send>,
+    last_balloon: std::cell::Cell<u64>,
+    blink: std::cell::Cell<bool>,
     kill: Box<dyn Fn() + Send>,
     quit: Box<dyn Fn() + Send>,
     port: u16,
@@ -748,6 +751,33 @@ fn make_dot_icon(mode: &str) -> windows::Win32::UI::WindowsAndMessaging::HICON {
     }
 }
 
+/// Balloon for a pending approval: tool name only, never the
+/// command, path or summary. Click opens the dashboard.
+fn tray_balloon(hwnd: HWND, tool: &str) {
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NIIF_INFO,
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let title = format!("muse-pc-use: approval needed ({tool})");
+    for (i, unit) in title.encode_utf16().take(63).enumerate() {
+        data.szInfoTitle[i] = unit;
+    }
+    let text = "Click to open the dashboard and approve or reject.";
+    for (i, unit) in text.encode_utf16().take(255).enumerate() {
+        data.szInfo[i] = unit;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
 fn tray_notify(hwnd: HWND, message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, mode: &str) {
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW,
@@ -797,7 +827,21 @@ extern "system" fn tray_wndproc(
         let cb = &*ptr;
         match msg {
             WM_TIMER => {
-                tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
+                match (cb.pending)() {
+                    Some((id, tool)) => {
+                        if cb.last_balloon.get() != id {
+                            cb.last_balloon.set(id);
+                            tray_balloon(hwnd, &tool);
+                        }
+                        cb.blink.set(!cb.blink.get());
+                        let mode = if cb.blink.get() { "turbo" } else { "approve" };
+                        tray_notify(hwnd, NIM_MODIFY, mode);
+                    }
+                    None => {
+                        cb.last_balloon.set(0);
+                        tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
+                    }
+                }
                 LRESULT(0)
             }
             TRAY_MSG => {
@@ -846,7 +890,10 @@ extern "system" fn tray_wndproc(
                         None,
                     );
                     let _ = DestroyMenu(menu);
-                } else if event == WM_LBUTTONDBLCLK {
+                } else if event == WM_LBUTTONDBLCLK
+                    || event == 0x0405
+                    || event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+                {
                     open_dashboard(cb.port);
                 }
                 LRESULT(0)
@@ -901,6 +948,7 @@ pub fn open_dashboard(port: u16) {
 pub fn spawn_tray(
     port: u16,
     mode: impl Fn() -> String + Send + 'static,
+    pending: impl Fn() -> Option<(u64, String)> + Send + 'static,
     kill: impl Fn() + Send + 'static,
     quit: impl Fn() + Send + 'static,
 ) {
@@ -942,13 +990,16 @@ pub fn spawn_tray(
         };
         let callbacks = Box::into_raw(Box::new(TrayCallbacks {
             mode: Box::new(mode),
+            pending: Box::new(pending),
+            last_balloon: std::cell::Cell::new(0),
+            blink: std::cell::Cell::new(false),
             kill: Box::new(kill),
             quit: Box::new(quit),
             port,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, callbacks as isize);
         tray_notify(hwnd, NIM_ADD, &((*callbacks).mode)());
-        let _ = SetTimer(Some(hwnd), TRAY_TIMER, 2000, None);
+        let _ = SetTimer(Some(hwnd), TRAY_TIMER, 700, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
