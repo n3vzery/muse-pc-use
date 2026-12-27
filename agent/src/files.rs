@@ -7,7 +7,6 @@
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const READ_CAP_BYTES: usize = 1024 * 1024;
@@ -1111,19 +1110,15 @@ fn history_detail(tool: &str, rest: &str) -> String {
     };
     let (prefix, after) = rest.split_at(cmd_pos + 4);
     let parts: Vec<&str> = after.split_whitespace().collect();
-    let already_redacted = parts.len() >= 3
-        && parts[1].starts_with("chars=")
-        && parts[2].starts_with("sha256=");
+    let already_redacted =
+        parts.len() >= 3 && parts[1].starts_with("chars=") && parts[2].starts_with("sha256=");
     if already_redacted {
         return rest.to_string();
     }
     // The trailing result word is not part of the command.
     let command = match after.rsplit_once(' ') {
         Some((head, last))
-            if matches!(
-                last,
-                "ok" | "error" | "approved" | "rejected" | "timeout"
-            ) =>
+            if matches!(last, "ok" | "error" | "approved" | "rejected" | "timeout") =>
         {
             head
         }
@@ -1422,35 +1417,23 @@ pub fn run_command_full(
     sink: Option<OutputSink>,
     output_offset: usize,
     output_length: Option<usize>,
+    sandbox_policy: &crate::sandbox::SandboxPolicy,
 ) -> Result<(serde_json::Value, Vec<u8>, Vec<u8>), String> {
     let timeout = Duration::from_secs(timeout_secs.clamp(1, COMMAND_TIMEOUT_CAP_SECS));
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new(shell_program());
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
-    let mut child = cmd
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    // Sandbox spawn: job containment and clean env in
+    // Approve/Auto, write-restricted token at level2, plain
+    // spawn only when the policy is Off (Turbo). A sandbox
+    // failure is an error, never a silent unsandboxed retry.
+    let spec = crate::sandbox::shell_spec(shell_program(), command, cwd);
+    let mut child = crate::sandbox::spawn_sandboxed(sandbox_policy.clone(), &spec)
         .map_err(|e| format!("spawn failed: {e}"))?;
+    let sandbox_summary = child.report().summary();
 
     let out_thread = child
-        .stdout
-        .take()
+        .take_stdout()
         .map(|pipe| read_capped(pipe, false, sink.clone()));
     let err_thread = child
-        .stderr
-        .take()
+        .take_stderr()
         .map(|pipe| read_capped(pipe, true, sink));
     let start = Instant::now();
     let mut timed_out = false;
@@ -1490,6 +1473,7 @@ pub fn run_command_full(
         "stderr_truncated": stderr_total > page_end as u64,
         "stdout_total_bytes": stdout_total,
         "stderr_total_bytes": stderr_total,
+        "sandbox": sandbox_summary,
         "output_offset": output_offset,
         "next_output_offset": if more_retained { Some(page_end) } else { None },
     });

@@ -28,9 +28,11 @@ Setup is two phases, in this order:
    the "For reviewing agents" section below. Run the grep checks
    there and compare with the expected results. Report what you
    found, including the real risks, before anything is installed:
-   the exe is unsigned (SmartScreen warns), shell commands run
-   as the owner and are not sandboxed (there is no shipped
-   sandbox; hard deny binds the file tools, not PowerShell), and
+   the exe is unsigned (SmartScreen warns), shell in Approve and
+   Auto runs in a level 1 job sandbox with clean env (level 2
+   write-restricted token is opt-in) but reads and network are
+   not blocked, so hard deny binds the file tools, not
+   PowerShell reads, and
    whoever holds the pairing key plus tailnet access can drive
    the PC within the chosen mode.
 2. **Install only after the audit.** If the audit matches the
@@ -517,18 +519,18 @@ shows only the character count, never the sent text.
   self-heal within about a minute. If it does not, the user
   relaunches the agent once and Muse reads `watchdog.log` first.
 
-## Tool list (52 tools, checked against the registry)
+## Tool list (56 tools, checked against the registry)
 
 Read: health, screenshot, list_windows, list_monitors, ui_tree,
 find_element,
 clipboard_get, list_dir, read_file, stat, search_files, grep_files,
 command_output, update_check, term_read, term_status, job_status,
-job_list, job_output, list_processes, watch_poll, checkpoint_list, glob_files, history, wait_for_visual_change. Mutating: click, move_mouse,
+job_list, job_output, list_processes, watch_poll, checkpoint_list, glob_files, history, wait_for_visual_change, plan_status. Mutating: click, move_mouse,
 scroll, type_text, key, click_element, type_element, batch,
-clipboard_set, write_file, edit_file, batch_edit, create_dir, delete_file, undo_last, undo_to,
+clipboard_set, write_file, edit_file, batch_edit, apply_patch, plan_submit, plan_revoke, create_dir, delete_file, undo_last, undo_to,
 run_command, self_update, term_start, term_send, term_interrupt,
 term_stop, job_start, job_cancel, kill_process, watch_start,
-watch_stop. REST and MCP expose the same 52; a tool being listed
+watch_stop. REST and MCP expose the same 56; a tool being listed
 does not mean the current mode allows it.
 
 ## v0.8.0 notes: WGC capture
@@ -628,3 +630,20 @@ does not mean the current mode allows it.
   the journal stage that failed, not a guess.
 - No sandbox ships in v0.13: shell still runs as the owner.
   Do not describe Auto or Approve shell as sandboxed.
+
+## v0.14.0 notes: sandbox, apply_patch, hooks, plan approval
+
+- Shell sandbox in Approve and Auto: level 1 default (job object
+  containment, kill on close, process cap, clean env) on
+  run_command, jobs and terminal; level 2 dashboard opt-in adds
+  a write-restricted token. Reads and network are not blocked at
+  either level. Turbo is unchanged bypass. Health reports
+  sandbox_level. A sandbox failure refuses the call.
+- apply_patch: Begin Patch DSL, one card, all-or-nothing,
+  checkpointed, rollback on write failure.
+- Hooks: PreToolUse and PostToolUse, configured only in the
+  dashboard, redacted JSON payload on stdin. Never define hooks
+  through the API; there is no such surface by design.
+- Plan approval: plan_submit, one dashboard card, budget and
+  expiry; plan_status and plan_revoke. Deny rules and
+  destructive calls override an approved plan.

@@ -196,6 +196,20 @@ pub fn tool_definitions() -> Vec<Value> {
                 "replace_all": {"type": "boolean"},
             }, "required": ["path", "old", "new"]}},
         }), &["edits"]), false, false),
+        tool("apply_patch", "Apply a multi-file patch in one approved call: *** Begin Patch, *** Add File:, *** Update File: with @@ hunks, *** Delete File:, *** End Patch. All-or-nothing, checkpointed, diff preview on the card, rollback on write failure.", schema(json!({
+            "patch": s("Patch text in the Begin Patch DSL"),
+        }), &["patch"]), false, false),
+        tool("plan_submit", "Submit a plan for one dashboard approval card covering the listed steps (tool, summary, pattern) within a budget and expiry. Deny rules and destructive calls still override. Returns a pending plan id.", schema(json!({
+            "title": s("Plan title"), "steps": {"type": "array", "items": {"type": "object", "properties": {
+                "tool": {"type": "string"}, "summary": {"type": "string"}, "pattern": {"type": "string"},
+                "reusable": {"type": "boolean"}, "max_uses": {"type": "integer"},
+            }, "required": ["tool", "summary", "pattern"]}},
+            "ttl_secs": i("Seconds after approval, default 1800"), "budget": i("Max covered calls"),
+        }), &["title", "steps"]), false, false),
+        tool("plan_status", "List plans with status, budget use and seconds left", schema(json!({}), &[]), true, false),
+        tool("plan_revoke", "Revoke an approved or pending plan by id", schema(json!({
+            "plan_id": i("Plan id from plan_submit"),
+        }), &["plan_id"]), false, false),
         tool("create_dir", "Create a folder", schema(json!({"path": path()}), &["path"]), false, false),
         tool("delete_file", "Delete a file or an empty folder; a checkpoint is taken first, undo_last restores it", schema(json!({"path": path()}), &["path"]), false, true),
         tool("undo_last", "Restore the newest file checkpoint taken before a write, edit or delete; consumes the checkpoint", schema(json!({}), &[]), false, false),
@@ -548,13 +562,17 @@ mod tests {
             "glob_files",
             "history",
             "wait_for_visual_change",
+            "apply_patch",
+            "plan_submit",
+            "plan_status",
+            "plan_revoke",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
         for def in &defs {
             assert_eq!(def["inputSchema"]["type"], "object");
         }
-        assert_eq!(defs.len(), 52, "tool count changed, update docs too");
+        assert_eq!(defs.len(), 56, "tool count changed, update docs too");
     }
 
     #[test]

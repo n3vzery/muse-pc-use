@@ -65,22 +65,26 @@ credential files, key files, the agent config directory) is
 enforced by the file tools in every mode, Turbo included, after
 path canonicalization.
 
-Shell is different. `run_command`, terminal sessions and
-background jobs spawn a real PowerShell running as your user
-(as administrator if you opted into elevated mode). There is no
-OS sandbox around it yet. In Approve mode every command waits
-for your card. In Auto mode a token-based detector routes
-destructive verbs, aliases, .NET file APIs, encoded commands
-and direct references to denied paths to an approval card, but
-a determined command can still construct a path the detector
-does not recognize. In Turbo nothing asks.
+Shell is different. Since v0.14.0 `run_command`, terminal
+sessions and background jobs in Approve and Auto spawn inside
+a sandbox: level 1 (default) is a job object with kill on
+close and a process cap plus a clean, allowlisted environment;
+level 2 (dashboard opt-in) adds a write-restricted token
+(CreateRestrictedToken with WRITE_RESTRICTED), so writes fail
+outside folders that grant modify to the restricted SID
+S-1-5-12. A sandbox spawn failure refuses the call; it never
+retries unsandboxed. Turbo spawns plain, unchanged bypass.
 
-So: Approve is the mode where the boundary is you. Auto is
-convenience with a safety net, not a sandbox. Turbo is full
-trust in the agent. A Windows sandbox for shell in Approve and
-Auto (restricted token plus ACLs, like Codex on Windows) is the
-planned structural fix; until it ships, do not describe Auto as
-confined.
+Honest limits: neither level blocks reads or network, so a
+shell command in Auto can still read what your user can read,
+hard-deny paths included; the detector routing destructive
+verbs, aliases, .NET file APIs, encoded commands and denied
+paths to a card still applies on top. Level 2 gates writes
+only and needs ACL grants on writable folders. So Approve is
+still the mode where the boundary is you, Auto is convenience
+with containment, and the Codex-style level (dedicated users,
+firewall, broker proxy) remains planned for v1.0.0. Do not
+describe Auto as confined.
 
 ## Checkpoints
 

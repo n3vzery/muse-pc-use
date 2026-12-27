@@ -854,6 +854,78 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          the command or path. Deny wins. Example: deny write_file C:\\Users\\you\\docs\\*</p>",
         escape_html(&approval_rules_text)
     );
+    let sandbox_level = if state.config.sandbox_level.is_empty() {
+        "level1"
+    } else {
+        state.config.sandbox_level.as_str()
+    };
+    let sandbox_html = format!(
+        "<form method=\"post\" action=\"/dashboard/sandbox\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"row\"><select name=\"level\" aria-label=\"Sandbox level\">\
+         <option value=\"level1\"{}>Level 1: job containment + clean env</option>\
+         <option value=\"level2\"{}>Level 2: write-restricted token</option>\
+         <option value=\"off\"{}>Off</option></select>\
+         <button type=\"submit\">Save sandbox</button></div></form>\
+         <p class=\"muted\">Applies to shell in Approve and Auto. Turbo stays bypass. \
+         Level 2 blocks writes outside folders where the restricted SID has modify; \
+         reads and network are not blocked.</p>",
+        if sandbox_level == "level1" {
+            " selected"
+        } else {
+            ""
+        },
+        if sandbox_level == "level2" {
+            " selected"
+        } else {
+            ""
+        },
+        if sandbox_level == "off" {
+            " selected"
+        } else {
+            ""
+        },
+    );
+    let hooks_text = serde_json::to_string_pretty(&state.config.hooks)
+        .unwrap_or_else(|_| "{\"hooks\":[]}".to_string());
+    let hooks_html = format!(
+        "<form method=\"post\" action=\"/dashboard/hooks\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <textarea name=\"hooks\" rows=\"5\" style=\"width:100%\" \
+         aria-label=\"Hooks JSON\">{}</textarea>\
+         <div class=\"row\"><button type=\"submit\">Save hooks</button></div></form>\
+         <p class=\"muted\">PreToolUse and PostToolUse, edited only here. Payload on stdin is redacted: tool, summary, mode, outcome.</p>",
+        escape_html(&hooks_text)
+    );
+    let plan_cards: String = {
+        let now = now_unix();
+        let mut cards = String::new();
+        for plan in state.plans.pending(now) {
+            cards.push_str(&format!(
+                "<section class=\"panel approval\"><h2>Plan approval #{}</h2>\
+                 <pre class=\"block approval-text\">{}</pre>\
+                 <form method=\"post\" action=\"/dashboard/plan\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 <div class=\"row\"><button type=\"submit\" name=\"decision\" value=\"approve\">Approve plan</button>\
+                 <button type=\"submit\" name=\"decision\" value=\"reject\">Reject</button></div></form></section>",
+                plan.id, escape_html(&plan.card_text()), plan.id
+            ));
+        }
+        for plan in state.plans.active(now) {
+            cards.push_str(&format!(
+                "<section class=\"panel\"><h2>Active plan #{}: {}</h2>\
+                 <p class=\"muted\">Used {} of {} covered calls, {} seconds left.</p>\
+                 <form method=\"post\" action=\"/dashboard/plan\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 <div class=\"row\"><button type=\"submit\" name=\"decision\" value=\"revoke\">Revoke plan</button></div></form></section>",
+                plan.id, escape_html(&plan.title), plan.used, plan.budget,
+                plan.seconds_left(now).unwrap_or(0), plan.id
+            ));
+        }
+        cards
+    };
     let tailscale_html = connection_checklist_html(state);
     // Self-host relay fields. The token is write-only here: the
     // saved value is never rendered back into the page.
@@ -1017,7 +1089,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <p class=\"sub\" id=\"resources-line\">{resources_line}</p></div></div>\
          <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
          <main>\
-         <div id=\"pending-approvals\">{pending_cards}</div>{degraded_html}{wizard_html}\
+         <div id=\"pending-approvals\">{pending_cards}</div>{plan_cards}{degraded_html}{wizard_html}\
          <div class=\"grid\"><div class=\"stack\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
@@ -1030,7 +1102,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          (.ssh, .gnupg, AppData, credential and key files, the agent \
          config) stay denied in every mode, Turbo included. The mode \
          changes only here or in config.json, never through the API.</p></details>\
-         <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}</section>\
+         <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}<h2 class=\"sub-h\">Shell sandbox</h2>{sandbox_html}<h2 class=\"sub-h\">Hooks</h2>{hooks_html}</section>\
          <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
          <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
          Turbo included: .ssh, .gnupg, AppData, credential and key files, \

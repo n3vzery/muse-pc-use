@@ -21,9 +21,12 @@ switched on through the API. Reviewing the code before installing
 is expected: [MUSE.md](MUSE.md) has a "For reviewing agents"
 section with grep checks for the hard deny, no-telemetry,
 dashboard-local-only, relay and log-redaction claims.
-Real risks, plainly: the exe is unsigned, and shell commands run as
-you without a sandbox, so the hard deny binds the file tools, not
-PowerShell. You hold the kill switch and the uninstaller.
+Real risks, plainly: the exe is unsigned, and shell in Approve and
+Auto runs in a job-object sandbox with a clean environment (level 1,
+default) or a write-restricted token (level 2, opt-in), but reads
+and network are not blocked, so the hard deny still binds the file
+tools, not PowerShell reads. Turbo is bypass. You hold the kill
+switch and the uninstaller.
 
 ![Local dashboard v0.8.0: Observe, Approve, Auto and Turbo modes, persistent Turbo and elevated opt-in checkboxes, Tailscale connection steps, allowlist folders, pairing key rotation, autostart and the live Terminal](docs/assets/dashboard.png)
 
@@ -60,7 +63,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.13.0) and to that
+variable at the top of install.ps1, currently v0.14.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -242,7 +245,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.13.0 (setup wizard and timeline replay; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.14.0 (shell sandbox levels 1-2, apply_patch, hooks, plan approval; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -324,6 +327,22 @@ Prototype v0.13.0 (setup wizard and timeline replay; the installer pin above nam
   allowlist editor, kill switch back to Observe and the recent
   action log. Every call, mode change and approval decision is
   appended to `actions.log`;
+- shell sandbox (v0.14.0): Approve and Auto shell paths
+  (run_command, jobs, terminal) spawn in a job object with kill
+  on close, a process cap and a clean environment (level 1,
+  default), or with a write-restricted token (level 2, dashboard
+  opt-in) that blocks writes outside folders granting modify to
+  the restricted SID. Reads and network stay open at both levels;
+  Turbo is unchanged bypass. A sandbox failure refuses the call,
+  never retries unsandboxed;
+- apply_patch (v0.14.0): multi-file Begin Patch DSL, one card with
+  diff preview, all-or-nothing, checkpointed, rollback on failure;
+- hooks (v0.14.0): PreToolUse and PostToolUse commands configured
+  only in the dashboard, redacted JSON payload on stdin, a blocking
+  pre hook refuses the call;
+- plan approval (v0.14.0): plan_submit lists steps, one dashboard
+  card approves the whole plan within a budget and expiry; deny
+  rules and destructive calls still override;
 - first-run setup wizard and timeline replay (v0.13.0): guided
   first run with an Observe-first trial option, and a local,
   redacted, capped journal of tool calls, approvals, mode
@@ -399,12 +418,12 @@ release of any kind, so full releases need no change there.
 
 What does not work yet:
 
-- no OS sandbox around shell commands. `run_command`, terminal
-  sessions and jobs run as you; Approve mode puts your click in
-  front of each command and Auto routes flagged commands to a
-  card, but neither is a sandbox. A restricted-token sandbox
-  for Approve and Auto is planned (ROADMAP v1.0.0) and is not
-  claimed until it ships.
+- the shell sandbox is partial. Level 1 is containment and
+  environment hygiene, level 2 gates writes only; neither blocks
+  reads or network, and level 2 needs modify granted to the
+  restricted SID (S-1-5-12) on folders the shell must write.
+  The Codex-style level (dedicated users, firewall, broker proxy)
+  is still planned for v1.0.0.
 
 - multi-monitor and 125/150 percent scaling are handled in physical
   pixels with per-monitor DPI reported, but mixed-scaling click

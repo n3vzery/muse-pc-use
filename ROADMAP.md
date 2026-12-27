@@ -472,11 +472,30 @@ through the wizard with 4 physical actions, and after the
 session the owner can replay every call and approval from the
 local timeline, with thumbnails absent unless opted in.
 
+## v0.14.0 Sandbox levels 1-2, apply_patch, hooks, plan approval
+
+- [x] Sandbox level 1 (default in Approve/Auto): job object
+      containment, kill on close, process cap, clean env on all
+      shell paths (run_command, jobs, terminal); failure refuses
+      the call, never retries unsandboxed; Turbo unchanged
+- [x] Sandbox level 2 (dashboard opt-in): write-restricted token,
+      writes gated by restricted SID ACLs; reads and network open
+- [x] apply_patch multi-file transaction with diff preview,
+      checkpoints and rollback
+- [x] PreToolUse/PostToolUse hooks, dashboard-configured only,
+      redacted payload
+- [x] Plan approval: one card for a listed plan, budget and
+      expiry, deny and destructive override
+
+Exit criterion: shell in Approve/Auto never spawns outside the
+job, and a plan-covered session runs without per-call cards
+while a deny rule still hard-blocks.
+
 ## v1.0.0
 
-- [ ] Windows sandbox for shell in Approve and Auto (restricted
-      token plus ACLs); Turbo stays bypass by explicit choice
-- [ ] apply_patch multi-file transaction, hooks
+- [ ] Windows sandbox level 3 for shell in Approve and Auto
+      (dedicated users, firewall, broker proxy); Turbo stays
+      bypass by explicit choice
 - [x] MCP progress notifications and cancellation (v0.11.0, SSE)
 - [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs

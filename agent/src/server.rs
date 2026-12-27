@@ -91,9 +91,7 @@ const FORWARDED_HEADER_ALLOWLIST: &[&str] = &[
     "mcp-protocol-version",
 ];
 
-pub(crate) fn sanitize_forwarded_headers(
-    headers: &[(String, String)],
-) -> Vec<(String, String)> {
+pub(crate) fn sanitize_forwarded_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| {
@@ -138,9 +136,11 @@ pub(crate) struct ApprovalCardData {
 }
 
 /// The approval gate decision for one call, pure for tests.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) enum ApprovalGate {
     Allowed,
+    /// Covered by an approved plan; execute_tool consumes it.
+    AllowedByPlan(plan::PlanMatch),
     NeedsCard,
     /// A deny rule matched. Hard block: no card is offered and
     /// neither an allow rule, a session approval, Auto nor Turbo
@@ -370,13 +370,15 @@ fn session_shell_pattern(subject: &str) -> Option<String> {
     // git reset. git checkout stays session-eligible for branch
     // switches, with pathspec and force forms rejected by
     // session_dangerous_token on every covered call.
-    if first == "git" && matches!(second.to_lowercase().as_str(), "clean" | "restore" | "reset") {
+    if first == "git"
+        && matches!(
+            second.to_lowercase().as_str(),
+            "clean" | "restore" | "reset"
+        )
+    {
         return None;
     }
-    if tokens[..2]
-        .iter()
-        .any(|t| t.contains(['*', '?', '[', ']']))
-    {
+    if tokens[..2].iter().any(|t| t.contains(['*', '?', '[', ']'])) {
         return None;
     }
     if tokens[2..]
@@ -448,8 +450,12 @@ fn gui_session_subject(tool: &str, body: &serde_json::Value) -> String {
     match tool {
         "click" => format!(
             "click x={x} y={y} button={} double={}",
-            body.get("button").and_then(|v| v.as_str()).unwrap_or("left"),
-            body.get("double").and_then(|v| v.as_bool()).unwrap_or(false)
+            body.get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left"),
+            body.get("double")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
         ),
         "scroll" => format!(
             "scroll x={x} y={y} delta_y={} delta_x={}",
@@ -493,10 +499,7 @@ pub(crate) fn encode_session_grant(template: &SessionGrantTemplate, expires_unix
         cwd: template.cwd.clone(),
         expires_unix,
     };
-    format!(
-        "v2:{}",
-        serde_json::to_string(&grant).unwrap_or_default()
-    )
+    format!("v2:{}", serde_json::to_string(&grant).unwrap_or_default())
 }
 
 fn decode_session_grant(encoded: &str) -> Option<SessionGrant> {
@@ -575,6 +578,19 @@ fn deny_equivalents_into(
     let subject = approval_subject(tool, body);
     push(out, tool, subject.clone());
     match tool {
+        "apply_patch" => {
+            for path in subject.split('\n') {
+                for equivalent in [
+                    "apply_patch",
+                    "batch_edit",
+                    "edit_file",
+                    "write_file",
+                    "delete_file",
+                ] {
+                    push(out, equivalent, path.to_string());
+                }
+            }
+        }
         "batch_edit" => {
             if let Some(edits) = body.get("edits").and_then(|v| v.as_array()) {
                 for edit in edits {
@@ -712,6 +728,29 @@ pub(crate) fn approval_gate(
     session_approvals: &[(String, String)],
     now_unix: u64,
 ) -> ApprovalGate {
+    approval_gate_plans(
+        mode,
+        is_read,
+        tool,
+        body,
+        rules,
+        session_approvals,
+        now_unix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approval_gate_plans(
+    mode: &str,
+    is_read: bool,
+    tool: &str,
+    body: &serde_json::Value,
+    rules: &[ApprovalRule],
+    session_approvals: &[(String, String)],
+    now_unix: u64,
+    plans: Option<&plan::PlanBook>,
+) -> ApprovalGate {
     if deny_rule_blocks(tool, body, rules) {
         return ApprovalGate::HardDeny;
     }
@@ -731,11 +770,44 @@ pub(crate) fn approval_gate(
     if allowed {
         return ApprovalGate::Allowed;
     }
-    match mode {
-        "approve" => ApprovalGate::NeedsCard,
-        "auto" if gui_auto_needs_approval(tool, body) => ApprovalGate::NeedsCard,
-        _ => ApprovalGate::Allowed,
+    let needs_card = match mode {
+        "approve" => true,
+        "auto" if gui_auto_needs_approval(tool, body) => true,
+        _ => false,
+    };
+    if needs_card {
+        // Plan last: budget is spent only when a card would
+        // otherwise show. Deny and destructive already returned.
+        if let Some(plans) = plans {
+            if let Some(matched) = plans.peek(tool, &subject, now_unix) {
+                let step_cwd = plans
+                    .get(matched.plan_id)
+                    .and_then(|plan| plan.steps.get(matched.step_index))
+                    .and_then(|step| step.cwd.clone());
+                let cwd_ok = match step_cwd {
+                    None => true,
+                    Some(cwd) => normalize_cwd(&cwd) == normalize_cwd(&call_cwd(tool, body)),
+                };
+                if cwd_ok {
+                    return ApprovalGate::AllowedByPlan(matched);
+                }
+            }
+        }
+        return ApprovalGate::NeedsCard;
     }
+    ApprovalGate::Allowed
+}
+
+/// Sandbox policy for one call: Turbo is Off always, other
+/// modes use the dashboard config level (default level1).
+pub(crate) fn sandbox_policy_for(
+    mode: &str,
+    config_level: &str,
+) -> Result<sandbox::SandboxPolicy, String> {
+    let mut policy =
+        sandbox::SandboxPolicy::for_mode(mode, Some(config_level)).map_err(|e| e.to_string())?;
+    policy.allow_non_windows_env_only = cfg!(not(windows));
+    Ok(policy)
 }
 
 /// Full local card text for one call. The params are shown in
@@ -754,7 +826,11 @@ pub(crate) fn approval_card_data(
     let destructive = is_destructive(tool, body);
     let pattern_display = match &template {
         Some(template) if template.cwd.is_empty() => {
-            format!("{} ({} min)", template.pattern, SESSION_APPROVAL_TTL_SECS / 60)
+            format!(
+                "{} ({} min)",
+                template.pattern,
+                SESSION_APPROVAL_TTL_SECS / 60
+            )
         }
         Some(template) => format!(
             "{} (cwd: {}, {} min)",
@@ -975,15 +1051,23 @@ pub(crate) struct ToolFailure {
 
 fn autostart_state() -> String {
     #[cfg(windows)]
-    { win::autostart_status().state.to_string() }
+    {
+        win::autostart_status().state.to_string()
+    }
     #[cfg(not(windows))]
-    { "unsupported".to_string() }
+    {
+        "unsupported".to_string()
+    }
 }
 fn boot_id_value() -> String {
     #[cfg(windows)]
-    { win::boot_id() }
+    {
+        win::boot_id()
+    }
     #[cfg(not(windows))]
-    { "unknown".to_string() }
+    {
+        "unknown".to_string()
+    }
 }
 pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
     #[cfg(windows)]
@@ -1017,6 +1101,10 @@ pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
         "tunnel_url": state.tunnel_url,
         "resources": resources::snapshot(state.started_at.elapsed().as_secs()),
         "checkpoints": files::checkpoint_count(&state.agent_dir),
+        "sandbox_level": if state.config.sandbox_level.is_empty() { "level1".to_string() } else { state.config.sandbox_level.clone() },
+        "hooks_enabled": state.config.hooks.has_enabled(),
+        "plans_active": state.plans.active(now_unix()).len(),
+        "plans_pending": state.plans.pending(now_unix()).len(),
         "degraded": state.jobs.degraded_reason().is_some(),
         "jobs": {
             "degraded": state.jobs.degraded_reason().is_some(),
@@ -1063,7 +1151,16 @@ fn undo_target_denied(state: &State, tool: &str, body: &serde_json::Value) -> bo
 /// same redacted params_summary strings the log carries;
 /// timeline::record scrubs them again. Best effort only.
 fn tl(state: &State, kind: &str, tool: Option<&str>, summary: &str, result: &str) {
-    timeline::record(&state.agent_dir, kind, tool, summary, result, None, None, None);
+    timeline::record(
+        &state.agent_dir,
+        kind,
+        tool,
+        summary,
+        result,
+        None,
+        None,
+        None,
+    );
 }
 
 /// GUI tools that change what is on screen, for timeline
@@ -1184,7 +1281,7 @@ pub(crate) fn execute_tool_cancellable(
         state
             .session_approvals
             .retain(|(_, grant)| !session_grant_expired(grant, now));
-        let gate = approval_gate(
+        let gate = approval_gate_plans(
             &mode,
             is_read,
             tool,
@@ -1192,16 +1289,24 @@ pub(crate) fn execute_tool_cancellable(
             &state.config.approval_rules,
             &state.session_approvals,
             now,
+            Some(&state.plans),
         );
+        // Plan budget is consumed late, just before run_tool,
+        // after hooks and the mode/deny recheck.
         let undo_target_denied = undo_target_denied(&state, tool, body);
         if gate == ApprovalGate::HardDeny || undo_target_denied {
             state.log(tool, &summary, "denied by approval rule");
-            tl(&state, "tool", Some(tool), &summary, "denied by approval rule");
+            tl(
+                &state,
+                "tool",
+                Some(tool),
+                &summary,
+                "denied by approval rule",
+            );
             return Err(fail(
                 403,
                 "denied_by_rule",
-                "a deny approval rule blocks this call, edit the rule in the dashboard"
-                    .to_string(),
+                "a deny approval rule blocks this call, edit the rule in the dashboard".to_string(),
             ));
         }
         if tool == "health" {
@@ -1221,7 +1326,57 @@ pub(crate) fn execute_tool_cancellable(
                 "Observe mode is read only, switch mode in the dashboard".to_string(),
             ));
         }
+        // Plan tools: submit creates the pending plan whose
+        // dashboard card is the approval, so it never needs a
+        // per-call card itself. Deny rules above still block it,
+        // Observe above still refuses it.
+        if tool == "plan_submit" {
+            let request: plan::PlanRequest = match serde_json::from_value(body.clone()) {
+                Ok(req) => req,
+                Err(e) => return Err(fail(400, "bad_request", format!("plan_submit: {e}"))),
+            };
+            return match state.plans.submit(request, now) {
+                Ok(id) => {
+                    state.log(tool, &summary, &format!("plan #{id} pending"));
+                    tl(
+                        &state,
+                        "approval",
+                        Some(tool),
+                        &summary,
+                        &format!("plan #{id} pending"),
+                    );
+                    Ok(
+                        serde_json::json!({"ok": true, "plan_id": id, "status": "pending", "note": "approve the plan card in the dashboard"}),
+                    )
+                }
+                Err(e) => Err(fail(400, "bad_request", format!("plan_submit: {e:?}"))),
+            };
+        }
+        if tool == "plan_status" {
+            let now2 = now_unix();
+            let plans: Vec<serde_json::Value> = state.plans.plans().iter().map(|plan| {
+                serde_json::json!({
+                    "id": plan.id, "title": plan.title,
+                    "status": format!("{:?}", plan.effective_status(now2)).to_lowercase(),
+                    "budget": plan.budget, "used": plan.used,
+                    "seconds_left": plan.seconds_left(now2),
+                    "steps": plan.steps.iter().map(|s| serde_json::json!({"tool": s.tool, "summary": s.summary, "pattern": s.pattern, "used": s.used})).collect::<Vec<_>>(),
+                })
+            }).collect();
+            return Ok(serde_json::json!({"plans": plans}));
+        }
+        if tool == "plan_revoke" {
+            let id = body.get("plan_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            return match state.plans.revoke(id, now) {
+                Ok(()) => Ok(serde_json::json!({"ok": true, "plan_id": id, "status": "revoked"})),
+                Err(e) => Err(fail(400, "bad_request", format!("plan_revoke: {e:?}"))),
+            };
+        }
         (mode, gate)
+    };
+    let plan_match = match &gate {
+        ApprovalGate::AllowedByPlan(matched) => Some(matched.clone()),
+        _ => None,
     };
     let needs_approval = gate == ApprovalGate::NeedsCard;
     if needs_approval {
@@ -1240,20 +1395,81 @@ pub(crate) fn execute_tool_cancellable(
         // preview, validated now so the user never approves a
         // broken edit.
         let card = approval_card_data(tool, body, &summary, &mode);
-        let diff_preview = if tool == "batch_edit" {
-            let (allowlist, agent_dir) = { let state = state_mutex.lock().unwrap(); (state.config.allowlist.clone(), state.agent_dir.clone()) };
-            let mut edits = Vec::new(); let mut err = None;
+        let diff_preview = if tool == "apply_patch" {
+            let (allowlist, agent_dir) = {
+                let state = state_mutex.lock().unwrap();
+                (state.config.allowlist.clone(), state.agent_dir.clone())
+            };
+            match apply_patch_plan(body, &allowlist, &agent_dir, mode == "turbo") {
+                Ok((plan, _)) => Some(plan.preview),
+                Err(message) => {
+                    let (status, code, text) = tool_error(&message);
+                    {
+                        let mut state = state_mutex.lock().unwrap();
+                        state.log(tool, &summary, "invalid patch");
+                        tl(&state, "tool", Some(tool), &summary, "invalid patch");
+                    }
+                    return Err(fail(status, code, text));
+                }
+            }
+        } else if tool == "batch_edit" {
+            let (allowlist, agent_dir) = {
+                let state = state_mutex.lock().unwrap();
+                (state.config.allowlist.clone(), state.agent_dir.clone())
+            };
+            let mut edits = Vec::new();
+            let mut err = None;
             if let Some(items) = body.get("edits").and_then(|v| v.as_array()) {
                 for item in items {
                     let raw = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
                     match files::check_path(&allowlist, &agent_dir, raw, false, mode == "turbo") {
-                        Ok(path) => edits.push(files::BatchEdit { path, old: item.get("old").and_then(|v| v.as_str()).unwrap_or("").to_string(), new: item.get("new").and_then(|v| v.as_str()).unwrap_or("").to_string(), replace_all: item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false) }),
-                        Err(e) => { err = Some(e); break; }
+                        Ok(path) => edits.push(files::BatchEdit {
+                            path,
+                            old: item
+                                .get("old")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            new: item
+                                .get("new")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            replace_all: item
+                                .get("replace_all")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        }),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
-            match err { Some(e) => { let (status, code, text) = tool_error(&e); { let mut state = state_mutex.lock().unwrap(); state.log(tool, &summary, "invalid batch edit"); tl(&state, "tool", Some(tool), &summary, "invalid batch edit"); } return Err(fail(status, code, text)); }
-                None => match files::batch_edit_preview(&edits) { Ok(preview) => Some(preview), Err(message) => { let (status, code, text) = tool_error(&message); { let mut state = state_mutex.lock().unwrap(); state.log(tool, &summary, "invalid batch edit"); tl(&state, "tool", Some(tool), &summary, "invalid batch edit"); } return Err(fail(status, code, text)); } } }
+            match err {
+                Some(e) => {
+                    let (status, code, text) = tool_error(&e);
+                    {
+                        let mut state = state_mutex.lock().unwrap();
+                        state.log(tool, &summary, "invalid batch edit");
+                        tl(&state, "tool", Some(tool), &summary, "invalid batch edit");
+                    }
+                    return Err(fail(status, code, text));
+                }
+                None => match files::batch_edit_preview(&edits) {
+                    Ok(preview) => Some(preview),
+                    Err(message) => {
+                        let (status, code, text) = tool_error(&message);
+                        {
+                            let mut state = state_mutex.lock().unwrap();
+                            state.log(tool, &summary, "invalid batch edit");
+                            tl(&state, "tool", Some(tool), &summary, "invalid batch edit");
+                        }
+                        return Err(fail(status, code, text));
+                    }
+                },
+            }
         } else if tool == "edit_file" {
             let (allowlist, agent_dir) = {
                 let state = state_mutex.lock().unwrap();
@@ -1263,8 +1479,16 @@ pub(crate) fn execute_tool_cancellable(
             let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
             let new = body.get("new").and_then(|v| v.as_str()).unwrap_or("");
             match files::check_path(&allowlist, &agent_dir, raw_path, false, mode == "turbo")
-                .and_then(|path| files::edit_preview_opts(&path, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false)))
-            {
+                .and_then(|path| {
+                    files::edit_preview_opts(
+                        &path,
+                        old,
+                        new,
+                        body.get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    )
+                }) {
                 Ok(preview) => Some(preview),
                 Err(message) => {
                     let (status, code, text) = tool_error(&message);
@@ -1307,7 +1531,10 @@ pub(crate) fn execute_tool_cancellable(
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let decision = loop {
             std::thread::sleep(Duration::from_millis(200));
-            if cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+            if cancel
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            {
                 state_mutex.lock().unwrap().pending.retain(|p| p.id != id);
                 break Some(false);
             }
@@ -1376,19 +1603,30 @@ pub(crate) fn execute_tool_cancellable(
         if denied_now {
             let mut state = state_mutex.lock().unwrap();
             state.log(tool, &summary, "denied by approval rule after approval");
-            tl(&state, "tool", Some(tool), &summary, "denied by approval rule after approval");
+            tl(
+                &state,
+                "tool",
+                Some(tool),
+                &summary,
+                "denied by approval rule after approval",
+            );
             drop(state);
             return Err(fail(
                 403,
                 "denied_by_rule",
-                "a deny approval rule blocks this call, edit the rule in the dashboard"
-                    .to_string(),
+                "a deny approval rule blocks this call, edit the rule in the dashboard".to_string(),
             ));
         }
         if mode_now == "observe" && !is_read {
             let mut state = state_mutex.lock().unwrap();
             state.log(tool, &summary, "denied observe mode after approval");
-            tl(&state, "tool", Some(tool), &summary, "denied observe mode after approval");
+            tl(
+                &state,
+                "tool",
+                Some(tool),
+                &summary,
+                "denied observe mode after approval",
+            );
             drop(state);
             return Err(fail(
                 403,
@@ -1397,7 +1635,18 @@ pub(crate) fn execute_tool_cancellable(
             ));
         }
     }
-    let (allowlist, agent_dir, terminal, term_session, jobs, watchers, port, mode_now) = {
+    let (
+        allowlist,
+        agent_dir,
+        terminal,
+        term_session,
+        jobs,
+        watchers,
+        port,
+        mode_now,
+        hooks_config,
+        sandbox_level,
+    ) = {
         let mut state = state_mutex.lock().unwrap();
         (
             state.config.allowlist.clone(),
@@ -1408,8 +1657,34 @@ pub(crate) fn execute_tool_cancellable(
             state.watchers.clone(),
             state.port,
             state.effective_mode(),
+            state.config.hooks.clone(),
+            state.config.sandbox_level.clone(),
         )
     };
+    let sandbox_policy = match sandbox_policy_for(&mode_now, &sandbox_level) {
+        Ok(policy) => policy,
+        Err(message) => return Err(fail(500, "sandbox_config", message)),
+    };
+    // PreToolUse hooks (dashboard-configured only). A blocking
+    // hook failure refuses the call before it runs.
+    if hooks_config.has_enabled() {
+        let payload =
+            hooks::HookPayload::new(hooks::HookEvent::PreToolUse, tool, &summary, &mode_now);
+        let report = hooks::run_hooks(&hooks_config, &payload, &agent_dir);
+        for warning in &report.warnings {
+            state_mutex.lock().unwrap().log(tool, &summary, warning);
+        }
+        if report.blocked {
+            let reason = report
+                .blocked_reason()
+                .unwrap_or_else(|| "blocked by hook".to_string());
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "blocked by hook");
+            tl(&state, "tool", Some(tool), &summary, "blocked by hook");
+            drop(state);
+            return Err(fail(403, "blocked_by_hook", reason));
+        }
+    }
     if tool == "screenshot" {
         touch_watch(state_mutex);
         // Answer from the frame buffer when it is fresh.
@@ -1418,12 +1693,17 @@ pub(crate) fn execute_tool_cancellable(
             state.frame_buffer.as_ref().and_then(|frame| {
                 if frame.captured_at.elapsed() < Duration::from_millis(500) {
                     Some((frame.raw.clone(), frame.cursor))
-                } else { None }
+                } else {
+                    None
+                }
             })
         };
         let fresh = fresh_frame.and_then(|(raw, cursor)| {
             #[cfg(windows)]
-            let value = screenshot_value(&raw, cursor, body).ok().map(|mut v| { v["from_buffer"] = serde_json::json!(true); v });
+            let value = screenshot_value(&raw, cursor, body).ok().map(|mut v| {
+                v["from_buffer"] = serde_json::json!(true);
+                v
+            });
             #[cfg(not(windows))]
             let value: Option<serde_json::Value> = None;
             value
@@ -1439,23 +1719,70 @@ pub(crate) fn execute_tool_cancellable(
     if is_gui_tool(tool) {
         touch_watch(state_mutex);
     }
+    // Recheck after card and hooks: kill switch, Observe, a new
+    // deny rule or a revoked plan during the wait stops the call.
+    {
+        let mut state = state_mutex.lock().unwrap();
+        let mode_recheck = state.effective_mode();
+        if deny_rule_blocks(tool, body, &state.config.approval_rules)
+            || undo_target_denied(&state, tool, body)
+        {
+            state.log(tool, &summary, "denied by approval rule before run");
+            drop(state);
+            return Err(fail(
+                403,
+                "denied_by_rule",
+                "a deny approval rule blocks this call".to_string(),
+            ));
+        }
+        if mode_recheck == "observe" && !is_read {
+            state.log(tool, &summary, "denied observe mode before run");
+            drop(state);
+            return Err(fail(
+                403,
+                "observe_mode",
+                "Observe mode is read only".to_string(),
+            ));
+        }
+        if let Some(matched) = &plan_match {
+            if state.plans.consume(matched, now_unix()) {
+                state.log(
+                    tool,
+                    &summary,
+                    &format!("covered by plan #{}", matched.plan_id),
+                );
+                tl(
+                    &state,
+                    "approval",
+                    Some(tool),
+                    &summary,
+                    &format!("covered by plan #{}", matched.plan_id),
+                );
+            } else {
+                state.log(tool, &summary, "plan no longer active");
+                drop(state);
+                return Err(fail(
+                    403,
+                    "plan_inactive",
+                    "the covering plan was revoked, expired or exhausted".to_string(),
+                ));
+            }
+        }
+    }
     // Timeline hooks around the actual run: checkpoint ids
     // before a file mutation (the diff after names the undo
     // point), screen thumbnails before and after a GUI
     // mutation when the opt-in is on.
     let checkpoints_before = if matches!(
         tool,
-        "write_file" | "edit_file" | "batch_edit" | "delete_file"
+        "write_file" | "edit_file" | "batch_edit" | "delete_file" | "apply_patch"
     ) {
         Some(checkpoint_ids(&agent_dir))
     } else {
         None
     };
     let undo_checkpoint_id = match tool {
-        "undo_to" => body
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        "undo_to" => body.get("id").and_then(|v| v.as_str()).map(str::to_string),
         "undo_last" => checkpoint_ids(&agent_dir).into_iter().next(),
         _ => None,
     };
@@ -1475,7 +1802,19 @@ pub(crate) fn execute_tool_cancellable(
         &jobs,
         &watchers,
         port,
+        &sandbox_policy,
     );
+    // PostToolUse hooks: warn only, never block the result.
+    if hooks_config.has_enabled() {
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let payload =
+            hooks::HookPayload::new(hooks::HookEvent::PostToolUse, tool, &summary, &mode_now)
+                .with_outcome(outcome);
+        let report = hooks::run_hooks(&hooks_config, &payload, &agent_dir);
+        for warning in &report.warnings {
+            state_mutex.lock().unwrap().log(tool, &summary, warning);
+        }
+    }
     let thumb_after = if thumb_before.is_some() || gui_mutating(tool, body) {
         capture_thumb(&agent_dir, "after")
     } else {
@@ -1499,16 +1838,16 @@ pub(crate) fn execute_tool_cancellable(
             let mut state = state_mutex.lock().unwrap();
             state.log(tool, &summary, "ok");
             if record_timeline {
-            timeline::record(
-                &state.agent_dir,
-                kind,
-                Some(tool),
-                &summary,
-                "ok",
-                checkpoint_id.as_deref(),
-                thumb_before.as_deref(),
-                thumb_after.as_deref(),
-            );
+                timeline::record(
+                    &state.agent_dir,
+                    kind,
+                    Some(tool),
+                    &summary,
+                    "ok",
+                    checkpoint_id.as_deref(),
+                    thumb_before.as_deref(),
+                    thumb_after.as_deref(),
+                );
             }
             Ok(value)
         }
@@ -1516,16 +1855,16 @@ pub(crate) fn execute_tool_cancellable(
             let mut state = state_mutex.lock().unwrap();
             state.log(tool, &summary, "error");
             if record_timeline {
-            timeline::record(
-                &state.agent_dir,
-                kind,
-                Some(tool),
-                &summary,
-                "error",
-                checkpoint_id.as_deref(),
-                thumb_before.as_deref(),
-                thumb_after.as_deref(),
-            );
+                timeline::record(
+                    &state.agent_dir,
+                    kind,
+                    Some(tool),
+                    &summary,
+                    "error",
+                    checkpoint_id.as_deref(),
+                    thumb_before.as_deref(),
+                    thumb_after.as_deref(),
+                );
             }
             drop(state);
             let (status, code, message) = tool_error(&message);
@@ -1567,7 +1906,15 @@ pub(crate) fn handle_mcp(
         }
     }
     if request.method != "POST" {
-        let mut resp = json_response(405, mcp::rpc_error(serde_json::Value::Null, -32000, "method not allowed, POST only").to_string());
+        let mut resp = json_response(
+            405,
+            mcp::rpc_error(
+                serde_json::Value::Null,
+                -32000,
+                "method not allowed, POST only",
+            )
+            .to_string(),
+        );
         resp.headers.push(("Allow".into(), "POST".into()));
         return resp;
     }
@@ -1663,10 +2010,7 @@ pub(crate) fn handle_mcp(
             );
         }
         "ping" => {
-            return respond(
-                200,
-                mcp::rpc_result(id, serde_json::json!({})).to_string(),
-            );
+            return respond(200, mcp::rpc_result(id, serde_json::json!({})).to_string());
         }
         "tools/list" => {
             return respond(
@@ -1675,20 +2019,84 @@ pub(crate) fn handle_mcp(
                     .to_string(),
             );
         }
-        "resources/list" => return respond(200, mcp::rpc_result(id, serde_json::json!({"resources": mcp::resource_definitions()})).to_string()),
-        "resources/templates/list" => return respond(200, mcp::rpc_result(id, serde_json::json!({"resourceTemplates": mcp::resource_templates()})).to_string()),
+        "resources/list" => {
+            return respond(
+                200,
+                mcp::rpc_result(
+                    id,
+                    serde_json::json!({"resources": mcp::resource_definitions()}),
+                )
+                .to_string(),
+            )
+        }
+        "resources/templates/list" => {
+            return respond(
+                200,
+                mcp::rpc_result(
+                    id,
+                    serde_json::json!({"resourceTemplates": mcp::resource_templates()}),
+                )
+                .to_string(),
+            )
+        }
         "resources/read" => {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-            let request = match mcp::parse_resource_uri(uri) { Ok(r) => r, Err(e) => return respond(200, mcp::rpc_error(id, -32602, &e).to_string()) };
-            let result = match request {
-                mcp::ResourceRequest::Health => execute_tool(state_mutex, "health", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
-                mcp::ResourceRequest::History => execute_tool(state_mutex, "history", &serde_json::json!({"limit": 50})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
-                mcp::ResourceRequest::Checkpoints => execute_tool(state_mutex, "checkpoint_list", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
-                mcp::ResourceRequest::Jobs => execute_tool(state_mutex, "job_list", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
-                mcp::ResourceRequest::Screenshot => execute_tool(state_mutex, "screenshot", &serde_json::json!({})).map(|v| mcp::blob_resource(uri, "image/jpeg", v.get("image_base64").and_then(|x| x.as_str()).unwrap_or("").to_string())),
-                mcp::ResourceRequest::File(path) => execute_tool(state_mutex, "read_file", &serde_json::json!({"path": path})).map(|v| mcp::text_resource(uri, "text/plain", v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string())),
+            let request = match mcp::parse_resource_uri(uri) {
+                Ok(r) => r,
+                Err(e) => return respond(200, mcp::rpc_error(id, -32602, &e).to_string()),
             };
-            return respond(200, match result { Ok(v) => mcp::rpc_result(id, v).to_string(), Err(f) => mcp::rpc_error(id, -32000, &format!("{}: {}", f.code, f.message)).to_string() });
+            let result = match request {
+                mcp::ResourceRequest::Health => {
+                    execute_tool(state_mutex, "health", &serde_json::json!({}))
+                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
+                }
+                mcp::ResourceRequest::History => {
+                    execute_tool(state_mutex, "history", &serde_json::json!({"limit": 50}))
+                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
+                }
+                mcp::ResourceRequest::Checkpoints => {
+                    execute_tool(state_mutex, "checkpoint_list", &serde_json::json!({}))
+                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
+                }
+                mcp::ResourceRequest::Jobs => {
+                    execute_tool(state_mutex, "job_list", &serde_json::json!({}))
+                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
+                }
+                mcp::ResourceRequest::Screenshot => {
+                    execute_tool(state_mutex, "screenshot", &serde_json::json!({})).map(|v| {
+                        mcp::blob_resource(
+                            uri,
+                            "image/jpeg",
+                            v.get("image_base64")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        )
+                    })
+                }
+                mcp::ResourceRequest::File(path) => {
+                    execute_tool(state_mutex, "read_file", &serde_json::json!({"path": path})).map(
+                        |v| {
+                            mcp::text_resource(
+                                uri,
+                                "text/plain",
+                                v.get("text")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        },
+                    )
+                }
+            };
+            return respond(
+                200,
+                match result {
+                    Ok(v) => mcp::rpc_result(id, v).to_string(),
+                    Err(f) => mcp::rpc_error(id, -32000, &format!("{}: {}", f.code, f.message))
+                        .to_string(),
+                },
+            );
         }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1744,7 +2152,10 @@ pub(crate) fn handle_mcp(
 /// listener context, then dispatch. Relay traffic must use
 /// handle_with_origin with TransportOrigin::Relay instead, so
 /// its origin comes from code, not from forwarded headers.
-pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpRequest) -> HttpResponse {
+pub(crate) fn handle(
+    state_mutex: &std::sync::Arc<Mutex<State>>,
+    request: &HttpRequest,
+) -> HttpResponse {
     let port = state_mutex.lock().unwrap().port;
     let origin = classify_listener_request(request, port);
     handle_with_origin(state_mutex, request, origin)
@@ -1757,16 +2168,17 @@ pub(crate) fn handle_with_origin(
 ) -> HttpResponse {
     let method = request.method.as_str();
     let path = request.url.split('?').next().unwrap_or("").to_string();
-    let body_text = if method == "POST" { request.body.clone() } else { String::new() };
+    let body_text = if method == "POST" {
+        request.body.clone()
+    } else {
+        String::new()
+    };
 
     // Dashboard routes exist only on the local transport,
     // whatever Host or Origin headers the request carries.
     // Remote API and relay traffic may reach /v1/* and /mcp.
     if !origin.may_reach_path(&path) {
-        return json_response(
-            404,
-            error_json("not_found", "no such route", false),
-        );
+        return json_response(404, error_json("not_found", "no such route", false));
     }
 
     if path == "/mcp" {
@@ -1814,10 +2226,7 @@ pub(crate) fn handle_with_origin(
                         body: base64::engine::general_purpose::STANDARD.encode(bytes),
                     }
                 }
-                None => json_response(
-                    404,
-                    error_json("not_found", "no such thumbnail", false),
-                ),
+                None => json_response(404, error_json("not_found", "no such thumbnail", false)),
             };
         }
     }
@@ -1869,6 +2278,7 @@ pub(crate) fn handle_with_origin(
                     if mode == "observe" {
                         bump_batch_epoch();
                         state.session_approvals.clear();
+                        state.plans.revoke_all(now_unix());
                         state.term_session.stop_all();
                         state.jobs.cancel_all();
                         state.watchers.stop_all();
@@ -1888,6 +2298,7 @@ pub(crate) fn handle_with_origin(
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
                 state.session_approvals.clear();
+                state.plans.revoke_all(now_unix());
                 for pending in state.pending.iter_mut() {
                     if pending.decision.is_none() {
                         pending.decision = Some(false);
@@ -2029,6 +2440,52 @@ pub(crate) fn handle_with_origin(
                     }
                     Err(message) => {
                         state.log("dashboard", "autostart", &format!("error {message}"));
+                    }
+                }
+            }
+            "/dashboard/sandbox" => {
+                let level = form_value(&body_text, "level").unwrap_or_default();
+                if ["level1", "level2", "off"].contains(&level.as_str()) {
+                    state.config.sandbox_level = level.clone();
+                    let path = state.config_path.clone();
+                    let config = state.config.clone();
+                    let _ = save_config(&path, &config);
+                    state.log("dashboard", &format!("sandbox={level}"), "ok");
+                }
+            }
+            "/dashboard/hooks" => {
+                let text = form_value(&body_text, "hooks").unwrap_or_default();
+                match hooks::HooksConfig::from_json_str(&text) {
+                    Ok(config) => {
+                        state.config.hooks = config;
+                        let path = state.config_path.clone();
+                        let saved = state.config.clone();
+                        let _ = save_config(&path, &saved);
+                        state.log("dashboard", "hooks updated", "ok");
+                    }
+                    Err(message) => {
+                        state.log("dashboard", "hooks rejected", &message);
+                    }
+                }
+            }
+            "/dashboard/plan" => {
+                let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
+                let decision = form_value(&body_text, "decision").unwrap_or_default();
+                if let Some(id) = id {
+                    let now = now_unix();
+                    let result = match decision.as_str() {
+                        "approve" => state.plans.approve(id, now),
+                        "reject" => state.plans.reject(id, now),
+                        "revoke" => state.plans.revoke(id, now),
+                        _ => Err(plan::PlanError::Invalid("unknown decision".to_string())),
+                    };
+                    match result {
+                        Ok(()) => state.log("dashboard", &format!("plan #{id} {decision}"), "ok"),
+                        Err(e) => state.log(
+                            "dashboard",
+                            &format!("plan #{id} {decision}"),
+                            &format!("error {e:?}"),
+                        ),
                     }
                 }
             }
@@ -2267,9 +2724,7 @@ pub(crate) fn handle_with_origin(
                                     break;
                                 }
                             }
-                            checked.and_then(|_| {
-                                files::undo_to(&state.agent_dir, &checkpoint_id)
-                            })
+                            checked.and_then(|_| files::undo_to(&state.agent_dir, &checkpoint_id))
                         }
                         Err(e) => Err(e),
                     }
@@ -2369,16 +2824,10 @@ pub(crate) fn handle_with_origin(
             }
         }
 
-        return json_response(
-            404,
-            error_json("not_found", "no such route", false),
-        );
+        return json_response(404, error_json("not_found", "no such route", false));
     }
 
-    return json_response(
-        404,
-        error_json("not_found", "no such route", false),
-    );
+    return json_response(404, error_json("not_found", "no such route", false));
 }
 
 /// Best-effort Tailscale detection for the dashboard connection
@@ -2446,7 +2895,6 @@ pub(crate) fn apply_startup_mode(config: &mut Config) {
     }
 }
 
-
 /// Async HTTP front end (axum/tokio). Synchronous dispatch runs
 /// on spawn_blocking; bind stays 127.0.0.1 only.
 pub(crate) async fn serve(state: std::sync::Arc<Mutex<State>>, listener: tokio::net::TcpListener) {
@@ -2460,28 +2908,49 @@ async fn axum_handler(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let method = req.method().to_string();
-    let url = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_else(|| "/".into());
-    let headers: Vec<(String, String)> = req.headers().iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES as usize).await.unwrap_or_default();
-    let request = HttpRequest { method, url, headers, body: String::from_utf8_lossy(&bytes).into_owned() };
+    let url = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "/".into());
+    let headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES as usize)
+        .await
+        .unwrap_or_default();
+    let request = HttpRequest {
+        method,
+        url,
+        headers,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    };
     let port = state.lock().unwrap().port;
     let origin = classify_listener_request(&request, port);
     if let Some(resp) = mcp_streaming(&state, &request, origin).await {
         return resp;
     }
     let state2 = state.clone();
-    let resp = tokio::task::spawn_blocking(move || handle_with_origin(&state2, &request, origin)).await
+    let resp = tokio::task::spawn_blocking(move || handle_with_origin(&state2, &request, origin))
+        .await
         .unwrap_or_else(|_| json_response(500, error_json("internal", "handler panicked", true)));
     let mut builder = axum::http::Response::builder().status(resp.status);
     for (k, v) in &resp.headers {
-        if k.eq_ignore_ascii_case("x-timeline-thumb-base64") { continue; }
+        if k.eq_ignore_ascii_case("x-timeline-thumb-base64") {
+            continue;
+        }
         builder = builder.header(k, v);
     }
     // Timeline thumbnails cross the text HttpResponse as
     // base64; decode back to JPEG bytes here, the one place
     // that builds the real HTTP body.
-    let body = if resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-timeline-thumb-base64")) {
+    let body = if resp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-timeline-thumb-base64"))
+    {
         use base64::Engine;
         axum::body::Body::from(
             base64::engine::general_purpose::STANDARD
@@ -2503,23 +2972,54 @@ async fn mcp_streaming(
     origin: TransportOrigin,
 ) -> Option<axum::response::Response> {
     use axum::response::IntoResponse;
-    if !origin.may_reach_path("/mcp") { return None; }
-    if request.url.split('?').next() != Some("/mcp") || request.method != "POST" { return None; }
-    if !header_value(request, "accept").unwrap_or("").contains("text/event-stream") { return None; }
+    if !origin.may_reach_path("/mcp") {
+        return None;
+    }
+    if request.url.split('?').next() != Some("/mcp") || request.method != "POST" {
+        return None;
+    }
+    if !header_value(request, "accept")
+        .unwrap_or("")
+        .contains("text/event-stream")
+    {
+        return None;
+    }
     let message: serde_json::Value = serde_json::from_str(&request.body).ok()?;
-    if message.get("method").and_then(|v| v.as_str()) != Some("tools/call") { return None; }
+    if message.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+        return None;
+    }
     let params = message.get("params").cloned().unwrap_or_default();
-    let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).cloned()?;
+    let progress_token = params
+        .get("_meta")
+        .and_then(|m| m.get("progressToken"))
+        .cloned()?;
     let id = message.get("id").cloned()?;
-    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if tool_is_read(&name).is_none() { return None; }
-    let arguments = params.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if tool_is_read(&name).is_none() {
+        return None;
+    }
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     let deny = |status: u16, code: i64, msg: &str| {
-        axum::http::Response::builder().status(status).header("Content-Type", "application/json")
-            .body(axum::body::Body::from(mcp::rpc_error(serde_json::Value::Null, code, msg).to_string()))
-            .unwrap().into_response()
+        axum::http::Response::builder()
+            .status(status)
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(
+                mcp::rpc_error(serde_json::Value::Null, code, msg).to_string(),
+            ))
+            .unwrap()
+            .into_response()
     };
-    if !mcp::origin_valid(header_value(request, "origin"), header_value(request, "host")) {
+    if !mcp::origin_valid(
+        header_value(request, "origin"),
+        header_value(request, "host"),
+    ) {
         return Some(deny(403, -32000, "invalid Origin"));
     }
     {
@@ -2536,7 +3036,9 @@ async fn mcp_streaming(
     let mut task = tokio::task::spawn_blocking(move || {
         execute_tool_cancellable(&state2, &name2, &arguments, Some(cancel2))
     });
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::response::sse::Event, std::convert::Infallible>>(8);
+    let (tx, rx) = tokio::sync::mpsc::channel::<
+        Result<axum::response::sse::Event, std::convert::Infallible>,
+    >(8);
     tokio::spawn(async move {
         let mut progress = 0u64;
         loop {
@@ -2573,12 +3075,19 @@ pub(crate) static CANCEL_REGISTRY: std::sync::OnceLock<
     Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 > = std::sync::OnceLock::new();
 
-fn cancel_registry() -> &'static Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+fn cancel_registry(
+) -> &'static Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>
+{
     CANCEL_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
-pub(crate) fn register_cancel(id: &serde_json::Value) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+pub(crate) fn register_cancel(
+    id: &serde_json::Value,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    cancel_registry().lock().unwrap().insert(id.to_string(), flag.clone());
+    cancel_registry()
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), flag.clone());
     flag
 }
 pub(crate) fn unregister_cancel(id: &serde_json::Value) {
@@ -2588,7 +3097,9 @@ pub(crate) fn request_cancel(id: &serde_json::Value) -> bool {
     if let Some(flag) = cancel_registry().lock().unwrap().get(&id.to_string()) {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
-    } else { false }
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -2614,6 +3125,8 @@ mod tests {
             relay_url: String::new(),
             relay_token: String::new(),
             relay_id: String::new(),
+            sandbox_level: String::new(),
+            hooks: hooks::HooksConfig::default(),
         };
         std::sync::Arc::new(Mutex::new(State {
             config,
@@ -2647,6 +3160,7 @@ mod tests {
             update_available: None,
             update_status: "not checked yet".to_string(),
             started_at: Instant::now(),
+            plans: plan::PlanBook::default(),
         }))
     }
 
@@ -2709,7 +3223,10 @@ mod tests {
         let proxied = request(
             "GET",
             "/",
-            vec![("host", "127.0.0.1:8765"), ("x-forwarded-for", "203.0.113.9")],
+            vec![
+                ("host", "127.0.0.1:8765"),
+                ("x-forwarded-for", "203.0.113.9"),
+            ],
             "",
         );
         assert_eq!(
@@ -2765,7 +3282,10 @@ mod tests {
             guard.config.allowlist = vec![root.to_string_lossy().to_string()];
             guard.log_path = agent_dir.join("actions.log");
         }
-        let local = vec![("host", "127.0.0.1:8765"), ("origin", "http://127.0.0.1:8765")];
+        let local = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
         // Relay and remote origins 404 on every timeline route.
         for origin in [TransportOrigin::Relay, TransportOrigin::RemoteApi] {
             for (method, url, body) in [
@@ -2789,7 +3309,12 @@ mod tests {
         // Local read: newest first shape, degraded flag present.
         let resp = handle_with_origin(
             &state,
-            &request("GET", "/dashboard/timeline.json?limit=10", local.clone(), ""),
+            &request(
+                "GET",
+                "/dashboard/timeline.json?limit=10",
+                local.clone(),
+                "",
+            ),
             TransportOrigin::LocalDashboard,
         );
         assert_eq!(resp.status, 200);
@@ -2799,7 +3324,12 @@ mod tests {
         // Thumbnail serves locally, traversal does not.
         let resp = handle_with_origin(
             &state,
-            &request("GET", &format!("/dashboard/thumb/{thumb}"), local.clone(), ""),
+            &request(
+                "GET",
+                &format!("/dashboard/thumb/{thumb}"),
+                local.clone(),
+                "",
+            ),
             TransportOrigin::LocalDashboard,
         );
         assert_eq!(resp.status, 200);
@@ -2809,7 +3339,12 @@ mod tests {
             .any(|(k, v)| k == "Content-Type" && v == "image/jpeg"));
         let resp = handle_with_origin(
             &state,
-            &request("GET", "/dashboard/thumb/..%2Fconfig.json", local.clone(), ""),
+            &request(
+                "GET",
+                "/dashboard/thumb/..%2Fconfig.json",
+                local.clone(),
+                "",
+            ),
             TransportOrigin::LocalDashboard,
         );
         assert_eq!(resp.status, 404);
@@ -2874,7 +3409,15 @@ mod tests {
         let read_rules = vec![rule("deny", "read_file", "C:\\proj\\*")];
         let read_body = serde_json::json!({"path": "C:\\proj\\a.txt"});
         assert_eq!(
-            approval_gate("turbo", true, "read_file", &read_body, &read_rules, &[], 100),
+            approval_gate(
+                "turbo",
+                true,
+                "read_file",
+                &read_body,
+                &read_rules,
+                &[],
+                100
+            ),
             ApprovalGate::HardDeny
         );
         // End to end: Turbo does not run a denied command.
@@ -2925,7 +3468,12 @@ mod tests {
         assert_eq!(template.pattern, "git push *");
         let grant = encode_session_grant(&template, 2_000);
         let covered = serde_json::json!({"command": "git push origin dev", "cwd": "c:/proj/"});
-        assert!(session_grant_matches("run_command", &covered, &grant, 1_000));
+        assert!(session_grant_matches(
+            "run_command",
+            &covered,
+            &grant,
+            1_000
+        ));
         for abuse in [
             "git push --force origin main",
             "git push --force-with-lease origin main",
@@ -2940,8 +3488,18 @@ mod tests {
         }
         // Cwd binding and expiry both fail closed.
         let other_cwd = serde_json::json!({"command": "git push origin dev", "cwd": "C:\\other"});
-        assert!(!session_grant_matches("run_command", &other_cwd, &grant, 1_000));
-        assert!(!session_grant_matches("run_command", &covered, &grant, 2_000));
+        assert!(!session_grant_matches(
+            "run_command",
+            &other_cwd,
+            &grant,
+            1_000
+        ));
+        assert!(!session_grant_matches(
+            "run_command",
+            &covered,
+            &grant,
+            2_000
+        ));
         // Minimum two tokens, no flag as second token, no chaining.
         for command in [
             "git",
@@ -2963,20 +3521,43 @@ mod tests {
         let grant = encode_session_grant(&template, 2_000);
         assert!(session_grant_matches("run_command", &status, &grant, 1_000));
         let longer = serde_json::json!({"command": "git status --short", "cwd": "C:\\proj"});
-        assert!(!session_grant_matches("run_command", &longer, &grant, 1_000));
+        assert!(!session_grant_matches(
+            "run_command",
+            &longer,
+            &grant,
+            1_000
+        ));
     }
 
     #[test]
     fn interpreter_and_term_send_get_no_session() {
         for (tool, body) in [
-            ("run_command", serde_json::json!({"command": "python script.py", "cwd": "C:\\proj"})),
-            ("run_command", serde_json::json!({"command": "C:\\Python312\\python.exe script.py", "cwd": "C:\\proj"})),
-            ("run_command", serde_json::json!({"command": "powershell -Command Get-Date", "cwd": "C:\\proj"})),
-            ("run_command", serde_json::json!({"command": "node app.js", "cwd": "C:\\proj"})),
-            ("job_start", serde_json::json!({"command": "pwsh -File build.ps1", "cwd": "C:\\proj"})),
+            (
+                "run_command",
+                serde_json::json!({"command": "python script.py", "cwd": "C:\\proj"}),
+            ),
+            (
+                "run_command",
+                serde_json::json!({"command": "C:\\Python312\\python.exe script.py", "cwd": "C:\\proj"}),
+            ),
+            (
+                "run_command",
+                serde_json::json!({"command": "powershell -Command Get-Date", "cwd": "C:\\proj"}),
+            ),
+            (
+                "run_command",
+                serde_json::json!({"command": "node app.js", "cwd": "C:\\proj"}),
+            ),
+            (
+                "job_start",
+                serde_json::json!({"command": "pwsh -File build.ps1", "cwd": "C:\\proj"}),
+            ),
             ("term_send", serde_json::json!({"text": "git status\n"})),
             ("term_start", serde_json::json!({"cwd": "C:\\proj"})),
-            ("batch", serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}]})),
+            (
+                "batch",
+                serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}]}),
+            ),
             ("type_text", serde_json::json!({"text": "hello"})),
             ("clipboard_set", serde_json::json!({"text": "hello"})),
             ("key", serde_json::json!({"combo": "ctrl+s"})),
@@ -3094,7 +3675,10 @@ mod tests {
         // blocked by a blanket shell deny.
         let rules = vec![rule("deny", "run_command", "git *")];
         for (tool, body) in [
-            ("job_start", serde_json::json!({"command": "git push", "cwd": "C:\\proj"})),
+            (
+                "job_start",
+                serde_json::json!({"command": "git push", "cwd": "C:\\proj"}),
+            ),
             ("term_send", serde_json::json!({"text": "git push"})),
         ] {
             assert_eq!(
@@ -3238,7 +3822,15 @@ mod tests {
             ApprovalGate::Allowed
         );
         assert_eq!(
-            approval_gate("auto", false, "undo_last", &serde_json::json!({}), &allow, &[], 100),
+            approval_gate(
+                "auto",
+                false,
+                "undo_last",
+                &serde_json::json!({}),
+                &allow,
+                &[],
+                100
+            ),
             ApprovalGate::NeedsCard
         );
         assert_eq!(
@@ -3286,7 +3878,10 @@ mod tests {
         assert!(session_grant_matches("run_command", &switch, &grant, 1_000));
         for abuse in ["git checkout .", "git checkout -f feature"] {
             let body = serde_json::json!({"command": abuse, "cwd": "C:\\proj"});
-            assert!(!session_grant_matches("run_command", &body, &grant, 1_000), "{abuse}");
+            assert!(
+                !session_grant_matches("run_command", &body, &grant, 1_000),
+                "{abuse}"
+            );
         }
         let push = serde_json::json!({"command": "git push origin main", "cwd": "C:\\proj"});
         let grant = encode_session_grant(
@@ -3295,7 +3890,10 @@ mod tests {
         );
         for abuse in ["git push origin +main:main", "git push origin :main"] {
             let body = serde_json::json!({"command": abuse, "cwd": "C:\\proj"});
-            assert!(!session_grant_matches("run_command", &body, &grant, 1_000), "{abuse}");
+            assert!(
+                !session_grant_matches("run_command", &body, &grant, 1_000),
+                "{abuse}"
+            );
         }
     }
 
@@ -3311,24 +3909,35 @@ mod tests {
             serde_json::json!({"x": 10, "y": 20, "button": "right", "double": false}),
             serde_json::json!({"x": 10, "y": 20, "button": "left", "double": true}),
         ] {
-            assert!(!session_grant_matches("click", &other, &grant, 1_000), "{other}");
+            assert!(
+                !session_grant_matches("click", &other, &grant, 1_000),
+                "{other}"
+            );
         }
     }
 
     #[test]
     fn relay_form_values_are_url_decoded_once() {
         assert_eq!(
-            form_value("relay_url=https%3A%2F%2Frelay.example%2Fbase%3Fx%3D1%26y%3D2", "relay_url")
-                .as_deref(),
+            form_value(
+                "relay_url=https%3A%2F%2Frelay.example%2Fbase%3Fx%3D1%26y%3D2",
+                "relay_url"
+            )
+            .as_deref(),
             Some("https://relay.example/base?x=1&y=2")
         );
         // A literal %20 in the value survives: decode happens once.
-        assert_eq!(form_value("folder=C%3A%5Ca%2520b", "folder").as_deref(), Some("C:\\a%20b"));
+        assert_eq!(
+            form_value("folder=C%3A%5Ca%2520b", "folder").as_deref(),
+            Some("C:\\a%20b")
+        );
         let state = test_state("approve", Vec::new());
         {
             let mut guard = state.lock().unwrap();
-            guard.config_path = std::env::temp_dir()
-                .join(format!("muse-pc-use-relay-test-{}.json", std::process::id()));
+            guard.config_path = std::env::temp_dir().join(format!(
+                "muse-pc-use-relay-test-{}.json",
+                std::process::id()
+            ));
         }
         let form = "csrf=test-csrf&relay_url=https%3A%2F%2Frelay.example%2Fbase%3Fx%3D1%26y%3D2\
                     &relay_id=pc%201&relay_token=a%2Bb%26c%3Dd%25e";
@@ -3407,6 +4016,9 @@ mod tests {
         assert!(!assignment.contains("secret-value"), "{assignment}");
         assert!(assignment.starts_with("<redacted>"), "{assignment}");
         // Redaction is idempotent for journal entries loaded back.
-        assert_eq!(redacted_command(&summary[summary.find("git").unwrap()..]), summary[summary.find("git").unwrap()..]);
+        assert_eq!(
+            redacted_command(&summary[summary.find("git").unwrap()..]),
+            summary[summary.find("git").unwrap()..]
+        );
     }
 }

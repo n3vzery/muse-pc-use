@@ -64,16 +64,38 @@ pub(crate) fn is_gui_tool(tool: &str) -> bool {
 
 pub(crate) fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
-        "health" | "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
-        | "search_files" | "grep_files" | "command_output" | "update_check" | "term_read"
-        | "term_status" | "job_list" | "job_status" | "job_output" | "list_processes" | "watch_poll"
-        | "ui_tree" | "find_element" | "clipboard_get" | "list_monitors"
-        | "checkpoint_list" | "glob_files" | "history" | "wait_for_visual_change" => Some(true),
+        "health"
+        | "screenshot"
+        | "list_windows"
+        | "list_dir"
+        | "read_file"
+        | "stat"
+        | "search_files"
+        | "grep_files"
+        | "command_output"
+        | "update_check"
+        | "term_read"
+        | "term_status"
+        | "job_list"
+        | "job_status"
+        | "job_output"
+        | "list_processes"
+        | "watch_poll"
+        | "ui_tree"
+        | "find_element"
+        | "clipboard_get"
+        | "list_monitors"
+        | "checkpoint_list"
+        | "glob_files"
+        | "history"
+        | "wait_for_visual_change"
+        | "plan_status" => Some(true),
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
         | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
         | "kill_process" | "watch_start" | "watch_stop" | "click_element" | "type_element"
-        | "batch" | "clipboard_set" | "undo_last" | "batch_edit" | "undo_to" => Some(false),
+        | "batch" | "clipboard_set" | "undo_last" | "batch_edit" | "undo_to" | "apply_patch"
+        | "plan_submit" | "plan_revoke" => Some(false),
         _ => None,
     }
 }
@@ -85,15 +107,24 @@ pub(crate) fn tool_is_read(tool: &str) -> Option<bool> {
 /// sandbox: shell still runs as the user (see SECURITY.md), Turbo
 /// stays bypass by the user's explicit choice.
 pub(crate) fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
-    if tool == "delete_file"
-        || tool == "kill_process"
-        || tool == "undo_last"
-        || tool == "undo_to"
-    {
+    if tool == "delete_file" || tool == "kill_process" || tool == "undo_last" || tool == "undo_to" {
         // Undo overwrites the current file and can delete a file
         // created since the checkpoint, so it asks like a delete
         // in Auto and allow rules cannot skip its card.
         return true;
+    }
+    if tool == "apply_patch" {
+        return body
+            .get("patch")
+            .and_then(|v| v.as_str())
+            .and_then(|text| patch::parse_patch(text).ok())
+            .map(|parsed| {
+                parsed
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.kind, patch::FileOpKind::Delete))
+            })
+            .unwrap_or(false);
     }
     if tool == "self_update" {
         // A downgrade is destructive in its own right. A normal
@@ -262,6 +293,20 @@ pub(crate) fn approval_subject(tool: &str, body: &serde_json::Value) -> String {
                     .iter()
                     .filter_map(|edit| edit.get("path").and_then(|v| v.as_str()))
                     .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|paths| !paths.is_empty())
+            .unwrap_or_else(|| tool.to_string()),
+        "apply_patch" => body
+            .get("patch")
+            .and_then(|v| v.as_str())
+            .and_then(|text| patch::parse_patch(text).ok())
+            .map(|parsed| {
+                parsed
+                    .ops
+                    .iter()
+                    .map(|op| op.path.clone())
+                    .collect::<Vec<_>>()
                     .join(", ")
             })
             .filter(|paths| !paths.is_empty())
@@ -299,9 +344,9 @@ pub(crate) fn redacted_command(command: &str) -> String {
         && parts[1]
             .strip_prefix("chars=")
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-        && parts[2].strip_prefix("sha256=").is_some_and(|h| {
-            h.len() == 12 && h.chars().all(|c| c.is_ascii_hexdigit())
-        })
+        && parts[2]
+            .strip_prefix("sha256=")
+            .is_some_and(|h| h.len() == 12 && h.chars().all(|c| c.is_ascii_hexdigit()))
     {
         return command.to_string();
     }
@@ -316,14 +361,14 @@ pub(crate) fn redacted_command(command: &str) -> String {
     } else {
         first
     };
-    let first: String = first
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let first: String = first.chars().filter(|c| !c.is_control()).take(64).collect();
     format!(
         "{} chars={} sha256={}",
-        if first.is_empty() { "<redacted>" } else { &first },
+        if first.is_empty() {
+            "<redacted>"
+        } else {
+            &first
+        },
         command.chars().count(),
         &sha256_hex(command)[..12]
     )
@@ -377,7 +422,9 @@ pub(crate) fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         ),
         "screenshot" => format!(
             "format={} scale={}",
-            body.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg"),
+            body.get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("jpeg"),
             body.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0)
         ),
         "ui_tree" => format!(
@@ -527,14 +574,68 @@ pub(crate) fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         ),
         "batch_edit" => {
             let edits = body.get("edits").and_then(|v| v.as_array());
-            let paths: Vec<String> = edits.map(|a| a.iter().filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(|x| x.to_string())).collect()).unwrap_or_default();
-            format!("edits={} paths={}", edits.map(|a| a.len()).unwrap_or(0), paths.join(","))
+            let paths: Vec<String> = edits
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            e.get("path")
+                                .and_then(|v| v.as_str())
+                                .map(|x| x.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "edits={} paths={}",
+                edits.map(|a| a.len()).unwrap_or(0),
+                paths.join(",")
+            )
         }
-        "glob_files" => format!("path={} pattern_chars={}", body.get("path").and_then(|v| v.as_str()).unwrap_or(""), body.get("pattern").and_then(|v| v.as_str()).map(|t| t.chars().count()).unwrap_or(0)),
-        "undo_to" => format!("id={}", body.get("id").and_then(|v| v.as_str()).unwrap_or("")),
-        "history" => format!("limit={} tool={}", body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50), body.get("tool").and_then(|v| v.as_str()).unwrap_or("")),
+        "glob_files" => format!(
+            "path={} pattern_chars={}",
+            body.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            body.get("pattern")
+                .and_then(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .unwrap_or(0)
+        ),
+        "undo_to" => format!(
+            "id={}",
+            body.get("id").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "history" => format!(
+            "limit={} tool={}",
+            body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50),
+            body.get("tool").and_then(|v| v.as_str()).unwrap_or("")
+        ),
+        "apply_patch" => {
+            let text = body.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+            let files = patch::parse_patch(text).map(|p| p.ops.len()).unwrap_or(0);
+            format!("files={files} chars={}", text.chars().count())
+        }
+        "plan_submit" => format!(
+            "title_chars={} steps={}",
+            body.get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().count())
+                .unwrap_or(0),
+            body.get("steps")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
+        "plan_revoke" => format!(
+            "plan_id={}",
+            body.get("plan_id").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "plan_status" => "-".to_string(),
         "checkpoint_list" | "job_list" => "-".to_string(),
-        "wait_for_visual_change" => format!("timeout_ms={}", body.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000)),
+        "wait_for_visual_change" => format!(
+            "timeout_ms={}",
+            body.get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10000)
+        ),
         "self_update" => format!(
             "allow_downgrade={}",
             body.get("allow_downgrade")
@@ -580,6 +681,56 @@ pub(crate) fn tool_error(message: &str) -> (u16, &'static str, String) {
     }
 }
 
+/// Plan an apply_patch against checked paths. Every op path
+/// passes check_path (for_create on Add), file contents are read
+/// through the checked path, and the plan is all-or-nothing.
+pub(crate) fn apply_patch_plan(
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+    bypass: bool,
+) -> Result<
+    (
+        patch::PatchPlan,
+        std::collections::HashMap<String, std::path::PathBuf>,
+    ),
+    String,
+> {
+    let text = body
+        .get("patch")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "bad_request: apply_patch needs a patch string".to_string())?;
+    let parsed = patch::parse_patch(text)?;
+    if parsed.ops.len() > 50 {
+        return Err(
+            "bad_request: apply_patch touches at most 50 files, the checkpoint rotation cap"
+                .to_string(),
+        );
+    }
+    let mut checked = std::collections::HashMap::new();
+    let mut contents = std::collections::HashMap::new();
+    for op in &parsed.ops {
+        let for_create = matches!(op.kind, patch::FileOpKind::Add { .. });
+        let path = files::check_path(allowlist, agent_dir, &op.path, for_create, bypass)?;
+        if path.is_file() {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > 16 * 1024 * 1024 {
+                return Err(format!(
+                    "bad_request: {} is over the 16 MB patch read cap",
+                    op.path
+                ));
+            }
+            let raw = std::fs::read(&path).map_err(|e| format!("read {}: {e}", op.path))?;
+            let content = String::from_utf8(raw)
+                .map_err(|_| format!("bad_request: {} is not UTF-8 text", op.path))?;
+            contents.insert(op.path.clone(), content);
+        }
+        checked.insert(op.path.clone(), path);
+    }
+    let plan = patch::plan_patch(&parsed, &contents)?;
+    Ok((plan, checked))
+}
+
 pub(crate) fn run_file_tool(
     tool: &str,
     body: &serde_json::Value,
@@ -587,6 +738,7 @@ pub(crate) fn run_file_tool(
     agent_dir: &std::path::Path,
     bypass: bool,
     terminal: &std::sync::Arc<Mutex<Terminal>>,
+    sandbox_policy: &sandbox::SandboxPolicy,
 ) -> Option<Result<serde_json::Value, String>> {
     let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let checked =
@@ -725,9 +877,24 @@ pub(crate) fn run_file_tool(
                 (Some(old), Some(new)) => checked(false).and_then(|p| {
                     // Validate first so a refused edit leaves no
                     // checkpoint behind.
-                    files::edit_preview_opts(&p, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false))?;
+                    files::edit_preview_opts(
+                        &p,
+                        old,
+                        new,
+                        body.get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    )?;
                     let checkpointed = files::checkpoint_before(agent_dir, &p, "edit_file");
-                    files::edit_file_opts(&p, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false)).map(|mut v| {
+                    files::edit_file_opts(
+                        &p,
+                        old,
+                        new,
+                        body.get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    )
+                    .map(|mut v| {
                         v["checkpointed"] = serde_json::json!(checkpointed);
                         v
                     })
@@ -754,17 +921,33 @@ pub(crate) fn run_file_tool(
             }
         },
         "checkpoint_list" => Ok(files::checkpoint_list(agent_dir)),
-        "history" => files::history(agent_dir, body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize, body.get("tool").and_then(|v| v.as_str())),
+        "history" => files::history(
+            agent_dir,
+            body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize,
+            body.get("tool").and_then(|v| v.as_str()),
+        ),
         "glob_files" => {
             let pattern = body.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            let max_results = body.get("max_results").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(files::GLOB_DEFAULT_RESULTS);
-            checked(false).and_then(|p| files::glob_files(&p, pattern, max_results, allowlist, agent_dir, bypass))
+            let max_results = body
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(files::GLOB_DEFAULT_RESULTS);
+            checked(false).and_then(|p| {
+                files::glob_files(&p, pattern, max_results, allowlist, agent_dir, bypass)
+            })
         }
         "undo_to" => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             match files::checkpoint_peek_paths_to(agent_dir, id) {
                 Ok(targets) => {
-                    for target in &targets { if let Err(e)=files::check_path(allowlist, agent_dir, target, true, bypass) { return Some(Err(e)); } }
+                    for target in &targets {
+                        if let Err(e) =
+                            files::check_path(allowlist, agent_dir, target, true, bypass)
+                        {
+                            return Some(Err(e));
+                        }
+                    }
                     files::undo_to(agent_dir, id)
                 }
                 Err(e) => Err(e),
@@ -772,20 +955,123 @@ pub(crate) fn run_file_tool(
         }
         "batch_edit" => {
             let Some(items) = body.get("edits").and_then(|v| v.as_array()) else {
-                return Some(Err("bad_request: batch_edit needs an edits array".to_string()));
+                return Some(Err(
+                    "bad_request: batch_edit needs an edits array".to_string()
+                ));
             };
             let mut edits = Vec::new();
             for item in items {
-                let (Some(raw), Some(old), Some(new)) = (item.get("path").and_then(|v| v.as_str()), item.get("old").and_then(|v| v.as_str()), item.get("new").and_then(|v| v.as_str())) else {
-                    return Some(Err("bad_request: each batch edit needs path, old and new".to_string()));
+                let (Some(raw), Some(old), Some(new)) = (
+                    item.get("path").and_then(|v| v.as_str()),
+                    item.get("old").and_then(|v| v.as_str()),
+                    item.get("new").and_then(|v| v.as_str()),
+                ) else {
+                    return Some(Err(
+                        "bad_request: each batch edit needs path, old and new".to_string()
+                    ));
                 };
                 match files::check_path(allowlist, agent_dir, raw, false, bypass) {
-                    Ok(path) => edits.push(files::BatchEdit { path, old: old.to_string(), new: new.to_string(), replace_all: item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false) }),
+                    Ok(path) => edits.push(files::BatchEdit {
+                        path,
+                        old: old.to_string(),
+                        new: new.to_string(),
+                        replace_all: item
+                            .get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    }),
                     Err(e) => return Some(Err(e)),
                 }
             }
             files::batch_edit_checkpointed(agent_dir, &edits)
         }
+        "apply_patch" => match apply_patch_plan(body, allowlist, agent_dir, bypass) {
+            Ok((plan, checked)) => {
+                let mut checkpoint_failed: Option<String> = None;
+                for write in &plan.writes {
+                    if write.original.is_some() {
+                        if let Some(path) = checked.get(&write.path) {
+                            if !files::checkpoint_before(agent_dir, path, "apply_patch") {
+                                checkpoint_failed = Some(write.path.clone());
+                            }
+                        }
+                    }
+                }
+                for delete in &plan.deletes {
+                    if let Some(path) = checked.get(&delete.path) {
+                        if !files::checkpoint_before(agent_dir, path, "apply_patch") {
+                            checkpoint_failed = Some(delete.path.clone());
+                        }
+                    }
+                }
+                if let Some(path) = checkpoint_failed {
+                    return Some(Err(format!(
+                        "apply_patch refused: checkpoint failed for {path}, nothing was changed"
+                    )));
+                }
+                let mut done_writes: Vec<&patch::PlannedWrite> = Vec::new();
+                let mut done_deletes: Vec<&patch::PlannedDelete> = Vec::new();
+                let mut failure: Option<String> = None;
+                for write in &plan.writes {
+                    let path = &checked[&write.path];
+                    match files::write_file(path, &write.content) {
+                        Ok(()) => done_writes.push(write),
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() {
+                    for delete in &plan.deletes {
+                        let path = &checked[&delete.path];
+                        match files::delete_file(path) {
+                            Ok(()) => done_deletes.push(delete),
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                match failure {
+                    None => Ok(serde_json::json!({
+                        "ok": true,
+                        "written": plan.writes.iter().map(|w| w.path.clone()).collect::<Vec<_>>(),
+                        "deleted": plan.deletes.iter().map(|d| d.path.clone()).collect::<Vec<_>>(),
+                        "preview": plan.preview,
+                    })),
+                    Some(e) => {
+                        let mut rollback_failed = Vec::new();
+                        for delete in done_deletes {
+                            if files::write_file(&checked[&delete.path], &delete.original).is_err()
+                            {
+                                rollback_failed.push(delete.path.clone());
+                            }
+                        }
+                        for write in done_writes {
+                            let path = &checked[&write.path];
+                            let restored = match &write.original {
+                                Some(original) => files::write_file(path, original),
+                                None => files::delete_file(path),
+                            };
+                            if restored.is_err() {
+                                rollback_failed.push(write.path.clone());
+                            }
+                        }
+                        if rollback_failed.is_empty() {
+                            Err(format!("apply_patch failed and was rolled back: {e}"))
+                        } else {
+                            Err(format!(
+                                "apply_patch failed: {e}; rollback_failed for {}",
+                                rollback_failed.join(", ")
+                            ))
+                        }
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        },
         "search_files" => {
             let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
             if query.is_empty() {
@@ -831,6 +1117,7 @@ pub(crate) fn run_file_tool(
                         Some(sink),
                         output_offset,
                         output_length,
+                        sandbox_policy,
                     );
                     let result = match full {
                         Ok((value, stdout, stderr)) => {
@@ -884,6 +1171,7 @@ pub(crate) fn run_tool(
     jobs: &std::sync::Arc<jobs::JobManager>,
     watchers: &std::sync::Arc<watch::WatchManager>,
     port: u16,
+    sandbox_policy: &sandbox::SandboxPolicy,
 ) -> Result<serde_json::Value, String> {
     if tool == "update_check" {
         let release = update::check_latest(agent_dir)?;
@@ -908,15 +1196,40 @@ pub(crate) fn run_tool(
         }));
     }
     if tool.starts_with("job_") || tool == "list_processes" || tool == "kill_process" {
-        return run_job_tool(tool, body, allowlist, agent_dir, bypass, terminal, jobs);
+        return run_job_tool(
+            tool,
+            body,
+            allowlist,
+            agent_dir,
+            bypass,
+            terminal,
+            jobs,
+            sandbox_policy,
+        );
     }
     if tool.starts_with("term_") {
-        return run_term_tool(tool, body, allowlist, agent_dir, bypass, term_session);
+        return run_term_tool(
+            tool,
+            body,
+            allowlist,
+            agent_dir,
+            bypass,
+            term_session,
+            sandbox_policy,
+        );
     }
     if tool.starts_with("watch_") {
         return run_watch_tool(tool, body, allowlist, agent_dir, bypass, watchers);
     }
-    if let Some(result) = run_file_tool(tool, body, allowlist, agent_dir, bypass, terminal) {
+    if let Some(result) = run_file_tool(
+        tool,
+        body,
+        allowlist,
+        agent_dir,
+        bypass,
+        terminal,
+        sandbox_policy,
+    ) {
         return result;
     }
     run_gui_tool(tool, body)
@@ -932,6 +1245,7 @@ pub(crate) fn run_job_tool(
     bypass: bool,
     terminal: &std::sync::Arc<Mutex<Terminal>>,
     jobs: &std::sync::Arc<jobs::JobManager>,
+    sandbox_policy: &sandbox::SandboxPolicy,
 ) -> Result<serde_json::Value, String> {
     let job_id = body.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0);
     match tool {
@@ -959,7 +1273,7 @@ pub(crate) fn run_job_tool(
                         .unwrap()
                         .finish(session_id, exit_code, false, false);
                 });
-            match jobs.start(command, &cwd, Some(sink), Some(on_finish)) {
+            match jobs.start(command, &cwd, Some(sink), Some(on_finish), sandbox_policy) {
                 Ok(value) => Ok(value),
                 Err(message) => {
                     terminal
@@ -1008,6 +1322,7 @@ pub(crate) fn run_term_tool(
     agent_dir: &std::path::Path,
     bypass: bool,
     term_session: &std::sync::Arc<term::SessionManager>,
+    sandbox_policy: &sandbox::SandboxPolicy,
 ) -> Result<serde_json::Value, String> {
     let name = body
         .get("name")
@@ -1028,7 +1343,7 @@ pub(crate) fn run_term_tool(
             } else {
                 files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?
             };
-            term_session.start(name, &cwd)
+            term_session.start(name, &cwd, sandbox_policy)
         }
         "term_send" => {
             let text = body
@@ -1103,7 +1418,10 @@ pub(crate) fn screenshot_value(
     if let Some(index) = body.get("monitor").and_then(|v| v.as_u64()) {
         let monitors = win_gui::list_monitors();
         let monitor = monitors.get(index as usize).ok_or_else(|| {
-            format!("bad_request: monitor {index} does not exist, {} monitors", monitors.len())
+            format!(
+                "bad_request: monitor {index} does not exist, {} monitors",
+                monitors.len()
+            )
         })?;
         work = gui::crop_rgba(&work, monitor.x, monitor.y, monitor.width, monitor.height)?;
     }
@@ -1131,7 +1449,10 @@ pub(crate) fn screenshot_value(
 }
 
 #[cfg(windows)]
-pub(crate) fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+pub(crate) fn run_gui_tool(
+    tool: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     match tool {
         "screenshot" => {
             let frame = win_gui::capture()?;
@@ -1139,9 +1460,13 @@ pub(crate) fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde
         }
         "wait_for_visual_change" => {
             let baseline = body.get("baseline_hash").and_then(|v| v.as_str());
-            let timeout_ms = body.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000);
+            let timeout_ms = body
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10000);
             let poll_ms = body.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(250);
-            let change = gui::wait_for_visual_change(baseline, timeout_ms, poll_ms, win_gui::capture)?;
+            let change =
+                gui::wait_for_visual_change(baseline, timeout_ms, poll_ms, win_gui::capture)?;
             let mut value = change.to_json();
             if let Some(frame) = &change.frame {
                 let shot = screenshot_value(frame, win::cursor_pos(), body)?;
@@ -1288,7 +1613,9 @@ pub(crate) fn run_batch(body: &serde_json::Value) -> Result<serde_json::Value, S
     let epoch = BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let mut results = Vec::new();
     for (i, action) in actions.iter().enumerate() {
-        if BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch || crate::cancel_requested() {
+        if BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
+            || crate::cancel_requested()
+        {
             results.push(
                 serde_json::json!({"index": i, "ok": false, "error": "stopped by kill switch"}),
             );
@@ -1334,7 +1661,10 @@ pub(crate) fn run_batch(body: &serde_json::Value) -> Result<serde_json::Value, S
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_gui_tool(_tool: &str, _body: &serde_json::Value) -> Result<serde_json::Value, String> {
+pub(crate) fn run_gui_tool(
+    _tool: &str,
+    _body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     Err("muse-host-agent runs on Windows only".to_string())
 }
 
@@ -1386,4 +1716,3 @@ pub(crate) fn is_elevated() -> bool {
 pub(crate) fn is_elevated() -> bool {
     false
 }
-

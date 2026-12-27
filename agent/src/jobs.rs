@@ -54,6 +54,9 @@ struct Job {
     started: Instant,
     started_unix: u64,
     state: Mutex<JobState>,
+    /// Sandbox job guard: dropping or terminating it kills
+    /// the whole tree. None for journal-restored jobs.
+    guard: Option<crate::sandbox::JobGuard>,
 }
 
 /// One journaled job. Metadata only: output content is never
@@ -272,9 +275,8 @@ impl JobManager {
                         if let Some(scanned) = scan_highest_id(&text, "next_id") {
                             next_id = next_id.max(scanned);
                         }
-                        degraded = Some(
-                            "job journal meta corrupt, next_id recovered by scan".to_string(),
-                        );
+                        degraded =
+                            Some("job journal meta corrupt, next_id recovered by scan".to_string());
                     }
                 }
             }
@@ -298,18 +300,13 @@ impl JobManager {
                                 cwd: entry.cwd,
                                 started: Instant::now(),
                                 started_unix: entry.started_unix,
+                                guard: None,
                                 state: Mutex::new(JobState {
                                     running: false,
-                                    exit_code: if interrupted {
-                                        None
-                                    } else {
-                                        entry.exit_code
-                                    },
+                                    exit_code: if interrupted { None } else { entry.exit_code },
                                     cancelled: entry.cancelled,
                                     interrupted,
-                                    duration: entry
-                                        .duration_secs
-                                        .map(Duration::from_secs_f64),
+                                    duration: entry.duration_secs.map(Duration::from_secs_f64),
                                     stdout: Vec::new(),
                                     stderr: Vec::new(),
                                     stdout_total: entry.stdout_total_bytes,
@@ -326,10 +323,7 @@ impl JobManager {
                     // Quarantine the corrupt file instead of
                     // overwriting it: the evidence stays on disk
                     // and the fresh journal starts clean.
-                    let quarantine = agent_dir.join(format!(
-                        "jobs-corrupt-{}.json",
-                        now_unix()
-                    ));
+                    let quarantine = agent_dir.join(format!("jobs-corrupt-{}.json", now_unix()));
                     let quarantined = std::fs::rename(&journal_path, &quarantine).is_ok();
                     degraded = Some(format!(
                         "job journal corrupt ({e}), {} next_id preserved at {next_id}",
@@ -400,6 +394,7 @@ impl JobManager {
         cwd: &Path,
         sink: Option<files::OutputSink>,
         on_finish: Option<Arc<dyn Fn(Option<i32>) + Send + Sync>>,
+        sandbox_policy: &crate::sandbox::SandboxPolicy,
     ) -> Result<serde_json::Value, String> {
         if self.journal_blocked {
             return Err(format!(
@@ -419,26 +414,11 @@ impl JobManager {
                 ));
             }
         }
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new(crate::files::shell_program());
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-        let mut child = cmd
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let spec = crate::sandbox::shell_spec(crate::files::shell_program(), command, cwd);
+        let mut child = crate::sandbox::spawn_sandboxed(sandbox_policy.clone(), &spec)
             .map_err(|e| format!("spawn failed: {e}"))?;
         let pid = child.id();
+        let guard = child.job_guard();
         let id = {
             let mut next = self.next_id.lock().unwrap();
             let id = *next;
@@ -455,6 +435,7 @@ impl JobManager {
             cwd: cwd.to_string_lossy().to_string(),
             started: Instant::now(),
             started_unix: now_unix(),
+            guard,
             state: Mutex::new(JobState {
                 running: true,
                 exit_code: None,
@@ -487,10 +468,10 @@ impl JobManager {
                 }
             }
         }
-        if let Some(pipe) = child.stdout.take() {
+        if let Some(pipe) = child.take_stdout() {
             drain(pipe, false, job.clone(), sink.clone());
         }
-        if let Some(pipe) = child.stderr.take() {
+        if let Some(pipe) = child.take_stderr() {
             drain(pipe, true, job.clone(), sink);
         }
         {
@@ -528,6 +509,7 @@ impl JobManager {
             "job_id": id,
             "pid": pid,
             "running": true,
+            "sandbox": sandbox_policy.level.as_str(),
         }))
     }
 
@@ -601,6 +583,9 @@ impl JobManager {
             }
             state.cancelled = true;
         }
+        if let Some(guard) = &job.guard {
+            guard.terminate(1);
+        }
         kill_tree(job.pid);
         let _ = self.persist();
         Ok(serde_json::json!({
@@ -622,6 +607,9 @@ impl JobManager {
                 state.running
             };
             if running {
+                if let Some(guard) = &job.guard {
+                    guard.terminate(1);
+                }
                 kill_tree(job.pid);
             }
         }
@@ -856,7 +844,15 @@ mod tests {
         let command = "Write-Output hello-job; Write-Output second";
         #[cfg(not(windows))]
         let command = "echo hello-job; echo second";
-        let started = manager.start(command, &cwd, None, None).unwrap();
+        let started = manager
+            .start(
+                command,
+                &cwd,
+                None,
+                None,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         let id = started["job_id"].as_u64().unwrap();
         assert!(started["pid"].as_u64().unwrap() > 0);
         let status = wait_done(&manager, id);
@@ -887,7 +883,15 @@ mod tests {
         let command = "Start-Sleep -Seconds 60";
         #[cfg(not(windows))]
         let command = "sleep 60";
-        let started = manager.start(command, &cwd, None, None).unwrap();
+        let started = manager
+            .start(
+                command,
+                &cwd,
+                None,
+                None,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         let id = started["job_id"].as_u64().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let cancelled = manager.cancel(id).unwrap();
@@ -939,10 +943,26 @@ mod tests {
         let (quick, slow) = ("echo done-job", "sleep 60");
         let (done_id, running_id) = {
             let manager = JobManager::with_journal(&dir).unwrap();
-            let done = manager.start(quick, &cwd, None, None).unwrap();
+            let done = manager
+                .start(
+                    quick,
+                    &cwd,
+                    None,
+                    None,
+                    &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+                )
+                .unwrap();
             let done_id = done["job_id"].as_u64().unwrap();
             assert_eq!(wait_done(&manager, done_id)["state"], "finished");
-            let running = manager.start(slow, &cwd, None, None).unwrap();
+            let running = manager
+                .start(
+                    slow,
+                    &cwd,
+                    None,
+                    None,
+                    &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+                )
+                .unwrap();
             let running_id = running["job_id"].as_u64().unwrap();
             assert!(running_id > done_id);
             // Simulate the agent dying: drop without cancelling.
@@ -992,7 +1012,15 @@ mod tests {
         let page = manager.output(done_id, 0, None).unwrap();
         assert_eq!(page["state"], "finished");
         // Next id continues past the journal, never reuses.
-        let next = manager.start(quick, &cwd, None, None).unwrap();
+        let next = manager
+            .start(
+                quick,
+                &cwd,
+                None,
+                None,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         assert_eq!(next["job_id"].as_u64(), Some(running_id + 1));
         wait_done(&manager, running_id + 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1034,7 +1062,15 @@ mod tests {
         let command = "Write-Output secret-token";
         #[cfg(not(windows))]
         let command = "echo secret-token";
-        let started = manager.start(command, &cwd, None, None).unwrap();
+        let started = manager
+            .start(
+                command,
+                &cwd,
+                None,
+                None,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         assert_eq!(started["job_id"].as_u64(), Some(42));
         let status = wait_done(&manager, 42);
         assert!(
@@ -1058,7 +1094,15 @@ mod tests {
         let manager = JobManager::degraded("journal gone".to_string());
         assert_eq!(manager.degraded_reason().as_deref(), Some("journal gone"));
         let cwd = std::env::current_dir().unwrap();
-        let err = manager.start("echo hi", &cwd, None, None).unwrap_err();
+        let err = manager
+            .start(
+                "echo hi",
+                &cwd,
+                None,
+                None,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap_err();
         assert!(err.contains("refusing"), "{err}");
     }
 

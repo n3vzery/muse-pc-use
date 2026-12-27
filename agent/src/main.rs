@@ -12,15 +12,19 @@
 mod config;
 mod dashboard;
 mod files;
-mod server;
-mod tools;
 mod gui;
+mod hooks;
 mod jobs;
 mod mcp;
+mod patch;
+mod plan;
 mod relay_client;
 mod resources;
+mod sandbox;
+mod server;
 mod term;
 mod timeline;
+mod tools;
 mod tunnel;
 mod update;
 mod watch;
@@ -34,13 +38,13 @@ mod win_gui;
 use base64::Engine;
 pub(crate) use config::*;
 pub(crate) use dashboard::*;
-pub(crate) use server::*;
-pub(crate) use tools::*;
 use serde::Serialize;
+pub(crate) use server::*;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use tools::*;
 
 thread_local! {
     static CANCEL_FLAG: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
@@ -122,6 +126,9 @@ pub(crate) struct State {
     pub(crate) update_status: String,
     /// Process start, for agent uptime in health and dashboard.
     pub(crate) started_at: Instant,
+    /// Approved plans (plan approval), memory only, revoked on
+    /// kill switch and Observe like session approvals.
+    pub(crate) plans: plan::PlanBook,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -406,15 +413,41 @@ pub(crate) struct HttpResponse {
     pub(crate) body: String,
 }
 impl HttpResponse {
-    pub(crate) fn empty(status: u16) -> Self { Self { status, headers: Vec::new(), body: String::new() } }
-    pub(crate) fn html(body: String) -> Self { Self { status: 200, headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())], body } }
-    pub(crate) fn redirect(to: &str) -> Self { Self { status: 303, headers: vec![("Location".into(), to.into())], body: String::new() } }
+    pub(crate) fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: String::new(),
+        }
+    }
+    pub(crate) fn html(body: String) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            body,
+        }
+    }
+    pub(crate) fn redirect(to: &str) -> Self {
+        Self {
+            status: 303,
+            headers: vec![("Location".into(), to.into())],
+            body: String::new(),
+        }
+    }
 }
 pub(crate) fn json_response(status: u16, body: String) -> HttpResponse {
-    HttpResponse { status, headers: vec![("Content-Type".into(), "application/json".into())], body }
+    HttpResponse {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body,
+    }
 }
 pub(crate) fn header_value<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
-    request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    request
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 /// Check the bearer key. Returns Err(status, body) on failure and applies
@@ -481,7 +514,9 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
 
-    if update::startup_rollback_check() { std::process::exit(0); }
+    if update::startup_rollback_check() {
+        std::process::exit(0);
+    }
     update::cleanup_old_exes();
     let dir = config_dir();
     let (config, config_path, pairing_key) = match load_or_create_config(&dir) {
@@ -536,11 +571,15 @@ fn main() {
         tailscale_serve: None,
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
-        jobs: std::sync::Arc::new(jobs::JobManager::with_journal(&dir).unwrap_or_else(|e| { eprintln!("muse-host-agent: job journal unavailable, degraded: {e}"); jobs::JobManager::degraded(format!("job journal unavailable: {e}")) })),
+        jobs: std::sync::Arc::new(jobs::JobManager::with_journal(&dir).unwrap_or_else(|e| {
+            eprintln!("muse-host-agent: job journal unavailable, degraded: {e}");
+            jobs::JobManager::degraded(format!("job journal unavailable: {e}"))
+        })),
         watchers: std::sync::Arc::new(watch::WatchManager::new()),
         update_available: None,
         update_status: "not checked yet".to_string(),
         started_at: Instant::now(),
+        plans: plan::PlanBook::default(),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -646,6 +685,7 @@ fn main() {
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
                 state.session_approvals.clear();
+                state.plans.revoke_all(server::now_unix());
                 for pending in state.pending.iter_mut() {
                     if pending.decision.is_none() {
                         pending.decision = Some(false);
@@ -695,7 +735,11 @@ mod tests {
             crypto: CryptoConfig::default(),
             approval_rules: Vec::new(),
             timeline_thumbnails: false,
-            relay_url: String::new(), relay_token: String::new(), relay_id: String::new(),
+            relay_url: String::new(),
+            relay_token: String::new(),
+            relay_id: String::new(),
+            sandbox_level: String::new(),
+            hooks: hooks::HooksConfig::default(),
         }
     }
 
@@ -809,6 +853,7 @@ mod tests {
             update_available: None,
             update_status: "not checked yet".to_string(),
             started_at: Instant::now(),
+            plans: plan::PlanBook::default(),
         }
     }
 
@@ -953,8 +998,8 @@ mod tests {
     #[test]
     fn log_line_cannot_forge_history_entries() {
         let mut state = test_state();
-        state.log_path = std::env::temp_dir()
-            .join(format!("muse-pc-use-log-test-{}.log", std::process::id()));
+        state.log_path =
+            std::env::temp_dir().join(format!("muse-pc-use-log-test-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&state.log_path);
         state.log(
             "run_command",

@@ -73,6 +73,16 @@ pub(crate) struct Config {
     pub(crate) relay_token: String,
     #[serde(default)]
     pub(crate) relay_id: String,
+    /// Shell sandbox level for Approve/Auto/Observe: empty or
+    /// "level1" (default, job containment + clean env), "level2"
+    /// (write-restricted token, opt-in), "off" only by dashboard.
+    /// Turbo ignores this and stays bypass. Dashboard only.
+    #[serde(default)]
+    pub(crate) sandbox_level: String,
+    /// PreToolUse/PostToolUse hooks, dashboard-edited only.
+    /// Never accepted from the API or tool params.
+    #[serde(default)]
+    pub(crate) hooks: hooks::HooksConfig,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -306,6 +316,8 @@ pub(crate) fn load_or_create_config(
         relay_url: String::new(),
         relay_token: String::new(),
         relay_id: String::new(),
+        sandbox_level: String::new(),
+        hooks: hooks::HooksConfig::default(),
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -365,6 +377,8 @@ mod tests {
             relay_url: String::new(),
             relay_token: String::new(),
             relay_id: String::new(),
+            sandbox_level: String::new(),
+            hooks: hooks::HooksConfig::default(),
         }
     }
 

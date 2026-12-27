@@ -121,7 +121,12 @@ impl SessionManager {
             .any(Self::session_running)
     }
 
-    pub fn start(&self, name: &str, cwd: &Path) -> Result<serde_json::Value, String> {
+    pub fn start(
+        &self,
+        name: &str,
+        cwd: &Path,
+        sandbox_policy: &crate::sandbox::SandboxPolicy,
+    ) -> Result<serde_json::Value, String> {
         if !valid_session_name(name) {
             return Err(
                 "bad_request: session name must be 1-32 chars of a-z, 0-9, - or _".to_string(),
@@ -140,7 +145,7 @@ impl SessionManager {
             ));
         }
         let buffer = Arc::new(Mutex::new(OutputBuffer::new(SESSION_BUFFER_CAP)));
-        let (backend, pid) = Backend::spawn(cwd, buffer.clone())?;
+        let (backend, pid) = Backend::spawn(cwd, buffer.clone(), sandbox_policy)?;
         sessions.insert(
             name.to_string(),
             Session {
@@ -157,6 +162,7 @@ impl SessionManager {
             "cwd": cwd.to_string_lossy(),
             "pid": pid,
             "next_offset": 0,
+            "sandbox": sandbox_policy.level.as_str(),
         }))
     }
 
@@ -322,6 +328,7 @@ struct Backend {
     hpcon: isize,
     input_write: isize,
     process: isize,
+    guard: Option<crate::sandbox::JobGuard>,
 }
 
 #[cfg(windows)]
@@ -332,16 +339,16 @@ impl Backend {
     fn spawn(
         cwd: &Path,
         buffer: Arc<Mutex<OutputBuffer>>,
+        sandbox_policy: &crate::sandbox::SandboxPolicy,
     ) -> Result<(Backend, Option<u32>), String> {
-        use windows::core::{PCWSTR, PWSTR};
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::Storage::FileSystem::ReadFile;
         use windows::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD};
         use windows::Win32::System::Pipes::CreatePipe;
         use windows::Win32::System::Threading::{
-            CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
             UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
         };
 
         unsafe {
@@ -386,42 +393,44 @@ impl Backend {
             // invalid std handles the shell inherits the agent's
             // handles instead and exits immediately with no output
             // (seen in Windows CI, exit before first prompt).
-            startup.StartupInfo.dwFlags =
-                windows::Win32::System::Threading::STARTF_USESTDHANDLES;
+            startup.StartupInfo.dwFlags = windows::Win32::System::Threading::STARTF_USESTDHANDLES;
             startup.StartupInfo.hStdInput = HANDLE(-1isize as *mut core::ffi::c_void);
             startup.StartupInfo.hStdOutput = HANDLE(-1isize as *mut core::ffi::c_void);
             startup.StartupInfo.hStdError = HANDLE(-1isize as *mut core::ffi::c_void);
 
-            let mut cmdline: Vec<u16> = "powershell.exe -NoLogo -NoProfile"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let cwd_wide: Vec<u16> = cwd
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut process_info = PROCESS_INFORMATION::default();
-            let created = CreateProcessW(
-                PCWSTR::null(),
-                Some(PWSTR(cmdline.as_mut_ptr())),
-                None,
-                None,
-                false,
-                EXTENDED_STARTUPINFO_PRESENT,
-                None,
-                PCWSTR(cwd_wide.as_ptr()),
-                &startup.StartupInfo,
-                &mut process_info,
+            // Sandbox spawn with the ConPTY startup info: job
+            // containment and clean env in Approve/Auto, plain
+            // only in Turbo. Failure never retries unsandboxed.
+            let prepared = match crate::sandbox::PreparedSandbox::prepare(sandbox_policy.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    DeleteProcThreadAttributeList(attr_list);
+                    ClosePseudoConsole(hpcon);
+                    let _ = CloseHandle(input_write);
+                    let _ = CloseHandle(output_read);
+                    return Err(format!("sandbox prepare: {e}"));
+                }
+            };
+            let spec = crate::sandbox::SpawnSpec::new("powershell.exe")
+                .args(["-NoLogo", "-NoProfile"])
+                .cwd(cwd.to_path_buf());
+            let spawned = prepared.spawn_with_startup(
+                &spec,
+                &mut startup.StartupInfo,
+                EXTENDED_STARTUPINFO_PRESENT.0,
+                true,
             );
             DeleteProcThreadAttributeList(attr_list);
-            if let Err(e) = created {
-                ClosePseudoConsole(hpcon);
-                let _ = CloseHandle(input_write);
-                let _ = CloseHandle(output_read);
-                return Err(format!("CreateProcessW powershell: {e}"));
-            }
-            let _ = CloseHandle(process_info.hThread);
+            let spawned = match spawned {
+                Ok(s) => s,
+                Err(e) => {
+                    ClosePseudoConsole(hpcon);
+                    let _ = CloseHandle(input_write);
+                    let _ = CloseHandle(output_read);
+                    return Err(format!("CreateProcessW powershell: {e}"));
+                }
+            };
+            let (pid, process_handle, guard, _report) = spawned.into_parts();
 
             // Reader thread: ConPTY output into the ring buffer.
             let output_handle = output_read.0 as isize;
@@ -445,9 +454,10 @@ impl Backend {
                 Backend {
                     hpcon: hpcon.0,
                     input_write: input_write.0 as isize,
-                    process: process_info.hProcess.0 as isize,
+                    process: process_handle,
+                    guard,
                 },
-                Some(process_info.dwProcessId),
+                Some(pid),
             ))
         }
     }
@@ -506,6 +516,9 @@ impl Backend {
         use windows::Win32::System::Console::{ClosePseudoConsole, HPCON};
         use windows::Win32::System::Threading::TerminateProcess;
         unsafe {
+            if let Some(guard) = &self.guard {
+                guard.terminate(1);
+            }
             let process = HANDLE(self.process as *mut core::ffi::c_void);
             let _ = TerminateProcess(process, 1);
             ClosePseudoConsole(HPCON(self.hpcon));
@@ -519,8 +532,8 @@ impl Backend {
 
 #[cfg(not(windows))]
 struct Backend {
-    child: Mutex<std::process::Child>,
-    stdin: std::process::ChildStdin,
+    child: Mutex<crate::sandbox::SandboxedChild>,
+    stdin: std::fs::File,
 }
 
 #[cfg(not(windows))]
@@ -528,26 +541,22 @@ impl Backend {
     fn spawn(
         cwd: &Path,
         buffer: Arc<Mutex<OutputBuffer>>,
+        sandbox_policy: &crate::sandbox::SandboxPolicy,
     ) -> Result<(Backend, Option<u32>), String> {
         use std::io::Read;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("sh")
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let spec = crate::sandbox::SpawnSpec::new("sh")
+            .cwd(cwd.to_path_buf())
+            .stdin(crate::sandbox::StdioKind::Piped);
+        let mut child = crate::sandbox::spawn_sandboxed(sandbox_policy.clone(), &spec)
             .map_err(|e| format!("spawn sh: {e}"))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdin = child.take_stdin().ok_or("no stdin")?;
         for pipe in [
             child
-                .stdout
-                .take()
+                .take_stdout()
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
             child
-                .stderr
-                .take()
+                .take_stderr()
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
         ]
         .into_iter()
@@ -641,7 +650,6 @@ mod tests {
         assert_eq!(next, 13);
     }
 
-
     fn wait_for(manager: &SessionManager, offset: u64, needle: &str) -> (u64, String) {
         wait_for_polls(manager, offset, needle, 150)
     }
@@ -668,10 +676,18 @@ mod tests {
     fn session_persists_state_and_answers_prompt() {
         // Runs on the dev pipe backend locally and on ConPTY in
         // Windows CI: same assertions, shell syntax differs.
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start(DEFAULT_SESSION, &cwd).unwrap();
+        manager
+            .start(
+                DEFAULT_SESSION,
+                &cwd,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         // Wait for the shell to be ready before typing: input sent
         // during PowerShell startup can be dropped by ConPTY.
         #[cfg(windows)]
@@ -683,12 +699,16 @@ mod tests {
             manager.send(DEFAULT_SESSION, "$x = 41", true).unwrap();
             let (next, _) = wait_for(&manager, offset, "PS ");
             offset = next;
-            manager.send(DEFAULT_SESSION, "Write-Output ($x + 1)", true).unwrap();
+            manager
+                .send(DEFAULT_SESSION, "Write-Output ($x + 1)", true)
+                .unwrap();
         }
         #[cfg(not(windows))]
         {
             manager.send(DEFAULT_SESSION, "x=41", true).unwrap();
-            manager.send(DEFAULT_SESSION, "echo $((x + 1))", true).unwrap();
+            manager
+                .send(DEFAULT_SESSION, "echo $((x + 1))", true)
+                .unwrap();
         }
         let (_, seen) = wait_for(&manager, offset, "42");
         assert!(seen.contains("42"), "session output: {seen}");
@@ -699,15 +719,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn conpty_prompt_and_interrupt() {
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start(DEFAULT_SESSION, &cwd).unwrap();
+        manager
+            .start(
+                DEFAULT_SESSION,
+                &cwd,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
         let (offset, _) = wait_for(&manager, 0, "PS ");
         // Interactive prompt answered through term_send. The marker
         // is computed, so the echoed input line cannot fake success.
         manager
-            .send(DEFAULT_SESSION, "$a = Read-Host 'answer'; Write-Output ('got:' + $a)", true)
+            .send(
+                DEFAULT_SESSION,
+                "$a = Read-Host 'answer'; Write-Output ('got:' + $a)",
+                true,
+            )
             .unwrap();
         let (offset, seen) = wait_for(&manager, offset, "answer");
         assert!(seen.contains("answer"), "prompt output: {seen}");
@@ -726,7 +758,9 @@ mod tests {
         }
         assert!(seen.contains("got:yes"), "prompt answer output: {seen}");
         // Interrupt a sleep, then the shell must answer again.
-        manager.send(DEFAULT_SESSION, "Start-Sleep -Seconds 30", true).unwrap();
+        manager
+            .send(DEFAULT_SESSION, "Start-Sleep -Seconds 30", true)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(1000));
         // Ctrl+C can land before the sleep starts on a slow runner;
         // retry until the prompt comes back.
@@ -763,12 +797,32 @@ mod tests {
         assert!(!valid_session_name(""));
         assert!(!valid_session_name("../evil"));
         assert!(!valid_session_name("a b"));
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manager = SessionManager::new();
         let cwd = std::env::current_dir().unwrap();
-        manager.start("one", &cwd).unwrap();
-        manager.start("two", &cwd).unwrap();
-        assert!(manager.start("one", &cwd).is_err());
+        manager
+            .start(
+                "one",
+                &cwd,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
+        manager
+            .start(
+                "two",
+                &cwd,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off),
+            )
+            .unwrap();
+        assert!(manager
+            .start(
+                "one",
+                &cwd,
+                &crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off)
+            )
+            .is_err());
         let status = manager.status("one");
         assert_eq!(status["sessions"].as_array().unwrap().len(), 2);
         manager.stop("one");
