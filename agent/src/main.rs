@@ -475,6 +475,7 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
 
+    if update::startup_rollback_check() { std::process::exit(0); }
     update::cleanup_old_exes();
     let dir = config_dir();
     let (config, config_path, pairing_key) = match load_or_create_config(&dir) {
@@ -565,6 +566,7 @@ fn main() {
     // Port bound, this process is the agent: clear stop and
     // coordination flags, record the pid, ensure a watchdog.
     watchdog::agent_startup(&dir, port);
+    update::mark_first_health_ok();
     if std::env::args().any(|a| a == "--open-dashboard") {
         #[cfg(windows)]
         win::open_dashboard(port);

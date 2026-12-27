@@ -80,6 +80,55 @@ const MAX_RESTARTS_PER_HOUR: usize = 10;
 const UPDATE_PAUSE_MAX_AGE_SECS: u64 = 600;
 const GRACE_MAX_AGE_SECS: u64 = 120;
 const LOG_CAP_BYTES: u64 = 256 * 1024;
+/// Agent action log (actions.log, appended in main.rs State::log)
+/// rotation budget: rotate at 4 MB, keep 3 rotations, so the log
+/// family stays under about 16 MB on disk.
+pub const LOG_ROTATE_CAP_BYTES: u64 = 4 * 1024 * 1024;
+pub const LOG_ROTATIONS: usize = 3;
+
+/// Rotate `path` when it exceeds `cap_bytes`: path -> path.1,
+/// path.1 -> path.2, ... keeping `keep` numbered rotations and
+/// dropping the oldest. Best effort and silent, like every log
+/// write here: a failed rotation must never block the caller.
+/// Call before appending. Integration point for actions.log:
+/// main.rs State::log, before OpenOptions append, call
+/// watchdog::rotate_log_if_needed(&self.log_path,
+/// watchdog::LOG_ROTATE_CAP_BYTES, watchdog::LOG_ROTATIONS).
+pub fn rotate_log_if_needed(path: &Path, cap_bytes: u64, keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= cap_bytes {
+        return;
+    }
+    let rotated = |n: usize| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{n}"));
+        PathBuf::from(name)
+    };
+    let _ = std::fs::remove_file(rotated(keep));
+    for n in (1..keep).rev() {
+        let _ = std::fs::rename(rotated(n), rotated(n + 1));
+    }
+    // Legacy single rotation from before v0.13 (watchdog.log.old):
+    // adopt it as the oldest slot instead of orphaning it.
+    let mut legacy = path.as_os_str().to_os_string();
+    legacy.push(".old");
+    let legacy = PathBuf::from(legacy);
+    if legacy.exists() {
+        if rotated(keep).exists() {
+            // Chain already full: the legacy file is the oldest
+            // log, dropping it is normal rotation.
+            let _ = std::fs::remove_file(&legacy);
+        } else {
+            let _ = std::fs::rename(&legacy, rotated(keep));
+        }
+    }
+    let _ = std::fs::rename(path, rotated(1));
+}
 
 pub fn stop_flag(dir: &Path) -> PathBuf {
     dir.join("watchdog-stop.flag")
@@ -521,11 +570,7 @@ pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
 
 fn log_line(dir: &Path, message: &str) {
     let path = log_path(dir);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > LOG_CAP_BYTES {
-            let _ = std::fs::rename(&path, dir.join("watchdog.log.old"));
-        }
-    }
+    rotate_log_if_needed(&path, LOG_CAP_BYTES, LOG_ROTATIONS);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -995,6 +1040,52 @@ mod tests {
         let now = now_unix();
         assert!(flag_fresh(&flag, now, 600));
         assert!(!flag_fresh(&flag, now + 601, 600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_rotation_caps_and_keeps_three() {
+        let dir =
+            std::env::temp_dir().join(format!("muse-pc-use-rotation-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("actions.log");
+        // Under the cap: no rotation.
+        std::fs::write(&log, "small").unwrap();
+        rotate_log_if_needed(&log, 16, 3);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small");
+        assert!(!dir.join("actions.log.1").exists());
+        // Over the cap four times: keep .1 .2 .3, drop the oldest.
+        for generation in 1..=4 {
+            std::fs::write(&log, format!("generation-{generation}-padding")).unwrap();
+            rotate_log_if_needed(&log, 16, 3);
+            assert!(!log.exists(), "rotated away, next append recreates");
+        }
+        assert!(std::fs::read_to_string(dir.join("actions.log.1"))
+            .unwrap()
+            .contains("generation-4"));
+        assert!(std::fs::read_to_string(dir.join("actions.log.2"))
+            .unwrap()
+            .contains("generation-3"));
+        assert!(std::fs::read_to_string(dir.join("actions.log.3"))
+            .unwrap()
+            .contains("generation-2"));
+        assert!(!dir.join("actions.log.4").exists());
+        // Legacy watchdog.log.old is adopted, not orphaned.
+        let legacy_log = dir.join("watchdog.log");
+        std::fs::write(&legacy_log, "current-padding-over-cap").unwrap();
+        std::fs::write(dir.join("watchdog.log.old"), "legacy").unwrap();
+        rotate_log_if_needed(&legacy_log, 16, 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("watchdog.log.3")).unwrap(),
+            "legacy"
+        );
+        assert!(!dir.join("watchdog.log.old").exists());
+        // Missing file and keep=0 are silent no-ops.
+        rotate_log_if_needed(&dir.join("nope.log"), 16, 3);
+        std::fs::write(&log, "generation-x-padding").unwrap();
+        rotate_log_if_needed(&log, 16, 0);
+        assert!(log.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
