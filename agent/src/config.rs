@@ -1,5 +1,6 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Config {
@@ -62,6 +63,10 @@ pub(crate) struct Config {
     /// by the relay and the client only; it is never stored in
     /// this config. Neither token is the pairing key, and the
     /// agent token is never logged or rendered back.
+    /// Timeline thumbnails in the dashboard (v0.13 timeline).
+    /// Default off: capturing/storing thumbnails is opt-in.
+    #[serde(default)]
+    pub(crate) timeline_thumbnails: bool,
     #[serde(default)]
     pub(crate) relay_url: String,
     #[serde(default)]
@@ -171,14 +176,115 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(hex(&buf))
 }
 
-pub(crate) fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, Option<String>), String> {
+/// Atomic file replace: write a temp file in the same directory,
+/// flush it to disk, then rename over the target. A crash or power
+/// loss mid-write leaves either the old file or the new file,
+/// never a torn one. Rename within one directory is atomic on
+/// NTFS and POSIX; Rust std rename replaces an existing target
+/// file on Windows too (MoveFileEx with REPLACE_EXISTING).
+/// Shared by config save and the update journal.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
+    let write_tmp = || -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("write {tmp:?}: {e}"))?;
+        // fsync-ish: push the temp file contents to disk before the
+        // rename, so the renamed file cannot be an empty shell
+        // after a power loss. Directory fsync is not portable to
+        // Windows and is skipped.
+        file.sync_all().map_err(|e| format!("sync {tmp:?}: {e}"))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {tmp:?} to {path:?}: {e}")
+    })
+}
+
+pub(crate) fn config_bak_path(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    PathBuf::from(bak)
+}
+
+/// Degraded-config report: no State exists yet at load time, so
+/// this goes to stderr (same shape as the job-journal degraded
+/// line in main) and to actions.log, the persisted agent log the
+/// dashboard history reads. Never includes config contents: the
+/// file holds the key hash and the relay token.
+fn report_config_degraded(dir: &Path, message: &str) {
+    eprintln!("muse-host-agent: config degraded: {message}");
+    let log_path = dir.join("actions.log");
+    crate::watchdog::rotate_log_if_needed(
+        &log_path,
+        crate::watchdog::LOG_ROTATE_CAP_BYTES,
+        crate::watchdog::LOG_ROTATIONS,
+    );
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(file, "{} config - degraded: {message}", timestamp());
+    }
+}
+
+pub(crate) fn load_or_create_config(
+    dir: &PathBuf,
+) -> Result<(Config, PathBuf, Option<String>), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create config dir: {e}"))?;
     let path = dir.join("config.json");
-    if path.exists() {
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("read config: {e}"))?;
-        let config: Config =
-            serde_json::from_str(&text).map_err(|e| format!("parse config: {e}"))?;
-        return Ok((config, path, None));
+    let bak = config_bak_path(&path);
+    if path.exists() || bak.exists() {
+        // Main first; on a read or parse failure fall back to the
+        // last-good .bak instead of refusing to start. A missing
+        // main with a present .bak (crash between renames) takes
+        // the same path. Creating a fresh config here would mint
+        // a new pairing key and lock the owner out, so that only
+        // happens when neither file exists.
+        let main_result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("read config: {e}"))
+            .and_then(|text| {
+                serde_json::from_str::<Config>(&text)
+                    .map_err(|e| format!("parse config: {e}"))
+                    .map(|config| (config, text))
+            });
+        match main_result {
+            Ok((config, _)) => return Ok((config, path, None)),
+            Err(main_err) => {
+                let bak_text = std::fs::read_to_string(&bak)
+                    .map_err(|e| format!("{main_err}; read config backup: {e}"))?;
+                let config: Config = serde_json::from_str(&bak_text)
+                    .map_err(|e| format!("{main_err}; parse config backup: {e}"))?;
+                // Preserve the corrupt main for inspection, then
+                // restore main from the backup so the next save
+                // starts from a good file.
+                if path.exists() {
+                    let _ = std::fs::rename(
+                        &path,
+                        dir.join(format!("config.json.corrupt-{}", timestamp())),
+                    );
+                }
+                let _ = atomic_write(&path, bak_text.as_bytes());
+                report_config_degraded(
+                    dir,
+                    &format!("{main_err}; restored last good config from config.json.bak"),
+                );
+                return Ok((config, path, None));
+            }
+        }
     }
     // First run: generate the pairing key, store only its hash.
     let key = random_hex(32)?;
@@ -196,6 +302,7 @@ pub(crate) fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, O
         tunnel_enabled: false,
         crypto: CryptoConfig::default(),
         approval_rules: Vec::new(),
+        timeline_thumbnails: false,
         relay_url: String::new(),
         relay_token: String::new(),
         relay_id: String::new(),
@@ -206,7 +313,16 @@ pub(crate) fn load_or_create_config(dir: &PathBuf) -> Result<(Config, PathBuf, O
 
 pub(crate) fn save_config(path: &PathBuf, config: &Config) -> Result<(), String> {
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("write config: {e}"))
+    // Keep config.json.bak as the last good config: refresh it
+    // from the current main only when main still parses, so a
+    // corrupt main never overwrites a good backup. Backup failure
+    // does not block the save itself.
+    if let Ok(current) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<Config>(&current).is_ok() {
+            let _ = atomic_write(&config_bak_path(path), current.as_bytes());
+        }
+    }
+    atomic_write(path, text.as_bytes()).map_err(|e| format!("write config: {e}"))
 }
 
 pub(crate) fn timestamp() -> String {
@@ -218,3 +334,138 @@ pub(crate) fn timestamp() -> String {
     format!("{secs}")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pc-use-config-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_config(port: u16) -> Config {
+        Config {
+            port,
+            mode: default_mode(),
+            turbo_until: None,
+            turbo_persistent: false,
+            elevated_opt_in: false,
+            key_hash: sha256_hex("test-key"),
+            allowlist: Vec::new(),
+            autostart_asked: false,
+            autostart_default_done: false,
+            shortcut_version: String::new(),
+            tunnel_enabled: false,
+            crypto: CryptoConfig::default(),
+            approval_rules: Vec::new(),
+            timeline_thumbnails: false,
+            relay_url: String::new(),
+            relay_token: String::new(),
+            relay_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn timeline_thumbnails_defaults_off_for_old_configs() {
+        // A v0.12 config has no timeline_thumbnails field.
+        let old = serde_json::json!({"port": 8765, "key_hash": "abc"});
+        let config: Config = serde_json::from_value(old).unwrap();
+        assert!(!config.timeline_thumbnails);
+    }
+
+    #[test]
+    fn atomic_save_keeps_last_good_backup() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("config.json");
+        save_config(&path, &sample_config(1111)).unwrap();
+        assert!(
+            !config_bak_path(&path).exists(),
+            "no backup before a prior good main"
+        );
+        save_config(&path, &sample_config(2222)).unwrap();
+        let main: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let bak: Config =
+            serde_json::from_str(&std::fs::read_to_string(config_bak_path(&path)).unwrap())
+                .unwrap();
+        assert_eq!(main.port, 2222);
+        assert_eq!(bak.port, 1111, "bak holds the previous good config");
+        // No temp file is left behind by a successful save.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_main_falls_back_to_backup_and_restores() {
+        let dir = temp_dir("fallback");
+        let path = dir.join("config.json");
+        save_config(&path, &sample_config(1111)).unwrap();
+        save_config(&path, &sample_config(2222)).unwrap();
+        std::fs::write(&path, "{ torn write").unwrap();
+        let (config, loaded_path, key) = load_or_create_config(&dir).unwrap();
+        assert_eq!(config.port, 1111, "fell back to last good backup");
+        assert_eq!(loaded_path, path);
+        assert!(key.is_none(), "fallback must not mint a new pairing key");
+        // Main restored from backup, corrupt copy preserved, and
+        // the degraded state landed in actions.log.
+        let restored: Config =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(restored.port, 1111);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with("config.json.corrupt-")));
+        let log = std::fs::read_to_string(dir.join("actions.log")).unwrap();
+        assert!(log.contains("config - degraded"), "got: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_main_with_backup_loads_backup_not_fresh_key() {
+        let dir = temp_dir("missing-main");
+        let path = dir.join("config.json");
+        save_config(&path, &sample_config(1111)).unwrap();
+        save_config(&path, &sample_config(2222)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (config, _, key) = load_or_create_config(&dir).unwrap();
+        assert_eq!(config.port, 1111);
+        assert!(key.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_main_and_backup_refuses_instead_of_new_key() {
+        let dir = temp_dir("both-corrupt");
+        std::fs::write(dir.join("config.json"), "nope").unwrap();
+        std::fs::write(dir.join("config.json.bak"), "also nope").unwrap();
+        assert!(load_or_create_config(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_main_never_overwrites_good_backup_on_save() {
+        let dir = temp_dir("bak-guard");
+        let path = dir.join("config.json");
+        save_config(&path, &sample_config(1111)).unwrap();
+        save_config(&path, &sample_config(2222)).unwrap();
+        std::fs::write(&path, "{ torn").unwrap();
+        save_config(&path, &sample_config(3333)).unwrap();
+        let bak: Config =
+            serde_json::from_str(&std::fs::read_to_string(config_bak_path(&path)).unwrap())
+                .unwrap();
+        assert_eq!(
+            bak.port, 1111,
+            "good backup survived a save over corrupt main"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

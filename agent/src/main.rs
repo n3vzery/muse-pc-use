@@ -20,6 +20,7 @@ mod mcp;
 mod relay_client;
 mod resources;
 mod term;
+mod timeline;
 mod tunnel;
 mod update;
 mod watch;
@@ -356,6 +357,11 @@ impl State {
             sanitize(params),
             sanitize(result)
         );
+        watchdog::rotate_log_if_needed(
+            &self.log_path,
+            watchdog::LOG_ROTATE_CAP_BYTES,
+            watchdog::LOG_ROTATIONS,
+        );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -475,6 +481,7 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
 
+    if update::startup_rollback_check() { std::process::exit(0); }
     update::cleanup_old_exes();
     let dir = config_dir();
     let (config, config_path, pairing_key) = match load_or_create_config(&dir) {
@@ -565,6 +572,7 @@ fn main() {
     // Port bound, this process is the agent: clear stop and
     // coordination flags, record the pid, ensure a watchdog.
     watchdog::agent_startup(&dir, port);
+    update::mark_first_health_ok();
     if std::env::args().any(|a| a == "--open-dashboard") {
         #[cfg(windows)]
         win::open_dashboard(port);
@@ -686,6 +694,7 @@ mod tests {
             tunnel_enabled: false,
             crypto: CryptoConfig::default(),
             approval_rules: Vec::new(),
+            timeline_thumbnails: false,
             relay_url: String::new(), relay_token: String::new(), relay_id: String::new(),
         }
     }
