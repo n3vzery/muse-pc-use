@@ -1059,6 +1059,89 @@ fn undo_target_denied(state: &State, tool: &str, body: &serde_json::Value) -> bo
     })
 }
 
+/// Timeline record beside the action log. Summaries are the
+/// same redacted params_summary strings the log carries;
+/// timeline::record scrubs them again. Best effort only.
+fn tl(state: &State, kind: &str, tool: Option<&str>, summary: &str, result: &str) {
+    timeline::record(&state.agent_dir, kind, tool, summary, result, None, None, None);
+}
+
+/// GUI tools that change what is on screen, for timeline
+/// thumbnails. Reads, mouse move and clipboard set are out:
+/// they leave no visual change worth a frame.
+fn gui_mutating(tool: &str, body: &serde_json::Value) -> bool {
+    match tool {
+        "click" | "type_text" | "key" | "click_element" | "type_element" | "scroll" => true,
+        "batch" => body
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|actions| {
+                actions.iter().any(|action| {
+                    let inner = action.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    gui_mutating(inner, action)
+                })
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Capture one timeline thumbnail (longest side capped) when
+/// the opt-in is on. Best effort: capture or encode failure
+/// just leaves the event without a frame.
+fn capture_thumb(agent_dir: &std::path::Path, tag: &str) -> Option<String> {
+    if !timeline::thumbnails_enabled(agent_dir) {
+        return None;
+    }
+    let frame = capture_frame().ok()?;
+    let longest = frame.raw.width.max(frame.raw.height);
+    let scale = if longest > timeline::THUMB_MAX_DIM {
+        timeline::THUMB_MAX_DIM as f64 / longest as f64
+    } else {
+        1.0
+    };
+    let scaled = gui::scale_rgba(&frame.raw, scale);
+    let jpeg = gui::encode_jpeg(&scaled, 70).ok()?;
+    timeline::store_thumb(agent_dir, &jpeg, tag)
+}
+
+/// Checkpoint ids newest first, from the public list shape.
+fn checkpoint_ids(agent_dir: &std::path::Path) -> Vec<String> {
+    files::checkpoint_list(agent_dir)
+        .get("checkpoints")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Oldest checkpoint created since the before snapshot, so
+/// undo_to on it restores every file a batch touched, not
+/// just the last one.
+fn new_checkpoint_id(agent_dir: &std::path::Path, before: &[String]) -> Option<String> {
+    checkpoint_ids(agent_dir)
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .last()
+}
+
+/// One query-string field from a request URL, URL-decoded once.
+fn query_value(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if url_decode(k) == name {
+            Some(url_decode(v))
+        } else {
+            None
+        }
+    })
+}
+
 /// The single tool execution path for REST and MCP: Observe
 /// refusal, Approve cards, Auto destructive checks, Turbo bypass,
 /// allowlist and hard deny inside run_tool, logging with the same
@@ -1089,7 +1172,14 @@ pub(crate) fn execute_tool_cancellable(
     let summary = params_summary(tool, body);
     let (mode, gate) = {
         let mut state = state_mutex.lock().unwrap();
+        let mode_before = state.config.mode.clone();
         let mode = state.effective_mode();
+        if mode != mode_before {
+            // Turbo expiry lands here; the tray kill switch in
+            // main.rs also surfaces as a mode change on the next
+            // tool call, since main.rs owns that handler.
+            tl(&state, "mode", None, &format!("mode={mode}"), "ok");
+        }
         let now = now_unix();
         state
             .session_approvals
@@ -1106,6 +1196,7 @@ pub(crate) fn execute_tool_cancellable(
         let undo_target_denied = undo_target_denied(&state, tool, body);
         if gate == ApprovalGate::HardDeny || undo_target_denied {
             state.log(tool, &summary, "denied by approval rule");
+            tl(&state, "tool", Some(tool), &summary, "denied by approval rule");
             return Err(fail(
                 403,
                 "denied_by_rule",
@@ -1117,10 +1208,12 @@ pub(crate) fn execute_tool_cancellable(
             // Health goes through the same gate as every tool:
             // a deny rule on health hard-blocks it here, on
             // REST /v1/health and on the MCP health resource.
+            tl(&state, "tool", Some(tool), &summary, "ok");
             return Ok(health_value(&mut state));
         }
         if mode == "observe" && !is_read {
             state.log(tool, "-", "denied observe mode");
+            tl(&state, "tool", Some(tool), &summary, "denied observe mode");
             return Err(fail(
                 403,
                 "observe_mode",
@@ -1134,10 +1227,10 @@ pub(crate) fn execute_tool_cancellable(
         if tool == "batch" {
             if let Err(message) = gui::validate_batch(body) {
                 let (status, code, text) = tool_error(&message);
-                state_mutex
-                    .lock()
-                    .unwrap()
-                    .log(tool, &summary, "invalid batch");
+                let mut state = state_mutex.lock().unwrap();
+                state.log(tool, &summary, "invalid batch");
+                tl(&state, "tool", Some(tool), &summary, "invalid batch");
+                drop(state);
                 return Err(fail(status, code, text));
             }
         }
@@ -1158,8 +1251,8 @@ pub(crate) fn execute_tool_cancellable(
                     }
                 }
             }
-            match err { Some(e) => { let (status, code, text) = tool_error(&e); state_mutex.lock().unwrap().log(tool, &summary, "invalid batch edit"); return Err(fail(status, code, text)); }
-                None => match files::batch_edit_preview(&edits) { Ok(preview) => Some(preview), Err(message) => { let (status, code, text) = tool_error(&message); state_mutex.lock().unwrap().log(tool, &summary, "invalid batch edit"); return Err(fail(status, code, text)); } } }
+            match err { Some(e) => { let (status, code, text) = tool_error(&e); { let mut state = state_mutex.lock().unwrap(); state.log(tool, &summary, "invalid batch edit"); tl(&state, "tool", Some(tool), &summary, "invalid batch edit"); } return Err(fail(status, code, text)); }
+                None => match files::batch_edit_preview(&edits) { Ok(preview) => Some(preview), Err(message) => { let (status, code, text) = tool_error(&message); { let mut state = state_mutex.lock().unwrap(); state.log(tool, &summary, "invalid batch edit"); tl(&state, "tool", Some(tool), &summary, "invalid batch edit"); } return Err(fail(status, code, text)); } } }
         } else if tool == "edit_file" {
             let (allowlist, agent_dir) = {
                 let state = state_mutex.lock().unwrap();
@@ -1174,10 +1267,10 @@ pub(crate) fn execute_tool_cancellable(
                 Ok(preview) => Some(preview),
                 Err(message) => {
                     let (status, code, text) = tool_error(&message);
-                    state_mutex
-                        .lock()
-                        .unwrap()
-                        .log(tool, &summary, "invalid edit");
+                    let mut state = state_mutex.lock().unwrap();
+                    state.log(tool, &summary, "invalid edit");
+                    tl(&state, "tool", Some(tool), &summary, "invalid edit");
+                    drop(state);
                     return Err(fail(status, code, text));
                 }
             }
@@ -1237,9 +1330,13 @@ pub(crate) fn execute_tool_cancellable(
         let _ = take_session_template(id);
         let mut state = state_mutex.lock().unwrap();
         match decision {
-            Some(true) => state.log(tool, &summary, "approved"),
+            Some(true) => {
+                state.log(tool, &summary, "approved");
+                tl(&state, "approval", Some(tool), &summary, "approved");
+            }
             Some(false) => {
                 state.log(tool, &summary, "rejected");
+                tl(&state, "approval", Some(tool), &summary, "rejected");
                 return Err(fail(
                     403,
                     "rejected",
@@ -1248,6 +1345,7 @@ pub(crate) fn execute_tool_cancellable(
             }
             None => {
                 state.log(tool, &summary, "approval timeout");
+                tl(&state, "approval", Some(tool), &summary, "approval timeout");
                 return Err(fail(
                     403,
                     "approval_timeout",
@@ -1275,10 +1373,10 @@ pub(crate) fn execute_tool_cancellable(
             (mode_now, denied_now)
         };
         if denied_now {
-            state_mutex
-                .lock()
-                .unwrap()
-                .log(tool, &summary, "denied by approval rule after approval");
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "denied by approval rule after approval");
+            tl(&state, "tool", Some(tool), &summary, "denied by approval rule after approval");
+            drop(state);
             return Err(fail(
                 403,
                 "denied_by_rule",
@@ -1287,10 +1385,10 @@ pub(crate) fn execute_tool_cancellable(
             ));
         }
         if mode_now == "observe" && !is_read {
-            state_mutex
-                .lock()
-                .unwrap()
-                .log(tool, &summary, "denied observe mode after approval");
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "denied observe mode after approval");
+            tl(&state, "tool", Some(tool), &summary, "denied observe mode after approval");
+            drop(state);
             return Err(fail(
                 403,
                 "observe_mode",
@@ -1330,13 +1428,41 @@ pub(crate) fn execute_tool_cancellable(
             value
         });
         if let Some(value) = fresh {
-            state_mutex.lock().unwrap().log(tool, &summary, "ok buffer");
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "ok buffer");
+            tl(&state, "tool", Some(tool), &summary, "ok buffer");
+            drop(state);
             return Ok(value);
         }
     }
     if is_gui_tool(tool) {
         touch_watch(state_mutex);
     }
+    // Timeline hooks around the actual run: checkpoint ids
+    // before a file mutation (the diff after names the undo
+    // point), screen thumbnails before and after a GUI
+    // mutation when the opt-in is on.
+    let checkpoints_before = if matches!(
+        tool,
+        "write_file" | "edit_file" | "batch_edit" | "delete_file"
+    ) {
+        Some(checkpoint_ids(&agent_dir))
+    } else {
+        None
+    };
+    let undo_checkpoint_id = match tool {
+        "undo_to" => body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        "undo_last" => checkpoint_ids(&agent_dir).into_iter().next(),
+        _ => None,
+    };
+    let thumb_before = if gui_mutating(tool, body) {
+        capture_thumb(&agent_dir, "before")
+    } else {
+        None
+    };
     let result = run_tool(
         tool,
         body,
@@ -1349,13 +1475,51 @@ pub(crate) fn execute_tool_cancellable(
         &watchers,
         port,
     );
+    let thumb_after = if thumb_before.is_some() || gui_mutating(tool, body) {
+        capture_thumb(&agent_dir, "after")
+    } else {
+        None
+    };
+    let checkpoint_id = undo_checkpoint_id.or_else(|| {
+        checkpoints_before
+            .as_deref()
+            .and_then(|before| new_checkpoint_id(&agent_dir, before))
+    });
+    let kind = if matches!(tool, "undo_last" | "undo_to") {
+        "checkpoint"
+    } else {
+        "tool"
+    };
     match result {
         Ok(value) => {
-            state_mutex.lock().unwrap().log(tool, &summary, "ok");
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "ok");
+            timeline::record(
+                &state.agent_dir,
+                kind,
+                Some(tool),
+                &summary,
+                "ok",
+                checkpoint_id.as_deref(),
+                thumb_before.as_deref(),
+                thumb_after.as_deref(),
+            );
             Ok(value)
         }
         Err(message) => {
-            state_mutex.lock().unwrap().log(tool, &summary, "error");
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "error");
+            timeline::record(
+                &state.agent_dir,
+                kind,
+                Some(tool),
+                &summary,
+                "error",
+                checkpoint_id.as_deref(),
+                thumb_before.as_deref(),
+                thumb_after.as_deref(),
+            );
+            drop(state);
             let (status, code, message) = tool_error(&message);
             Err(fail(status, code, message))
         }
@@ -1607,9 +1771,66 @@ pub(crate) fn handle_with_origin(
         let mut state = state_mutex.lock().unwrap();
         return HttpResponse::html(dashboard_html(&mut state));
     }
+    // Timeline replay, local dashboard only: the guard above
+    // already 404s relay and remote traffic on /dashboard/*,
+    // the explicit origin check keeps that true if routes move.
+    if method == "GET" && path == "/dashboard/timeline.json" && origin.may_reach_dashboard() {
+        let agent_dir = state_mutex.lock().unwrap().agent_dir.clone();
+        let limit = query_value(&request.url, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(200);
+        let since = query_value(&request.url, "since").and_then(|v| v.parse::<u64>().ok());
+        let (events, degraded) = timeline::read(&agent_dir, limit, since);
+        return json_response(
+            200,
+            serde_json::json!({"events": events, "degraded": degraded}).to_string(),
+        );
+    }
+    if method == "GET" && origin.may_reach_dashboard() {
+        if let Some(name) = path.strip_prefix("/dashboard/thumb/") {
+            let agent_dir = state_mutex.lock().unwrap().agent_dir.clone();
+            // HttpResponse bodies are text; the JPEG crosses as
+            // base64 with a marker header and axum_handler
+            // decodes it back to bytes. Relay and remote
+            // traffic never reach this route (guard above).
+            return match timeline::read_thumb(&agent_dir, &url_decode(name)) {
+                Some(bytes) => {
+                    use base64::Engine;
+                    HttpResponse {
+                        status: 200,
+                        headers: vec![
+                            ("Content-Type".into(), "image/jpeg".into()),
+                            ("X-Timeline-Thumb-Base64".into(), "1".into()),
+                            ("Cache-Control".into(), "no-store".into()),
+                        ],
+                        body: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    }
+                }
+                None => json_response(
+                    404,
+                    error_json("not_found", "no such thumbnail", false),
+                ),
+            };
+        }
+    }
     if method == "POST" && path.starts_with("/dashboard/") && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
-        if let Err((status, body)) = check_dashboard_write(&state, request, &body_text) {
+        // timeline-undo takes a JSON body {checkpoint_id, csrf};
+        // every other dashboard write is a form. The CSRF and
+        // same-origin check itself is the shared one either way.
+        let undo_json: Option<serde_json::Value> = if path == "/dashboard/timeline-undo" {
+            serde_json::from_str(&body_text).ok()
+        } else {
+            None
+        };
+        let check_form = match &undo_json {
+            Some(value) => format!(
+                "csrf={}",
+                value.get("csrf").and_then(|v| v.as_str()).unwrap_or("")
+            ),
+            None => body_text.clone(),
+        };
+        if let Err((status, body)) = check_dashboard_write(&state, request, &check_form) {
             return json_response(status, body);
         }
         match path.as_str() {
@@ -1641,6 +1862,7 @@ pub(crate) fn handle_with_origin(
                     let config = state.config.clone();
                     let _ = save_config(&path, &config);
                     state.log("dashboard", &format!("mode={mode}"), "ok");
+                    tl(&state, "mode", None, &format!("mode={mode}"), "ok");
                 }
             }
             "/dashboard/kill" => {
@@ -1660,6 +1882,7 @@ pub(crate) fn handle_with_origin(
                 let config = state.config.clone();
                 let _ = save_config(&path, &config);
                 state.log("dashboard", "kill switch to observe", "ok");
+                tl(&state, "mode", None, "kill switch to observe", "ok");
             }
             "/dashboard/turbo-persistent" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
@@ -1673,6 +1896,13 @@ pub(crate) fn handle_with_origin(
                 let _ = save_config(&path, &config);
                 state.log(
                     "dashboard",
+                    &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
+                    "ok",
+                );
+                tl(
+                    &state,
+                    "mode",
+                    None,
                     &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
                     "ok",
                 );
@@ -1967,6 +2197,87 @@ pub(crate) fn handle_with_origin(
                     }
                 }
             }
+            "/dashboard/timeline-undo" => {
+                let checkpoint_id = undo_json
+                    .as_ref()
+                    .and_then(|value| {
+                        value
+                            .get("checkpoint_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| form_value(&body_text, "checkpoint_id"))
+                    .unwrap_or_default();
+                // Same path checks as the undo_to tool: deny
+                // rules over every restore target, then
+                // check_path (allowlist and hard deny) per
+                // target, so a tampered checkpoint cannot point
+                // into a denied path. Turbo bypass matches the
+                // tool path.
+                let mode = state.effective_mode();
+                let denied = undo_target_denied(
+                    &state,
+                    "undo_to",
+                    &serde_json::json!({"id": checkpoint_id}),
+                );
+                let result = if denied {
+                    Err("forbidden: a deny approval rule blocks this undo".to_string())
+                } else {
+                    match files::checkpoint_peek_paths_to(&state.agent_dir, &checkpoint_id) {
+                        Ok(targets) => {
+                            let mut checked = Ok(());
+                            for target in &targets {
+                                if let Err(e) = files::check_path(
+                                    &state.config.allowlist,
+                                    &state.agent_dir,
+                                    target,
+                                    true,
+                                    mode == "turbo",
+                                ) {
+                                    checked = Err(e);
+                                    break;
+                                }
+                            }
+                            checked.and_then(|_| {
+                                files::undo_to(&state.agent_dir, &checkpoint_id)
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let summary = format!("checkpoint_id={checkpoint_id}");
+                return match result {
+                    Ok(value) => {
+                        state.log("dashboard", &summary, "ok");
+                        timeline::record(
+                            &state.agent_dir,
+                            "checkpoint",
+                            Some("undo_to"),
+                            &summary,
+                            "ok",
+                            Some(&checkpoint_id),
+                            None,
+                            None,
+                        );
+                        json_response(200, value.to_string())
+                    }
+                    Err(message) => {
+                        state.log("dashboard", &summary, "error");
+                        timeline::record(
+                            &state.agent_dir,
+                            "checkpoint",
+                            Some("undo_to"),
+                            &summary,
+                            "error",
+                            Some(&checkpoint_id),
+                            None,
+                            None,
+                        );
+                        let (status, code, text) = tool_error(&message);
+                        json_response(status, error_json(code, text, status >= 500))
+                    }
+                };
+            }
             _ => {}
         }
         return HttpResponse::redirect("/");
@@ -2134,8 +2445,24 @@ async fn axum_handler(
     let resp = tokio::task::spawn_blocking(move || handle_with_origin(&state2, &request, origin)).await
         .unwrap_or_else(|_| json_response(500, error_json("internal", "handler panicked", true)));
     let mut builder = axum::http::Response::builder().status(resp.status);
-    for (k, v) in &resp.headers { builder = builder.header(k, v); }
-    builder.body(axum::body::Body::from(resp.body)).unwrap().into_response()
+    for (k, v) in &resp.headers {
+        if k.eq_ignore_ascii_case("x-timeline-thumb-base64") { continue; }
+        builder = builder.header(k, v);
+    }
+    // Timeline thumbnails cross the text HttpResponse as
+    // base64; decode back to JPEG bytes here, the one place
+    // that builds the real HTTP body.
+    let body = if resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-timeline-thumb-base64")) {
+        use base64::Engine;
+        axum::body::Body::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(resp.body.as_bytes())
+                .unwrap_or_default(),
+        )
+    } else {
+        axum::body::Body::from(resp.body)
+    };
+    builder.body(body).unwrap().into_response()
 }
 
 /// MCP SSE progress: client accepts text/event-stream and sends
@@ -2263,7 +2590,9 @@ mod tests {
             port: DEFAULT_PORT,
             config_path: PathBuf::from("config.json"),
             log_path: std::env::temp_dir().join("muse-pc-use-server-test.log"),
-            agent_dir: PathBuf::from("."),
+            // Temp, not ".": tool execution now appends to
+            // agent_dir/timeline.jsonl and must not dirty the repo.
+            agent_dir: std::env::temp_dir().join("muse-pc-use-server-test-agent"),
             csrf_token: "test-csrf".to_string(),
             pairing_key: None,
             auth_failures: 0,
@@ -2363,6 +2692,115 @@ mod tests {
             classify_listener_request(&hostless, DEFAULT_PORT),
             TransportOrigin::RemoteApi
         );
+    }
+
+    #[test]
+    fn timeline_endpoints_are_local_only_and_undo_restores() {
+        // Not temp_dir: on Windows that lives under AppData,
+        // which the hard-deny list correctly rejects.
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap()
+                    .join("target")
+                    .join("test-fixtures")
+            });
+        let root = base.join(format!("muse-pc-use-timeline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agent_dir = root.join("agent-config");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let target = root.join("notes.txt");
+        std::fs::write(&target, "before").unwrap();
+        assert!(files::checkpoint_before(&agent_dir, &target, "write_file"));
+        std::fs::write(&target, "after").unwrap();
+        let checkpoint_id = checkpoint_ids(&agent_dir).into_iter().next().unwrap();
+        timeline::record(
+            &agent_dir,
+            "tool",
+            Some("write_file"),
+            "path=notes.txt chars=5",
+            "ok",
+            Some(&checkpoint_id),
+            None,
+            None,
+        )
+        .unwrap();
+        let thumb = timeline::store_thumb(&agent_dir, &[0xFF, 0xD8, 0xFF, 0xD9], "before").unwrap();
+
+        let state = test_state("approve", Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.agent_dir = agent_dir.clone();
+            guard.config.allowlist = vec![root.to_string_lossy().to_string()];
+            guard.log_path = agent_dir.join("actions.log");
+        }
+        let local = vec![("host", "127.0.0.1:8765"), ("origin", "http://127.0.0.1:8765")];
+        // Relay and remote origins 404 on every timeline route.
+        for origin in [TransportOrigin::Relay, TransportOrigin::RemoteApi] {
+            for (method, url, body) in [
+                ("GET", "/dashboard/timeline.json".to_string(), String::new()),
+                ("GET", format!("/dashboard/thumb/{thumb}"), String::new()),
+                (
+                    "POST",
+                    "/dashboard/timeline-undo".to_string(),
+                    format!("{{\"checkpoint_id\":\"{checkpoint_id}\",\"csrf\":\"test-csrf\"}}"),
+                ),
+            ] {
+                let resp = handle_with_origin(
+                    &state,
+                    &request(method, &url, local.clone(), &body),
+                    origin,
+                );
+                assert_eq!(resp.status, 404, "{origin:?} {method} {url}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+        // Local read: newest first shape, degraded flag present.
+        let resp = handle_with_origin(
+            &state,
+            &request("GET", "/dashboard/timeline.json?limit=10", local.clone(), ""),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(resp.status, 200);
+        let value: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(value["degraded"], false);
+        assert_eq!(value["events"][0]["checkpoint_id"], checkpoint_id);
+        // Thumbnail serves locally, traversal does not.
+        let resp = handle_with_origin(
+            &state,
+            &request("GET", &format!("/dashboard/thumb/{thumb}"), local.clone(), ""),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(resp.status, 200);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "image/jpeg"));
+        let resp = handle_with_origin(
+            &state,
+            &request("GET", "/dashboard/thumb/..%2Fconfig.json", local.clone(), ""),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(resp.status, 404);
+        // Undo needs the CSRF token, then restores the file.
+        let body = format!("{{\"checkpoint_id\":\"{checkpoint_id}\",\"csrf\":\"wrong\"}}");
+        let resp = handle_with_origin(
+            &state,
+            &request("POST", "/dashboard/timeline-undo", local.clone(), &body),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(resp.status, 403);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+        let body = format!("{{\"checkpoint_id\":\"{checkpoint_id}\",\"csrf\":\"test-csrf\"}}");
+        let resp = handle_with_origin(
+            &state,
+            &request("POST", "/dashboard/timeline-undo", local.clone(), &body),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

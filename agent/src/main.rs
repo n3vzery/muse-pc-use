@@ -20,6 +20,7 @@ mod mcp;
 mod relay_client;
 mod resources;
 mod term;
+mod timeline;
 mod tunnel;
 mod update;
 mod watch;
