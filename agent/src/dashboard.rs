@@ -17,6 +17,12 @@ pub(crate) fn icon(name: &str) -> String {
         "trash" => "<path d=\"M3 6h18\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6\"/><path d=\"M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/>",
         "download" => "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><path d=\"m7 10 5 5 5-5\"/><path d=\"M12 15V3\"/>",
         "plug" => "<path d=\"M12 22v-5\"/><path d=\"M9 8V2\"/><path d=\"M15 8V2\"/><path d=\"M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z\"/>",
+        "list-checks" => "<path d=\"M3 17l2 2 4-4\"/><path d=\"M3 7l2 2 4-4\"/><path d=\"M13 6h8\"/><path d=\"M13 12h8\"/><path d=\"M13 18h8\"/>",
+        "history" => "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"/><path d=\"M3 3v5h5\"/><path d=\"M12 7v5l4 2\"/>",
+        "undo" => "<path d=\"M9 14 4 9l5-5\"/><path d=\"M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11\"/>",
+        "image" => "<rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><circle cx=\"9\" cy=\"9\" r=\"2\"/><path d=\"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21\"/>",
+        "flag" => "<path d=\"M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z\"/><path d=\"M4 22v-7\"/>",
+        "circle" => "<circle cx=\"12\" cy=\"12\" r=\"10\"/>",
         _ => "",
     };
     format!(
@@ -233,24 +239,356 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
     )
 }
 
+/// One-command install and uninstall, the same lines README.md
+/// gives. Shown in the wizard so setup and removal are one copy
+/// each, never a hunt through docs.
+pub(crate) const INSTALL_COMMAND: &str =
+    "irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex";
+pub(crate) const UNINSTALL_COMMAND: &str =
+    "irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/uninstall.ps1 | iex";
+
+/// The six setup steps, derived only from live agent state. The
+/// browser adds two local marks on top (mode explicitly kept as
+/// Approve, explicit Finish), because the server cannot tell a
+/// chosen Approve from the default, and Finish is a user word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SetupSteps {
+    pub(crate) agent: bool,
+    pub(crate) tailscale: bool,
+    pub(crate) serve: bool,
+    pub(crate) key_saved: bool,
+    pub(crate) mode_chosen: bool,
+    pub(crate) first_call: bool,
+}
+
+impl SetupSteps {
+    pub(crate) fn done_count(&self) -> usize {
+        [
+            self.agent,
+            self.tailscale,
+            self.serve,
+            self.key_saved,
+            self.mode_chosen,
+            self.first_call,
+        ]
+        .iter()
+        .filter(|done| **done)
+        .count()
+    }
+}
+
+/// Pure step derivation, unit tested. key_saved means no plaintext
+/// key is waiting in memory: either it was dismissed after saving,
+/// or this install already had one saved in the connector card.
+/// mode_chosen server-side means a non-default mode is active;
+/// keeping Approve is marked in the browser. first_call means a
+/// real tool or health call reached the agent, dashboard clicks
+/// and auth denials do not count.
+pub(crate) fn derive_setup_steps(
+    tailscale_dns: Option<&str>,
+    tailscale_serve: Option<bool>,
+    pairing_key_waiting: bool,
+    mode: &str,
+    first_call_seen: bool,
+) -> SetupSteps {
+    SetupSteps {
+        agent: true,
+        tailscale: tailscale_dns.is_some(),
+        serve: tailscale_dns.is_some() && tailscale_serve == Some(true),
+        key_saved: !pairing_key_waiting,
+        mode_chosen: mode != "approve",
+        first_call: first_call_seen,
+    }
+}
+
+/// Tool names that are the owner at the dashboard, not Muse
+/// calling in. Everything else in the action log is a first call.
+fn log_line_is_tool_call(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let _time = parts.next();
+    match parts.next() {
+        Some(tool) => !matches!(
+            tool,
+            "dashboard" | "auth" | "mode" | "watchdog" | "update" | "tunnel" | "relay"
+        ),
+        None => false,
+    }
+}
+
+/// First health or tool call seen, this run or any earlier run:
+/// the persisted action log tail is checked too, so a restart
+/// does not un-finish setup. Bounded read, missing log is false.
+pub(crate) fn first_call_seen(state: &State) -> bool {
+    if state
+        .recent_log
+        .iter()
+        .any(|line| log_line_is_tool_call(line))
+    {
+        return true;
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(&state.log_path) else {
+        return false;
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = size.saturating_sub(64 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() {
+        return false;
+    }
+    text.lines().any(log_line_is_tool_call)
+}
+
+/// Timeline thumbnail display preference. Stored as a one-byte
+/// file in the agent folder by POST /dashboard/timeline-thumbs,
+/// so the toggle survives restarts without a config migration.
+/// Default on: the timeline is the visual record, the toggle is
+/// one click, and thumbnails never leave this dashboard.
+pub(crate) fn timeline_thumbnails_enabled(agent_dir: &std::path::Path) -> bool {
+    match std::fs::read_to_string(agent_dir.join("timeline-thumbs.enabled")) {
+        Ok(text) => text.trim() != "0",
+        Err(_) => true,
+    }
+}
+
+/// GET /dashboard/setup.json body, local dashboard only. Carries
+/// step state, hostname, mode and key_state, never the key
+/// itself: the plaintext key is rendered once into the page and
+/// wiped by dismiss, polling must not become a second copy.
+pub(crate) fn setup_state_json(state: &mut State) -> serde_json::Value {
+    let mode = state.effective_mode();
+    let steps = derive_setup_steps(
+        state.tailscale_dns.as_deref(),
+        state.tailscale_serve,
+        state.pairing_key.is_some(),
+        &mode,
+        first_call_seen(state),
+    );
+    serde_json::json!({
+        "ok": true,
+        "version": VERSION,
+        "port": state.port,
+        "hostname": state.tailscale_dns,
+        "tailscale_state": state.tailscale_state,
+        "serve": state.tailscale_serve,
+        "mode": mode,
+        "key_state": if state.pairing_key.is_some() { "shown" } else { "saved" },
+        "key_available": state.pairing_key.is_some(),
+        "timeline_thumbnails": timeline_thumbnails_enabled(&state.agent_dir),
+        "steps": {
+            "agent": steps.agent,
+            "tailscale": steps.tailscale,
+            "serve": steps.serve,
+            "key_saved": steps.key_saved,
+            "mode_chosen": steps.mode_chosen,
+            "first_call": steps.first_call,
+        },
+        "done_count": steps.done_count(),
+        "done": steps.done_count() == 6,
+    })
+}
+
+fn setup_step_html(n: usize, done: bool, label: &str, detail: &str) -> String {
+    format!(
+        "<li id=\"setup-step-{n}\" class=\"{cls}\">\
+         <span class=\"step-ic\" aria-hidden=\"true\">{icon}</span>\
+         <span class=\"step-text\"><strong>{n}. {label}</strong> \
+         <span class=\"muted\" id=\"setup-step-{n}-detail\">{detail}</span></span></li>",
+        cls = if done { "done" } else { "todo" },
+        icon = if done { icon("check") } else { icon("circle") },
+        detail = escape_html(detail),
+    )
+}
+
+/// First-run Setup wizard. Exactly four physical actions for the
+/// owner: run the install command, sign in to Tailscale, paste
+/// the pairing key into the secure connector card, choose a mode.
+/// Everything else is probed live: the page polls
+/// /dashboard/setup.json every 5 seconds and updates this
+/// checklist in place, no reload, no agent restart.
+pub(crate) fn setup_wizard_html(state: &State, csrf: &str, mode: &str) -> String {
+    let steps = derive_setup_steps(
+        state.tailscale_dns.as_deref(),
+        state.tailscale_serve,
+        state.pairing_key.is_some(),
+        mode,
+        first_call_seen(state),
+    );
+    let hostname = state.tailscale_dns.as_deref().unwrap_or("");
+    let step_items = [
+        setup_step_html(
+            1,
+            steps.agent,
+            "Agent running",
+            &format!("version {VERSION}, dashboard on 127.0.0.1:{}", state.port),
+        ),
+        setup_step_html(
+            2,
+            steps.tailscale,
+            "Tailscale detected",
+            if steps.tailscale {
+                "signed in on this PC"
+            } else {
+                "install Tailscale and sign in on this PC, this list re-checks itself"
+            },
+        ),
+        setup_step_html(
+            3,
+            steps.serve,
+            "Serve reachable",
+            if steps.serve {
+                hostname
+            } else if steps.tailscale {
+                "run the serve command in Connection below, hostname appears here"
+            } else {
+                "hostname appears here once Tailscale is detected"
+            },
+        ),
+        setup_step_html(
+            4,
+            steps.key_saved,
+            "Pairing key saved",
+            if steps.key_saved {
+                "paste it into the secure connector card only, never chat"
+            } else {
+                "copy the key below into the secure connector card, then mark it saved"
+            },
+        ),
+        setup_step_html(
+            5,
+            steps.mode_chosen,
+            "Mode chosen",
+            "start with the Observe trial, switch any time in Mode below",
+        ),
+        setup_step_html(
+            6,
+            steps.first_call,
+            "First call seen",
+            if steps.first_call {
+                "Muse reached this PC"
+            } else {
+                "waiting for the first health or tool call, or press Finish"
+            },
+        ),
+    ]
+    .join("");
+    // The key block keeps the pairing-panel id and is never
+    // swapped by polling, so a shown key survives every refresh.
+    // Not shown-once-lost: while the plaintext is in memory it
+    // stays here until "I saved it" wipes it; once gone, the
+    // only way back is rotate-and-show, with the warning that
+    // rotation invalidates the old key at once.
+    let key_block = match &state.pairing_key {
+        Some(key) => format!(
+            "<div class=\"key-block\" id=\"pairing-panel\">\
+             <p><strong>Pairing key.</strong> Copy it into the Muse custom \
+             connector card. Only its hash is stored on disk. It stays here \
+             until you mark it saved, then it is wiped from memory.</p>\
+             <div class=\"code-row\"><code id=\"pairing-key\">{key}</code>\
+             <button type=\"button\" onclick=\"copyText('pairing-key',this)\">{copy} Copy key</button></div>\
+             <form method=\"post\" action=\"/dashboard/dismiss-key\" \
+             onsubmit=\"return dismissKey(event,this)\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"primary\">{check} I saved it</button></form></div>",
+            copy = icon("copy"),
+            check = icon("check"),
+        ),
+        None => format!(
+            "<div class=\"key-block\" id=\"key-rotate-block\">\
+             <p class=\"muted\">No key is waiting to be shown: it was already \
+             saved, or this install predates this run and only its hash is on \
+             disk. Lost it? Rotate-and-show makes a new key and shows it here. \
+             Warning: the old key stops working immediately, so paste the new \
+             one into the connector card right after.</p>\
+             <form method=\"post\" action=\"/dashboard/rotate-key\" \
+             onsubmit=\"return confirm('Rotate the pairing key? The old key stops working now, the new one is shown here.')\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\" class=\"danger\">{refresh} Rotate and show new key</button></form></div>",
+            refresh = icon("refresh"),
+        ),
+    };
+    let host_row = format!(
+        "<div class=\"code-row\" id=\"wizard-host-row\"{hidden}>\
+         <code id=\"wizard-host\">{host}</code>\
+         <button type=\"button\" onclick=\"copyText('wizard-host',this)\">{copy} Copy hostname</button></div>",
+        hidden = if hostname.is_empty() { " hidden" } else { "" },
+        host = escape_html(hostname),
+        copy = icon("copy"),
+    );
+    format!(
+        "<section class=\"panel wizard\" id=\"setup-wizard\">\
+         <div class=\"panel-head\"><h2>{list} Setup</h2>\
+         <span class=\"mode-pill\" id=\"setup-progress\">{count}/6</span></div>\
+         <p class=\"muted\">Four physical actions, nothing else: \
+         1) run the install command, 2) sign in to Tailscale, \
+         3) paste the pairing key into the secure connector card, \
+         4) choose a mode. The checklist below re-checks itself every \
+         5 seconds, no restart needed.</p>\
+         <div class=\"code-row\"><code id=\"install-cmd\">{INSTALL_COMMAND}</code>\
+         <button type=\"button\" onclick=\"copyText('install-cmd',this)\">{copy} Copy install command</button></div>\
+         <ol class=\"steps wizard-steps\">{step_items}</ol>\
+         {host_row}{key_block}\
+         <div class=\"row\">\
+         <button type=\"button\" class=\"primary\" onclick=\"startObserveTrial(this)\">{eye} Start Observe trial</button>\
+         <button type=\"button\" onclick=\"keepApprove(this)\">{shield} Keep Approve</button>\
+         <button type=\"button\" onclick=\"copyText('setup-prompt-wizard',this)\">{copy} Copy setup prompt</button>\
+         <button type=\"button\" onclick=\"pollSetup()\">Re-check now</button>\
+         <button type=\"button\" onclick=\"finishSetup(this)\">{flag} Finish</button></div>\
+         <p class=\"ok-line\" id=\"setup-done\" hidden>{check} Setup complete. \
+         Muse can reach this PC. <button type=\"button\" class=\"small\" \
+         onclick=\"resetSetupMarks()\">Reset wizard marks</button></p>\
+         <pre id=\"setup-prompt-wizard\" class=\"setup-prompt\">{prompt}</pre>\
+         <div class=\"wizard-foot\"><span class=\"muted\">Changed your mind? \
+         Uninstall is one command in PowerShell:</span>\
+         <div class=\"code-row\"><code id=\"uninstall-cmd\">{UNINSTALL_COMMAND}</code>\
+         <button type=\"button\" onclick=\"copyText('uninstall-cmd',this)\">{copy} Copy uninstall command</button></div></div>\
+         </section>",
+        list = icon("list-checks"),
+        count = steps.done_count(),
+        copy = icon("copy"),
+        eye = icon("eye"),
+        shield = icon("shield"),
+        flag = icon("flag"),
+        check = icon("check"),
+        prompt = escape_html(&setup_prompt(state.tailscale_dns.as_deref(), state.port)),
+    )
+}
+
+/// Timeline panel shell. Events load from
+/// GET /dashboard/timeline.json?limit=100 and render newest
+/// first; the filter, undo buttons and thumbnails are wired in
+/// DASHBOARD_JS. The shell renders even before the first fetch,
+/// so a missing endpoint reads as a status line, not a hole.
+pub(crate) fn timeline_panel_html(state: &State) -> String {
+    format!(
+        "<section class=\"panel\" id=\"timeline-panel\">\
+         <div class=\"panel-head\"><h2>{history} Timeline</h2>\
+         <span class=\"muted\" id=\"timeline-status\">loading</span></div>\
+         <div class=\"row timeline-controls\">\
+         <label class=\"muted\">Kind <select id=\"timeline-filter\" \
+         onchange=\"renderTimeline()\"><option value=\"\">all</option></select></label>\
+         <label class=\"persist-label timeline-thumbs-label\">\
+         <input type=\"checkbox\" id=\"timeline-thumbs\"{checked} \
+         onchange=\"setTimelineThumbs(this)\"> {image} Thumbnails</label>\
+         <button type=\"button\" class=\"small\" onclick=\"fetchTimeline()\">{refresh} Refresh</button></div>\
+         <div id=\"timeline-list\" class=\"timeline-list\">\
+         <div class=\"muted\">Loading recent actions.</div></div></section>",
+        history = icon("history"),
+        image = icon("image"),
+        refresh = icon("refresh"),
+        checked = if timeline_thumbnails_enabled(&state.agent_dir) {
+            " checked"
+        } else {
+            ""
+        },
+    )
+}
+
 pub(crate) fn dashboard_html(state: &mut State) -> String {
     let csrf = state.csrf_token.clone();
-    let pairing = match &state.pairing_key {
-        Some(key) => format!(
-            "<section class=\"panel alert\" id=\"pairing-panel\"><h2>{} Pairing key, shown once</h2>\
-             <p>Copy it into the Muse custom connector card. Only its hash is \
-             stored on disk. Hide it once saved; rotate it below if it ever \
-             leaks.</p>\
-             <div class=\"code-row\"><code id=\"pairing-key\">{key}</code>\
-             <button type=\"button\" onclick=\"copyText('pairing-key',this)\">{} Copy key</button></div>\
-             <form method=\"post\" action=\"/dashboard/dismiss-key\">\
-             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\">I saved it, hide</button></form></section>",
-            icon("key"),
-            icon("copy")
-        ),
-        None => String::new(),
-    };
     let mode = state.effective_mode();
     let mode_label = match mode.as_str() {
         "observe" => "Observe",
@@ -258,6 +596,8 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         "auto" => "Auto",
         _ => "Turbo",
     };
+    let wizard_html = setup_wizard_html(state, &csrf, &mode);
+    let timeline_html = timeline_panel_html(state);
     let mode_buttons: String = ["observe", "approve", "auto", "turbo"]
         .iter()
         .map(|name| {
@@ -678,7 +1018,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <p class=\"sub\" id=\"resources-line\">{resources_line}</p></div></div>\
          <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
          <main>\
-         <div id=\"pending-approvals\">{pending_cards}</div>{degraded_html}{pairing}\
+         <div id=\"pending-approvals\">{pending_cards}</div>{degraded_html}{wizard_html}\
          <div class=\"grid\"><div class=\"stack\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
@@ -702,11 +1042,12 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <section class=\"panel\" id=\"pair-panel\"><h2>{} Pairing key</h2>{rotate_html}\
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}\
          <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section></div></div>\
-         {terminal_html_section}\
+         {terminal_html_section}{timeline_html}\
          <div class=\"grid\">{update_html}\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
          <div class=\"log\" id=\"recent-log\">{log_lines}</div></section></div>\
          </main>\
+         <input type=\"hidden\" id=\"dashboard-csrf\" value=\"{csrf}\">\
          <script>{DASHBOARD_JS}</script></body></html>",
         icon("monitor"),
         state.port,
@@ -860,6 +1201,320 @@ function scheduleRefresh() {
   setTimeout(refreshDashboard, running ? 1000 : 3000);
 }
 scheduleRefresh();
+// Setup wizard live re-probe: poll setup.json every 5 seconds and
+// update the checklist in place. No reload, no agent restart, and
+// the pairing key block is never swapped, so a shown key survives.
+function csrfValue() {
+  var el = document.getElementById('dashboard-csrf');
+  return el ? el.value : '';
+}
+function postDashboard(path, params) {
+  var body = 'csrf=' + encodeURIComponent(csrfValue());
+  Object.keys(params || {}).forEach(function (k) {
+    body += '&' + encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+  });
+  return fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body
+  });
+}
+function setupMark(name) {
+  try { return window.localStorage.getItem('muse_setup_' + name) === '1'; }
+  catch (e) { return false; }
+}
+function setSetupMark(name, on) {
+  try {
+    if (on) { window.localStorage.setItem('muse_setup_' + name, '1'); }
+    else { window.localStorage.removeItem('muse_setup_' + name); }
+  } catch (e) {}
+}
+var CHECK_SVG = '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+var CIRCLE_SVG = '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/></svg>';
+var UNDO_SVG = '<svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11"/></svg>';
+function setStep(n, done, detail) {
+  var li = document.getElementById('setup-step-' + n);
+  if (!li) { return done; }
+  li.className = done ? 'done' : 'todo';
+  var ic = li.querySelector('.step-ic');
+  if (ic) { ic.innerHTML = done ? CHECK_SVG : CIRCLE_SVG; }
+  var d = document.getElementById('setup-step-' + n + '-detail');
+  if (d && detail) { d.textContent = detail; }
+  return done;
+}
+function setupPromptText(hostname, port) {
+  if (hostname) {
+    return 'Set up muse-pc-use on my PC. The agent dashboard is at http://127.0.0.1:' + port +
+      '/ and Tailscale Serve publishes it at https://' + hostname +
+      ' . Connector card values: api_hosts is exactly ' + hostname +
+      ' (bare hostname, no https://), auth is the pairing key I paste into the card myself, never in chat. ' +
+      'First call health and report version, mode, autostart and watchdog state. ' +
+      'Do not change the mode; Approve is the default and mutating calls wait for my click in the dashboard.';
+  }
+  return 'Set up muse-pc-use on my PC. The agent dashboard is at http://127.0.0.1:' + port +
+    '/ . Tailscale is not detected yet: walk me through installing Tailscale, logging in, ' +
+    'approving the Muse device in my tailnet and running tailscale serve --bg http://127.0.0.1:' + port +
+    ' . The dashboard Setup checklist re-checks every 5 seconds and will show the exact hostname ' +
+    'for the connector card api_hosts value. The pairing key goes into the connector card only, never in chat.';
+}
+function applySetup(s) {
+  if (!s || !s.steps) { return; }
+  var host = s.hostname || '';
+  var done = 0;
+  if (setStep(1, !!s.steps.agent, 'version ' + (s.version || '') + ', dashboard on 127.0.0.1:' + s.port)) { done++; }
+  if (setStep(2, !!s.steps.tailscale, s.steps.tailscale
+      ? 'signed in on this PC (' + (s.tailscale_state || 'Running') + ')'
+      : 'install Tailscale and sign in on this PC, this list re-checks itself')) { done++; }
+  if (setStep(3, !!s.steps.serve, s.steps.serve ? host
+      : (s.steps.tailscale ? 'run: tailscale serve --bg http://127.0.0.1:' + s.port
+         : 'hostname appears here once Tailscale is detected'))) { done++; }
+  if (setStep(4, !!s.steps.key_saved, s.steps.key_saved
+      ? 'paste it into the secure connector card only, never chat'
+      : 'copy the key below into the secure connector card, then mark it saved')) { done++; }
+  var modeChosen = !!s.steps.mode_chosen || setupMark('mode_chosen');
+  if (setStep(5, modeChosen, 'current mode: ' + (s.mode || 'approve') +
+      (setupMark('trial') ? ', Observe trial' : '') +
+      ', switch any time in Mode below')) { done++; }
+  var firstCall = !!s.steps.first_call || setupMark('finished');
+  if (setStep(6, firstCall, s.steps.first_call ? 'Muse reached this PC'
+      : (setupMark('finished') ? 'finished by you'
+         : 'waiting for the first health or tool call, or press Finish'))) { done++; }
+  var pill = document.getElementById('setup-progress');
+  if (pill) { pill.textContent = done >= 6 ? 'Done' : done + '/6'; }
+  var banner = document.getElementById('setup-done');
+  if (banner) { banner.hidden = done < 6; }
+  var row = document.getElementById('wizard-host-row');
+  var hostEl = document.getElementById('wizard-host');
+  if (row && hostEl) { row.hidden = !host; if (host) { hostEl.textContent = host; } }
+  var prompt = document.getElementById('setup-prompt-wizard');
+  if (prompt) { prompt.textContent = setupPromptText(host, s.port); }
+  // Key wiped elsewhere (or dismissed): drop the shown copy here.
+  if (s.key_state === 'saved') {
+    var panel = document.getElementById('pairing-panel');
+    if (panel) { panel.remove(); }
+  }
+  var thumbs = document.getElementById('timeline-thumbs');
+  if (thumbs && typeof s.timeline_thumbnails === 'boolean' &&
+      document.activeElement !== thumbs) {
+    thumbs.checked = s.timeline_thumbnails;
+  }
+}
+function pollSetup() {
+  if (document.hidden) { return; }
+  fetch('/dashboard/setup.json', { cache: 'no-store', credentials: 'same-origin' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(applySetup)
+    .catch(function () {});
+}
+function dismissKey(event, form) {
+  event.preventDefault();
+  var csrf = form.querySelector('input[name=csrf]').value;
+  fetch('/dashboard/dismiss-key', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'csrf=' + encodeURIComponent(csrf)
+  }).then(function () {
+    var panel = document.getElementById('pairing-panel');
+    if (panel) { panel.remove(); }
+    pollSetup();
+  }).catch(function () {});
+  return false;
+}
+function startObserveTrial(btn) {
+  postDashboard('/dashboard/mode', { mode: 'observe' }).then(function () {
+    setSetupMark('mode_chosen', true);
+    setSetupMark('trial', true);
+    pollSetup();
+    refreshDashboard();
+  }).catch(function () {});
+}
+function keepApprove(btn) {
+  postDashboard('/dashboard/mode', { mode: 'approve' }).then(function () {
+    setSetupMark('mode_chosen', true);
+    setSetupMark('trial', false);
+    pollSetup();
+    refreshDashboard();
+  }).catch(function () {});
+}
+function finishSetup(btn) {
+  setSetupMark('finished', true);
+  pollSetup();
+}
+function resetSetupMarks() {
+  setSetupMark('finished', false);
+  setSetupMark('mode_chosen', false);
+  setSetupMark('trial', false);
+  pollSetup();
+}
+pollSetup();
+setInterval(pollSetup, 5000);
+// Timeline: newest first, filter by kind, undo per checkpoint,
+// thumbnails when the event carries one and the toggle is on.
+var timelineEvents = [];
+function timelineField(ev, names) {
+  for (var i = 0; i < names.length; i++) {
+    if (ev && ev[names[i]] !== undefined && ev[names[i]] !== null && ev[names[i]] !== '') {
+      return ev[names[i]];
+    }
+  }
+  return '';
+}
+function timelineTime(ev) {
+  var t = timelineField(ev, ['time_unix', 'ts', 'timestamp', 'time', 'at']);
+  var n = Number(t);
+  if (!isNaN(n) && n > 0) {
+    return new Date(n > 1e12 ? n : n * 1000).toLocaleString();
+  }
+  return String(t || '');
+}
+function timelineSortKey(ev) {
+  var n = Number(timelineField(ev, ['time_unix', 'ts', 'timestamp', 'time', 'at']));
+  return isNaN(n) ? 0 : n;
+}
+function renderTimeline() {
+  var list = document.getElementById('timeline-list');
+  var filter = document.getElementById('timeline-filter');
+  var thumbsOn = document.getElementById('timeline-thumbs');
+  if (!list) { return; }
+  var kind = filter ? filter.value : '';
+  var showThumbs = !thumbsOn || thumbsOn.checked;
+  list.textContent = '';
+  var shown = 0;
+  timelineEvents.forEach(function (ev) {
+    var evKind = String(timelineField(ev, ['kind', 'tool', 'name']) || 'event');
+    if (kind && evKind !== kind) { return; }
+    shown++;
+    var row = document.createElement('div');
+    row.className = 'timeline-row';
+    var thumb = String(timelineField(ev, ['thumb', 'thumbnail', 'thumbnail_name', 'thumb_name']) || '');
+    if (showThumbs && thumb) {
+      var img = document.createElement('img');
+      img.className = 'timeline-thumb';
+      img.alt = '';
+      img.loading = 'lazy';
+      img.src = '/dashboard/thumb/' + encodeURIComponent(thumb.split(/[\\/]/).pop());
+      row.appendChild(img);
+    }
+    var main = document.createElement('div');
+    main.className = 'timeline-main';
+    var head = document.createElement('div');
+    head.className = 'timeline-head';
+    var tool = document.createElement('strong');
+    tool.textContent = String(timelineField(ev, ['tool', 'kind', 'name']) || 'event');
+    var when = document.createElement('span');
+    when.className = 'muted';
+    when.textContent = timelineTime(ev);
+    head.appendChild(tool);
+    head.appendChild(when);
+    var result = String(timelineField(ev, ['result', 'status', 'outcome']) || '');
+    if (result) {
+      var pill = document.createElement('span');
+      pill.className = 'term-pill ' + (result === 'ok' ? 'ok' : (result === 'error' || result === 'fail' ? 'fail' : ''));
+      pill.textContent = result;
+      head.appendChild(pill);
+    }
+    main.appendChild(head);
+    var summary = String(timelineField(ev, ['summary', 'detail', 'message', 'params']) || '');
+    if (summary) {
+      var sum = document.createElement('div');
+      sum.className = 'muted timeline-summary';
+      sum.textContent = summary;
+      main.appendChild(sum);
+    }
+    row.appendChild(main);
+    var checkpoint = String(timelineField(ev, ['checkpoint_id', 'checkpoint']) || '');
+    if (checkpoint) {
+      var undo = document.createElement('button');
+      undo.type = 'button';
+      undo.className = 'small';
+      undo.innerHTML = UNDO_SVG + ' Undo';
+      undo.onclick = function () { undoTimeline(checkpoint, undo); };
+      row.appendChild(undo);
+    }
+    list.appendChild(row);
+  });
+  if (!shown) {
+    var empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = timelineEvents.length
+      ? 'No events of this kind.'
+      : 'No actions yet. When Muse acts, it lands here newest first.';
+    list.appendChild(empty);
+  }
+}
+function fetchTimeline() {
+  var status = document.getElementById('timeline-status');
+  fetch('/dashboard/timeline.json?limit=100', { cache: 'no-store', credentials: 'same-origin' })
+    .then(function (r) {
+      if (!r.ok) { throw new Error('timeline ' + r.status); }
+      return r.json();
+    })
+    .then(function (data) {
+      var events = Array.isArray(data) ? data
+        : (data.events || data.entries || data.timeline || []);
+      timelineEvents = events.slice().sort(function (a, b) {
+        return timelineSortKey(b) - timelineSortKey(a);
+      });
+      var filter = document.getElementById('timeline-filter');
+      if (filter) {
+        var current = filter.value;
+        var kinds = [];
+        timelineEvents.forEach(function (ev) {
+          var k = String(timelineField(ev, ['kind', 'tool', 'name']) || 'event');
+          if (kinds.indexOf(k) < 0) { kinds.push(k); }
+        });
+        kinds.sort();
+        filter.textContent = '';
+        var all = document.createElement('option');
+        all.value = '';
+        all.textContent = 'all';
+        filter.appendChild(all);
+        kinds.forEach(function (k) {
+          var opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = k;
+          filter.appendChild(opt);
+        });
+        filter.value = kinds.indexOf(current) >= 0 ? current : '';
+      }
+      var thumbs = document.getElementById('timeline-thumbs');
+      var thumbsState = data && (typeof data.timeline_thumbnails === 'boolean'
+        ? data.timeline_thumbnails
+        : (typeof data.thumbnails_enabled === 'boolean' ? data.thumbnails_enabled : null));
+      if (thumbs && thumbsState !== null && document.activeElement !== thumbs) {
+        thumbs.checked = thumbsState;
+      }
+      if (status) { status.textContent = timelineEvents.length + ' events'; }
+      renderTimeline();
+    })
+    .catch(function () {
+      if (status) { status.textContent = 'timeline unavailable'; }
+      var list = document.getElementById('timeline-list');
+      if (list && !timelineEvents.length) {
+        list.innerHTML = '<div class="muted">Timeline endpoint is not answering yet. Recent actions below still work.</div>';
+      }
+    });
+}
+function undoTimeline(checkpointId, btn) {
+  if (!window.confirm('Undo back to this checkpoint? Files changed since then are restored.')) { return; }
+  btn.disabled = true;
+  postDashboard('/dashboard/timeline-undo', { checkpoint_id: checkpointId, id: checkpointId })
+    .then(function (r) {
+      var status = document.getElementById('timeline-status');
+      if (status) { status.textContent = r.ok ? 'undo done' : 'undo failed (' + r.status + ')'; }
+      fetchTimeline();
+    })
+    .catch(function () { btn.disabled = false; });
+}
+function setTimelineThumbs(box) {
+  renderTimeline();
+  postDashboard('/dashboard/timeline-thumbs', { enabled: box.checked ? '1' : '0' })
+    .catch(function () {});
+}
+fetchTimeline();
+setInterval(function () { if (!document.hidden) { fetchTimeline(); } }, 10000);
 "#;
 
 pub(crate) const DASHBOARD_CSS: &str = r#"
@@ -880,7 +1535,7 @@ margin:0;padding:20px 16px 40px;font-size:15px;line-height:1.45}
 justify-content:space-between;gap:16px}
 .brand{display:flex;align-items:center;gap:12px}
 .ic{width:16px;height:16px;flex:none;vertical-align:-3px}
-.brand .ic{width:28px;height:28px;color:var(--accent)}
+.brand .ic{width:16px;height:16px;color:var(--accent)}
 h1{font-size:20px;margin:0;letter-spacing:-.01em}
 .sub{margin:2px 0 0;color:var(--muted);font-size:13px}
 main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
@@ -894,7 +1549,7 @@ main{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
 .panel{background:var(--panel);border:1px solid var(--line);
 border-radius:var(--radius);padding:14px 16px}
 .panel h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
-.panel h2 .ic{width:17px;height:17px;color:var(--accent)}
+.panel h2 .ic{width:16px;height:16px;color:var(--accent)}
 .sub-h{margin-top:18px}
 .panel p{margin:8px 0}
 .muted{color:var(--muted);font-size:13px}
@@ -913,7 +1568,7 @@ button{font:inherit;font-size:14px;min-height:40px;padding:8px 14px;cursor:point
 border-radius:var(--radius);border:1px solid var(--line);
 background:var(--panel);color:var(--ink);
 display:inline-flex;align-items:center;gap:7px;justify-content:center}
-button .ic{width:15px;height:15px}
+button .ic{width:16px;height:16px}
 button:hover{border-color:var(--muted)}
 button:active{transform:translateY(1px)}
 button:focus-visible,input:focus-visible,summary:focus-visible{
@@ -947,7 +1602,7 @@ border-radius:var(--radius);padding:10px 12px;word-break:break-all;margin:8px 0}
 border-radius:var(--radius);padding:10px 12px;word-break:break-all}
 .steps{list-style:none;margin:8px 0;padding:0}
 .steps li{position:relative;margin:8px 0;padding-left:26px}
-.steps li>.ic{position:absolute;left:0;top:3px;width:17px;height:17px;color:var(--accent)}
+.steps li>.ic{position:absolute;left:0;top:3px;width:16px;height:16px;color:var(--accent)}
 .experimental{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
 .experimental summary{cursor:pointer;font-size:13.5px;color:var(--muted);min-height:28px}
 .folders{list-style:none;margin:0 0 10px;padding:0}
@@ -1008,7 +1663,7 @@ border:1px solid #2c303a;color:#a1a8b5;white-space:nowrap}
 .term-copy{min-height:26px;width:26px;padding:0;border-radius:7px;
 background:transparent;border-color:transparent;color:#5b6270}
 .term-copy:hover{color:#d6d9e0;border-color:#2c303a}
-.term-copy .ic{width:13px;height:13px}
+.term-copy .ic{width:16px;height:16px}
 .term-out{white-space:pre-wrap;word-break:break-word;margin-top:4px}
 .term-out:empty{display:none}
 .term-err{color:#fca5a5}
@@ -1016,6 +1671,39 @@ background:transparent;border-color:transparent;color:#5b6270}
 .term-cursor{display:inline-block;width:8px;height:15px;vertical-align:-2px;
 background:#2dd4bf;animation:term-pulse 1s steps(2) infinite}
 @media (max-width:720px){.term{max-height:300px;font-size:12.5px;padding:12px}}
+[hidden]{display:none!important}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.panel-head h2{margin:0}
+.wizard{border-color:var(--accent)}
+.wizard-steps li{display:flex;gap:10px;align-items:flex-start;padding-left:0;margin:7px 0}
+.wizard-steps .step-ic{flex:none;line-height:0;margin-top:2px}
+.wizard-steps .step-ic .ic{width:16px;height:16px}
+.wizard-steps li.done .step-ic{color:var(--accent)}
+.wizard-steps li.todo .step-ic{color:var(--muted)}
+.wizard-steps li.todo .step-text strong{color:var(--muted);font-weight:600}
+.key-block{border:1px solid var(--amber-line);background:var(--amber-bg);
+border-radius:var(--radius);padding:10px 12px;margin:10px 0}
+.key-block p{margin:4px 0 8px}
+.wizard-foot{border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+.timeline-controls{align-items:center}
+.timeline-controls select{font:inherit;font-size:14px;min-height:36px;padding:6px 8px;
+border-radius:var(--radius);border:1px solid var(--line);
+background:var(--panel);color:var(--ink)}
+.timeline-thumbs-label{font-weight:600;font-size:14px}
+.timeline-thumbs-label input{width:18px;height:18px;accent-color:var(--accent)}
+.timeline-thumbs-label .ic{width:16px;height:16px}
+.timeline-list{display:flex;flex-direction:column}
+.timeline-row{display:flex;gap:12px;align-items:flex-start;padding:8px 0;
+border-bottom:1px solid var(--line)}
+.timeline-row:last-child{border-bottom:0}
+.timeline-thumb{width:96px;height:54px;object-fit:cover;flex:none;
+border:1px solid var(--line);border-radius:8px;background:var(--code)}
+.timeline-main{flex:1;min-width:0}
+.timeline-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.timeline-summary{word-break:break-word}
+.timeline-head .term-pill{color:var(--muted);border-color:var(--line)}
+.timeline-head .term-pill.ok{color:var(--accent);border-color:var(--accent)}
+.timeline-head .term-pill.fail{color:var(--danger);border-color:var(--danger)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}
 button:active{transform:none}}
 "#;
@@ -1029,7 +1717,9 @@ pub(crate) fn escape_html(text: &str) -> String {
 
 #[cfg(test)]
 mod dashboard_tests {
-    use super::{approval_countdown_label, setup_prompt};
+    use super::{
+        approval_countdown_label, derive_setup_steps, log_line_is_tool_call, setup_prompt,
+    };
 
     #[test]
     fn setup_prompt_carries_hostname_never_key() {
@@ -1041,6 +1731,39 @@ mod dashboard_tests {
         let no_dns = setup_prompt(None, 8765);
         assert!(no_dns.contains("tailscale serve --bg http://127.0.0.1:8765"));
         assert!(no_dns.contains("re-checks every minute"));
+    }
+
+    #[test]
+    fn setup_steps_reach_done() {
+        let fresh = derive_setup_steps(None, None, true, "approve", false);
+        assert_eq!(fresh.done_count(), 1, "only the agent is done at first run");
+        let mid = derive_setup_steps(
+            Some("pc.tail1234.ts.net"),
+            Some(false),
+            true,
+            "approve",
+            false,
+        );
+        assert!(mid.tailscale && !mid.serve && !mid.key_saved);
+        let done = derive_setup_steps(
+            Some("pc.tail1234.ts.net"),
+            Some(true),
+            false,
+            "observe",
+            true,
+        );
+        assert_eq!(done.done_count(), 6, "wizard can reach the done state");
+        // Serve without a hostname is never done, whatever the probe said.
+        assert!(!derive_setup_steps(None, Some(true), false, "observe", true).serve);
+    }
+
+    #[test]
+    fn first_call_ignores_dashboard_clicks() {
+        assert!(log_line_is_tool_call("100 health ok"));
+        assert!(log_line_is_tool_call("100 screenshot format=png ok"));
+        assert!(!log_line_is_tool_call("100 dashboard mode=observe ok"));
+        assert!(!log_line_is_tool_call("100 auth /v1/health denied 401"));
+        assert!(!log_line_is_tool_call("garbage"));
     }
 
     #[test]

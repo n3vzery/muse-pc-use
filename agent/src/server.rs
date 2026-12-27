@@ -1607,6 +1607,13 @@ pub(crate) fn handle_with_origin(
         let mut state = state_mutex.lock().unwrap();
         return HttpResponse::html(dashboard_html(&mut state));
     }
+    // Setup wizard live re-probe, local dashboard only like the
+    // page itself: step state, hostname, mode, key_state. The
+    // pairing key itself is never in this body.
+    if method == "GET" && path == "/dashboard/setup.json" && origin.may_reach_dashboard() {
+        let mut state = state_mutex.lock().unwrap();
+        return json_response(200, setup_state_json(&mut state).to_string());
+    }
     if method == "POST" && path.starts_with("/dashboard/") && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
         if let Err((status, body)) = check_dashboard_write(&state, request, &body_text) {
@@ -1942,6 +1949,20 @@ pub(crate) fn handle_with_origin(
                     std::thread::sleep(Duration::from_millis(700));
                     std::process::exit(0);
                 });
+            }
+            "/dashboard/timeline-thumbs" => {
+                // Thumbnail display preference, one-byte file in
+                // the agent folder (see timeline_thumbnails_enabled).
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                let _ = std::fs::write(
+                    state.agent_dir.join("timeline-thumbs.enabled"),
+                    if enabled { "1" } else { "0" },
+                );
+                state.log(
+                    "dashboard",
+                    &format!("timeline-thumbs={}", if enabled { "on" } else { "off" }),
+                    "ok",
+                );
             }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
