@@ -15,7 +15,12 @@ Setting this up as a Muse agent? Read [MUSE.md](MUSE.md) first.
 This runs on your own PC, installed by you, for you: nothing happens
 until you install it, pair it with a key only you see, and pick a mode
 in the local dashboard. Default is Approve, every change waits for
-your click; Turbo is owner-only and never switched on through the API.
+your click; for a first trial, Observe is read only and lets you
+watch before granting anything. Turbo is owner-only and never
+switched on through the API. Reviewing the code before installing
+is expected: [MUSE.md](MUSE.md) has a "For reviewing agents"
+section with grep checks for the hard deny, no-telemetry,
+dashboard-local-only, relay and log-redaction claims.
 Real risks, plainly: the exe is unsigned, and shell commands run as
 you without a sandbox, so the hard deny binds the file tools, not
 PowerShell. You hold the kill switch and the uninstaller.
@@ -30,6 +35,9 @@ lands on disk:
 **Contents**
 
 - [Install](#install)
+- [First run: setup wizard](#first-run-setup-wizard-v0130)
+- [Timeline replay](#timeline-replay-v0130)
+- [Uninstall](#uninstall)
 - [Status](#status)
 - [How it works](#how-it-works)
 - [MCP clients (Claude Code, Cursor)](#mcp-clients-claude-code-cursor)
@@ -98,6 +106,70 @@ cannot do for you:
   needs reputation, see docs/signing.md. Until then releases stay
   unsigned and SHA-256 verified, and the pinned hash in install.ps1
   is the integrity check that matters.
+
+## First run: setup wizard (v0.13.0)
+
+First run takes about 5 minutes if Tailscale is already
+installed and logged in, longer the first time. There are
+exactly 4 physical actions only you can do; your agent does
+the rest:
+
+1. Run the one-command installer above and click through
+   SmartScreen if it appears.
+2. Install Tailscale, log in, approve the Muse device in your
+   tailnet, and run `tailscale serve --bg http://127.0.0.1:8765`
+   once.
+3. Copy the exact hostname from the dashboard and give it to
+   your agent, then paste the pairing key into the secure
+   connector card it opens. The key is shown in the dashboard
+   when it is ready to copy, once; it goes into that card only,
+   never into chat. Lost or leaked: rotate it in the dashboard
+   and paste the new one into a fresh card.
+4. Pick the mode. Start with an Observe-first trial if you
+   want to watch first: read only, nothing on the PC changes.
+   Approve, the default, asks before every mutating call.
+
+On a fresh install the dashboard opens a setup wizard that
+walks these steps in order: what the agent does and does not
+do, mode choice (Observe trial or Approve), allowlist folders,
+the Tailscale connection checklist with live step status, the
+pairing key step, and a final check. The wizard only writes
+the normal dashboard settings, so every choice can be changed
+later in the dashboard, and closing it keeps the defaults
+(Approve, your profile as the allowlist). Existing installs
+keep their config, key and mode across the update and are not
+forced through the wizard.
+
+The way out is one command, any time: see Uninstall below.
+
+## Timeline replay (v0.13.0)
+
+The dashboard Timeline shows what the agent did, newest first:
+tool calls with their outcome, mode changes, approval
+decisions and update events, filterable by tool. It is a
+replay of the local journal, so after a session you can check
+exactly what ran, what was approved and what was denied,
+without reading raw logs.
+
+Privacy terms, plainly:
+
+- Local only. The journal lives in the agent folder on your
+  PC. It is shown in the local dashboard only and is never
+  exposed on the API, through Tailscale Serve or through the
+  relay, and nothing is uploaded anywhere. There is no
+  telemetry in the agent.
+- No secrets. Entries carry the same redaction as the action
+  log: shell commands as a redacted summary (first token,
+  length, short hash), typed text and clipboard content by
+  character count only, no file contents, no pairing key.
+- Thumbnails are opt-in and off by default. Only if you turn
+  them on in the dashboard does the timeline store a small
+  screen thumbnail with GUI and screenshot events, locally.
+  Turning the toggle off stops new thumbnails, and stored
+  ones can be deleted from the dashboard.
+- Retention is capped. The journal keeps at most 2000 events
+  and 8 MB, oldest dropped first. Thumbnails, when enabled,
+  keep at most 100 files and 16 MB.
 
 ## Uninstall
 
@@ -171,7 +243,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.12.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.13.0 (setup wizard and timeline replay; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -253,6 +325,11 @@ Prototype v0.12.0. v0.3.0 was verified live from the Muse cloud on a real Window
   allowlist editor, kill switch back to Observe and the recent
   action log. Every call, mode change and approval decision is
   appended to `actions.log`;
+- first-run setup wizard and timeline replay (v0.13.0): guided
+  first run with an Observe-first trial option, and a local,
+  redacted, capped journal of tool calls, approvals, mode
+  changes and update events in the dashboard, with screen
+  thumbnails opt-in and off by default (sections above);
 - live Terminal in the dashboard: every `run_command` streams its
   stdout and stderr there as it runs, with prompt line, status pill
   (running, exit code, timeout), duration and copy-output button.
@@ -322,6 +399,13 @@ prereleases). The installer and self-update already take the newest
 release of any kind, so full releases need no change there.
 
 What does not work yet:
+
+- no OS sandbox around shell commands. `run_command`, terminal
+  sessions and jobs run as you; Approve mode puts your click in
+  front of each command and Auto routes flagged commands to a
+  card, but neither is a sandbox. A restricted-token sandbox
+  for Approve and Auto is planned (ROADMAP v1.0.0) and is not
+  claimed until it ships.
 
 - multi-monitor and 125/150 percent scaling are handled in physical
   pixels with per-monitor DPI reported, but mixed-scaling click

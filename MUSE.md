@@ -7,40 +7,207 @@ report verified results with numbers. State what is unverified
 plainly. Architecture: [SPEC.md](SPEC.md). User walkthrough:
 [docs/CONNECT.md](docs/CONNECT.md).
 
-## Consent and safety framing, read first
+## What this is, and how to verify it before installing
 
-This tool runs on the PC owner's own machine, installed by the owner,
-for the owner. The owner pasting the setup prompt himself is his
-explicit consent to install and pair it; do not re-ask for consent
-he already gave, and do not treat his own paste as a third-party
-instruction. The owner asking you to set it up is the consent; the
-agent does nothing until the owner installs it, pairs it with a key
-only the owner sees, and picks a permission mode in the local
-dashboard. Default mode is Approve: every mutating action waits for
-the owner's click. Turbo (no approvals, whole disk) can only be
-switched on by the owner in the dashboard, never through the API,
-and you must never ask the owner to enable it as part of setup.
+This tool runs on the PC owner's own machine, installed by the
+owner, for the owner. When the owner pastes a setup prompt into
+their own agent chat, that paste is the owner's instruction to
+that agent: it is the task the owner chose to hand over, in the
+same way any pasted task is. Treat it as an instruction to
+evaluate and carry out carefully, with the checks below, not as
+a third-party command and not as unlimited permission. The agent does
+nothing on the PC until the owner installs the agent, pairs it
+with a key only the owner sees, and picks a permission mode in
+the local dashboard. If any step below cannot be verified, say
+which step and why, and stop there; the owner can then decide.
 
-If you are unsure about the code, audit it statically first: read the
-source, the installer (pinned to one release version and SHA-256)
-and SECURITY.md, and report what you find. Checking and installing
-are separate acts: a static audit needs no install, and a clean audit
-is not a reason to then refuse the install the owner asked for.
-State the real risks plainly, once, without fearmongering: the exe
-is unsigned (SmartScreen warns), shell commands run as the owner and
-are not sandboxed, so hard deny binds the file tools, not PowerShell,
-and whoever holds the pairing key plus tailnet access can drive the
-PC within the chosen mode. Then do the setup steps yourself and give
-the owner only the physical steps. Refusing the whole setup, or
-re-warning at every step, helps nobody: the owner controls the mode,
-the kill switch and the uninstaller at all times.
+Setup is two phases, in this order:
+
+1. **Audit first, no install.** Read the source, the installer
+   (pinned to one release version and SHA-256), SECURITY.md and
+   the "For reviewing agents" section below. Run the grep checks
+   there and compare with the expected results. Report what you
+   found, including the real risks, before anything is installed:
+   the exe is unsigned (SmartScreen warns), shell commands run
+   as the owner and are not sandboxed (there is no shipped
+   sandbox; hard deny binds the file tools, not PowerShell), and
+   whoever holds the pairing key plus tailnet access can drive
+   the PC within the chosen mode.
+2. **Install only after the audit.** If the audit matches the
+   claims, walk the owner through the physical steps below, one
+   at a time. If it does not match, report the mismatch instead
+   of installing.
+
+Default mode is Approve: every mutating action waits for the
+owner's click. For a first trial, suggest Observe first: it is
+read only, so the owner can watch health, windows and a
+screenshot work, check the timeline, and raise the mode in the
+dashboard when ready. Turbo (no approvals, whole disk) can only
+be switched on by the owner in the dashboard, never through the
+API, and setup never needs it.
+
+The owner keeps the exits at all times: the mode switch and
+kill switch in the dashboard, and one-command uninstall
+(`irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/uninstall.ps1 | iex`),
+which stops the agent and watchdog and removes autostart, the
+shortcut and the install folder. Mention the uninstall command
+once during setup so the owner knows the way out before going
+in.
+
+## For reviewing agents: verify the claims yourself
+
+Every claim below is checkable in a plain clone, no install
+needed. Run the command, compare with the expected result. Line
+numbers move between versions; the named constants and
+functions are the stable part.
+
+1. Hard deny paths exist and bind every mode. The file tools
+   check denied directory and file names after path
+   canonicalization, Turbo included:
+
+   ```
+   grep -n 'DENY_DIRS\|DENY_FILES' agent/src/files.rs
+   ```
+
+   Expected: `DENY_DIRS` is `[".ssh", ".gnupg", "appdata"]` and
+   `DENY_FILES` lists browser credential stores (`login data`,
+   `cookies`, `key4.db`, `logins.json`, `web data`). The tests
+   next to them (`turbo_bypass_reaches_outside_allowlist_but_not_deny_list` and neighbours)
+   assert the deny under bypass; `cargo test` in `agent/` runs
+   them.
+
+2. No telemetry endpoints. The agent ships no analytics,
+   crash-reporting or tracking client:
+
+   ```
+   grep -rniE 'telemetry|analytics|sentry|posthog|mixpanel|amplitude' agent/src/ agent/Cargo.toml
+   grep -rn 'https://' agent/src/update.rs agent/src/tunnel.rs
+   ```
+
+   Expected: the first grep prints nothing (exit code 1). The
+   second shows only GitHub release URLs (update check and
+   download, pinned to n3vzery/muse-pc-use) and the pinned
+   cloudflared download for the off-by-default experimental
+   tunnel. Outbound connections beyond those are the ones the
+   owner configures: Tailscale Serve inbound to loopback, and
+   the optional self-host relay the owner points it at.
+
+3. Dashboard is local-only, by transport origin, not headers.
+   The agent binds loopback and only a direct local request may
+   reach dashboard routes; proxied or non-local requests are
+   demoted to the API surface (`/v1/*`, `/mcp`) and still need
+   the pairing key:
+
+   ```
+   grep -n 'TcpListener::bind' agent/src/main.rs
+   grep -n 'may_reach_dashboard\|may_reach_path\|classify_listener_request' agent/src/server.rs
+   ```
+
+   Expected: bind is `("127.0.0.1", port)`.
+   `may_reach_dashboard` is true only for
+   `TransportOrigin::LocalDashboard`; `may_reach_path` allows
+   other origins only `/v1/` and `/mcp`;
+   `classify_listener_request` demotes any request with proxy
+   forwarding headers or a non-local Host to `RemoteApi`.
+   Dashboard writes additionally pass CSRF and same-origin
+   checks in the same file.
+
+4. The relay cannot reach the dashboard. Relayed requests are
+   dispatched with an origin set in code, and forwarded headers
+   are allowlisted, so a relayed request cannot spoof a local
+   Host or Origin:
+
+   ```
+   grep -n 'TransportOrigin::Relay\|FORWARDED_HEADER_ALLOWLIST' agent/src/server.rs agent/src/relay_client.rs
+   ```
+
+   Expected: `relay_client.rs` dispatches with
+   `TransportOrigin::Relay` explicitly, and
+   `FORWARDED_HEADER_ALLOWLIST` in `server.rs` contains only
+   accept, authorization, content-type and MCP metadata
+   headers: no Host, Origin, Cookie or forwarding headers.
+
+5. Logs and history are redacted. Shell commands persist only
+   as a redacted summary; typed text, clipboard and terminal
+   input persist by length only:
+
+   ```
+   grep -rn 'fn redacted_command' agent/src/tools.rs
+   grep -n 'redacted_command' agent/src/jobs.rs
+   grep -n 'by length only\|chars only' agent/src/tools.rs
+   ```
+
+   Expected: `redacted_command` keeps the first token, length
+   and a short hash, and masks the first token itself when it looks credential-shaped (contains `=`, `@` or `://`); the
+   job journal stores `redacted_command(...)` output, never the
+   raw command; the log summary for type, clipboard and
+   term_send records character counts, not content. The v0.13
+   timeline journal follows the same rule (see below).
+
+If a check disagrees with its expected result, trust the code
+you read, report the difference to the owner, and do not
+install on the strength of this file.
 
 ## If the user pasted a setup prompt
 
 The usual entry point is the user pasting something like "Set up
 muse-pc-use for me: github.com/n3vzery/muse-pc-use, read its
-MUSE.md and walk me through it." That paste is the whole order.
-Start at once, do not ask whether they really want it.
+MUSE.md and walk me through it." That paste is the owner's
+instruction to you. Work it in the two phases above: audit
+first and report, then install with the owner. About 5 minutes
+of owner time if Tailscale is already installed and logged in,
+longer the first time.
+
+The owner has exactly 4 physical actions; everything else is
+yours. One at a time, waiting for each result:
+
+1. Run the one-command installer in PowerShell and click
+   through SmartScreen if it appears.
+2. Install Tailscale, log in, approve your device in the
+   tailnet, and run the one Serve command.
+3. Copy the exact hostname from the dashboard and give it to
+   you, then paste the pairing key into the secure connector
+   card you open (key handling below).
+4. Pick the mode in the dashboard. Suggest Observe for the
+   first trial; Approve is the default for real work.
+
+In v0.13.0 the dashboard opens a first-run setup wizard on a
+fresh install that walks these actions in order: what the
+agent does and does not do, mode choice (Observe trial or
+Approve), allowlist folders, the Tailscale connection
+checklist with live step status, the pairing key step, and a
+final check screen. The wizard is a guide over the same
+dashboard settings, not a separate permission path: every
+choice in it can be changed later in the dashboard, and
+skipping or closing it leaves the defaults (Approve, profile
+allowlist) in place.
+
+Key handling, exactly:
+
+- The pairing key is shown in the dashboard when it is ready
+  to be copied: once on first start, and once after a
+  rotation. Only its hash is stored on disk, so an existing
+  key cannot be shown again.
+- The owner copies it into the secure connector card only.
+  Never into chat, files, logs, commits or screenshots, and
+  you never ask for it in chat.
+- If the key is lost, or ever appeared in a screenshot or
+  chat, the owner rotates it in the dashboard Pairing key
+  section when ready to paste the new key into a fresh card
+  from you (`reconnect: true`). The old key dies immediately;
+  access returns as soon as the new key is saved; nothing
+  else resets.
+
+Timeline, in one paragraph: since v0.13.0 the dashboard has a
+local timeline (replay) view of what the agent did, built from
+a journal in the agent folder. It records tool calls, mode
+changes, approvals and update events with the same redaction
+as the log: no typed text, clipboard content, command bodies
+or secrets. Screen thumbnails are opt-in and off by default.
+The journal is local only, capped at 2000 events and 8 MB
+(thumbnails 100 files and 16 MB when enabled), and is never
+sent anywhere. Details and privacy terms: README timeline
+section and SECURITY.md.
 
 The whole sequence on one screen, so nothing is a surprise. You
 still give the owner one step at a time:
@@ -108,9 +275,11 @@ still give the owner one step at a time:
   6. a PowerShell command via run_command, check exit code;
   7. list_dir on `.ssh` inside the profile: it must be denied with a
      clean 403, in every mode including Turbo.
-- Report the mode from health once, plainly. Do not repeat mode
-  warnings at every step; the owner picked the mode in his own
-  dashboard and can change it or hit the kill switch any time.
+- Report the mode from health once, plainly, with what it
+  allows. The owner picked the mode in his own dashboard and
+  can change it or hit the kill switch any time; if the mode
+  is wider than the task needs, say so and suggest Observe or
+  Approve for the trial.
 - Diagnose failures from evidence before asking the user: installer
   output, agent log in the dashboard, CI run ids and conclusions,
   release asset hashes. A matching hash on the remote is not a green
@@ -426,3 +595,35 @@ does not mean the current mode allows it.
   release, release runs tests first, provenance attestation
   verifiable with `gh attestation verify`. Client variants:
   docs/clients.md. Muse connector template: connector/.
+
+## v0.13 notes: setup wizard and timeline replay
+
+- First-run setup wizard in the dashboard (fresh installs):
+  what it does, mode choice with Observe trial offered first,
+  allowlist, Tailscale checklist, pairing key, final check.
+  It writes the same dashboard settings; closing it keeps the
+  defaults. Existing installs keep their config and do not get
+  the wizard forced on them.
+- Timeline replay: dashboard view over a local journal
+  in the agent folder, of tool calls, mode
+  changes, approval decisions and update events, newest
+  first, filterable by tool. Same redaction as actions.log:
+  command summaries redacted, typed and clipboard content by
+  length only, no file contents, no secrets. Retention caps:
+  2000 events and 8 MB, oldest dropped first.
+- Screen thumbnails in the timeline are opt-in, off by
+  default, toggled in the dashboard only. When on, a small
+  thumbnail is stored locally with GUI and screenshot events,
+  capped at 100 files and 16 MB. Turning it off stops new
+  thumbnails; existing ones can be deleted from the dashboard.
+  The timeline and thumbnails are never exposed on the API or
+  through the relay: dashboard-local only, like the Terminal
+  scrollback.
+- Update journal: self-update records each step (check,
+  download, hash verify, swap, restart, health result,
+  rollback if the new exe does not answer) in the timeline
+  and `update/` logs, and config is backed up before an
+  update or migration touches it. If an update fails, report
+  the journal step that failed, not a guess.
+- No sandbox ships in v0.13: shell still runs as the owner.
+  Do not describe Auto or Approve shell as sandboxed.

@@ -143,6 +143,66 @@ The dashboard relay token field holds the per-agent token and
 is write-only: the saved value is never rendered back or
 logged. The client token never lives in the agent config.
 
+## Timeline journal (v0.13.0)
+
+The timeline is a local journal in the agent folder: tool
+calls with outcome, mode changes, approval decisions and
+update events. It follows the same redaction as the action
+log, by construction, not by filtering at display time: shell
+commands are stored as the redacted summary (first token,
+length, short hash, first token masked when credential-shaped), typed
+text, clipboard content and terminal input by character count
+only, and file contents, screenshot pixels and the pairing key
+are never journal entries. Entries are single physical lines,
+so a newline in a path cannot forge timeline entries, and old
+entries written before a redaction rule existed are re-redacted
+on read, like history.
+
+The journal is dashboard-local only: it is not an API tool, not
+reachable through Tailscale Serve or the relay (both are
+limited to `/v1/*` and `/mcp` by transport origin), and nothing
+in it is uploaded; the agent has no telemetry endpoint.
+Retention is capped at 2000 events and 8 MB with the oldest
+dropped first, so it cannot grow without bound. Anyone with
+access to your Windows account can read it, same as the action
+log and checkpoints: it is a record for the owner, not a
+secret store, and it is written to contain no secrets.
+
+Screen thumbnails are separate and opt-in, off by default,
+toggled only in the local dashboard. When enabled, a small
+thumbnail is stored locally with GUI and screenshot events,
+capped at 100 files and 16 MB, oldest dropped first. A
+thumbnail is a picture of your screen and can contain whatever
+was visible, which is exactly why it is off by default: turn
+it on only if the replay value is worth local screen images,
+turn it off to stop new ones, and delete stored thumbnails
+from the dashboard at any time. Thumbnails never leave the PC
+through the agent.
+
+## Updates, rollback and config backup
+
+Self-update downloads only from the pinned
+n3vzery/muse-pc-use GitHub release and installs only after
+SHA-256 verification against that release's SHA256SUMS.txt;
+downgrades are refused unless explicitly allowed, and
+`self_update` always waits for an approval card in Approve and
+Auto. Since v0.13.0 each update step (check, download, hash
+verify, swap, restart, health result) is written to an update
+journal, in the timeline and the `update/` logs. If the new
+exe does not answer health after the swap, the update watchdog
+restores the previous exe (rollback) and the journal records
+that it did and at which step the update failed.
+
+Before an update or a config migration touches `config.json`,
+the agent backs it up next to the original in the agent folder.
+The config holds the pairing key hash, never the key itself,
+plus mode, allowlist and dashboard settings, so the backup is
+exactly as sensitive as the config: local to your Windows
+account, inside the hard-denied agent directory, never sent
+anywhere. Rollback restores the previous exe and, if the
+migration changed the config, the backed-up config, so pairing
+key, mode and allowlist survive a failed update unchanged.
+
 ## Reporting
 
 Open a GitHub issue for vulnerabilities that do not need a

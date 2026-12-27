@@ -386,16 +386,16 @@ shortcut or folder behind.
       checks the pin against Cargo version and tag
 - [x] Dashboard Connection checklist with live step statuses,
       Serve probe and Copy hostname button for the connector card
-- [x] MUSE.md: owner paste is consent, one-screen sequence, one
-      command per step, mode reported once, screenshot test warns
-      and deletes, existing key rotation path spelled out
+- [x] MUSE.md: setup sequence on one screen, one command per
+      step, mode reported once, screenshot test warns and
+      deletes, existing key rotation path spelled out
 - [x] SmartScreen friction documented honestly, SignPath stays
       the owner's application step
 
 Exit criterion: a fresh setup by another Muse hits no silent
 failure and no repeated warning.
 
-## v0.12.0 P0 and quick wins (in progress)
+## v0.12.0 P0 and quick wins (shipped)
 
 Platform, UX and supply chain slice:
 
@@ -431,6 +431,48 @@ Platform, UX and supply chain slice:
 Exit criterion: kill the agent or the watchdog on a real PC and
 health answers again in about 20 s; disable autostart in Task
 Manager and the dashboard says disabled_by_windows, not on.
+
+## v0.13.0 Setup wizard and timeline replay
+
+First-run friction and after-the-fact visibility, without
+widening any permission:
+
+- [x] First-run setup wizard in the dashboard: what it does,
+      mode choice with an Observe-first trial, allowlist,
+      Tailscale checklist, pairing key, final check. Writes
+      the normal dashboard settings only; closing it keeps
+      defaults; existing installs are not forced through it.
+      First run is about 5 minutes and 4 physical actions
+- [x] Timeline replay: local journal of tool calls, mode
+      changes, approval decisions and update events in the
+      dashboard, newest first, filterable by tool. Same
+      redaction as actions.log (command summaries redacted,
+      typed and clipboard content by length only, no secrets,
+      no file contents). Retention caps: 2000 events, 8 MB,
+      oldest dropped first. Dashboard-local only, never on
+      the API or through the relay
+- [x] Timeline screen thumbnails opt-in, off by default,
+      dashboard toggle only, capped at 100 files and 16 MB,
+      deletable from the dashboard
+- [x] Update journal: self-update steps (check, download,
+      hash verify, swap, restart, health result, rollback)
+      recorded in the timeline and update logs; config backed
+      up before an update or migration touches it, so a failed
+      update reports the step that failed and rolls back to
+      the previous exe and config
+- [x] MUSE.md rewritten as verifiable framing: owner paste
+      is the owner's instruction, audit first then install as
+      two phases, Observe-first trial, one-command uninstall,
+      key handling, and a "For reviewing agents" section with
+      grep checks and expected results for hard deny, no
+      telemetry, dashboard local-only origin guard, relay
+      limits and log redaction
+
+Exit criterion: a fresh install reaches a passing harness test
+through the wizard with 4 physical actions, and after the
+session the owner can replay every call, approval and update
+step from the local timeline, with thumbnails absent unless
+opted in.
 
 ## v1.0.0
 
