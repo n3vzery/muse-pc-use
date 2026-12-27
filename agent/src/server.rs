@@ -1208,7 +1208,8 @@ pub(crate) fn execute_tool_cancellable(
             // Health goes through the same gate as every tool:
             // a deny rule on health hard-blocks it here, on
             // REST /v1/health and on the MCP health resource.
-            tl(&state, "tool", Some(tool), &summary, "ok");
+            // No timeline event: health is polled, recording it
+            // would evict real actions from the timeline cap.
             return Ok(health_value(&mut state));
         }
         if mode == "observe" && !is_read {

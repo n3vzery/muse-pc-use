@@ -344,6 +344,16 @@ pub fn record_stage(
     now: u64,
 ) -> Result<UpdateJournal, String> {
     let mut journal = match read_journal(agent_dir) {
+        // A fresh Started is a retry: it replaces a journal whose
+        // attempt already ended (download/verify failure, rollback,
+        // completed update), so the same version pair can be tried
+        // again. A swapped journal is a trial boot still pending
+        // its verdict; that one is never silently restarted.
+        Some(existing)
+            if stage == UpdateStage::Started && existing.stage != UpdateStage::Swapped =>
+        {
+            UpdateJournal::new(from_version, to_version, now)
+        }
         Some(existing)
             if existing.from_version == from_version && existing.to_version == to_version =>
         {
@@ -461,6 +471,18 @@ pub fn startup_rollback_check_at(
         return false;
     };
     if journal.stage != UpdateStage::Swapped {
+        return false;
+    }
+    // The PowerShell update watchdog may already have rolled the
+    // exe back without touching the journal: if the from-version
+    // is running again, close the journal as rolled-back and drop
+    // the stale trial marker, so a later manual reinstall of the
+    // to-version gets a fresh trial instead of an instant rollback.
+    if parse_version(current_version) == parse_version(&journal.from_version) {
+        if journal.advance(UpdateStage::RolledBack, now).is_ok() {
+            let _ = write_journal(agent_dir, &journal);
+        }
+        let _ = std::fs::remove_file(first_boot_marker(agent_dir));
         return false;
     }
     // Only the new version itself judges its own first boot. If
@@ -1111,6 +1133,24 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains(".tmp-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_retry_same_pair_after_failure() {
+        let dir = journal_temp_dir("retry");
+        record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 100).unwrap();
+        record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Downloaded, 110).unwrap();
+        // Download/verify failure, then retry the same pair.
+        let journal =
+            record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 200).unwrap();
+        assert_eq!(journal.stage, UpdateStage::Started);
+        assert_eq!(journal.started_at, 200);
+        record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Downloaded, 210).unwrap();
+        record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Verified, 220).unwrap();
+        record_swapped(&dir, "0.12.0", "0.13.0", "muse-host-agent.prev.exe", 230).unwrap();
+        // Swapped trial pending: a fresh Started must not reset it.
+        assert!(record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 240).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

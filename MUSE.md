@@ -201,7 +201,7 @@ Key handling, exactly:
 Timeline, in one paragraph: since v0.13.0 the dashboard has a
 local timeline (replay) view of what the agent did, built from
 a journal in the agent folder. It records tool calls, mode
-changes, approvals and update events with the same redaction
+changes, approvals and checkpoints with the same redaction
 as the log: no typed text, clipboard content, command bodies
 or secrets. Screen thumbnails are opt-in and off by default.
 The journal is local only, capped at 2000 events and 8 MB
@@ -606,24 +606,25 @@ does not mean the current mode allows it.
   the wizard forced on them.
 - Timeline replay: dashboard view over a local journal
   in the agent folder, of tool calls, mode
-  changes, approval decisions and update events, newest
-  first, filterable by tool. Same redaction as actions.log:
+  changes, approval decisions and checkpoints, newest
+  first, filterable by kind. Same redaction as actions.log:
   command summaries redacted, typed and clipboard content by
   length only, no file contents, no secrets. Retention caps:
   2000 events and 8 MB, oldest dropped first.
 - Screen thumbnails in the timeline are opt-in, off by
   default, toggled in the dashboard only. When on, a small
-  thumbnail is stored locally with GUI and screenshot events,
-  capped at 100 files and 16 MB. Turning it off stops new
-  thumbnails; existing ones can be deleted from the dashboard.
+  before/after thumbnails are stored locally with GUI
+  actions, capped at 100 files and 16 MB. Turning it off
+  stops new thumbnails; stored ones age out under the cap.
   The timeline and thumbnails are never exposed on the API or
   through the relay: dashboard-local only, like the Terminal
   scrollback.
-- Update journal: self-update records each step (check,
-  download, hash verify, swap, restart, health result,
-  rollback if the new exe does not answer) in the timeline
-  and `update/` logs, and config is backed up before an
-  update or migration touches it. If an update fails, report
-  the journal step that failed, not a guess.
+- Update journal: self-update records each stage (started,
+  downloaded, verified, swapped, first-health-ok, rolled-back)
+  in `update-journal.json` in the agent folder, keeps the
+  previous exe for 7 days, and rolls back if the new exe does
+  not answer. Config saves are atomic with a `config.json.bak`
+  mirror of the current config. If an update fails, report
+  the journal stage that failed, not a guess.
 - No sandbox ships in v0.13: shell still runs as the owner.
   Do not describe Auto or Approve shell as sandboxed.

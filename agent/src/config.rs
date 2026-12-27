@@ -313,16 +313,14 @@ pub(crate) fn load_or_create_config(
 
 pub(crate) fn save_config(path: &PathBuf, config: &Config) -> Result<(), String> {
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    // Keep config.json.bak as the last good config: refresh it
-    // from the current main only when main still parses, so a
-    // corrupt main never overwrites a good backup. Backup failure
-    // does not block the save itself.
-    if let Ok(current) = std::fs::read_to_string(path) {
-        if serde_json::from_str::<Config>(&current).is_ok() {
-            let _ = atomic_write(&config_bak_path(path), current.as_bytes());
-        }
-    }
-    atomic_write(path, text.as_bytes()).map_err(|e| format!("write config: {e}"))
+    atomic_write(path, text.as_bytes()).map_err(|e| format!("write config: {e}"))?;
+    // config.json.bak mirrors the config just saved, never the
+    // previous one: a backup of the previous config would
+    // resurrect a rotated-away pairing key (and old deny rules)
+    // if main later corrupts and load falls back to the backup.
+    // Backup failure does not block the save itself.
+    let _ = atomic_write(&config_bak_path(path), text.as_bytes());
+    Ok(())
 }
 
 pub(crate) fn timestamp() -> String {
@@ -383,17 +381,13 @@ mod tests {
         let dir = temp_dir("atomic");
         let path = dir.join("config.json");
         save_config(&path, &sample_config(1111)).unwrap();
-        assert!(
-            !config_bak_path(&path).exists(),
-            "no backup before a prior good main"
-        );
         save_config(&path, &sample_config(2222)).unwrap();
         let main: Config = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let bak: Config =
             serde_json::from_str(&std::fs::read_to_string(config_bak_path(&path)).unwrap())
                 .unwrap();
         assert_eq!(main.port, 2222);
-        assert_eq!(bak.port, 1111, "bak holds the previous good config");
+        assert_eq!(bak.port, 2222, "bak mirrors current config, never previous");
         // No temp file is left behind by a successful save.
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -412,14 +406,14 @@ mod tests {
         save_config(&path, &sample_config(2222)).unwrap();
         std::fs::write(&path, "{ torn write").unwrap();
         let (config, loaded_path, key) = load_or_create_config(&dir).unwrap();
-        assert_eq!(config.port, 1111, "fell back to last good backup");
+        assert_eq!(config.port, 2222, "fell back to current-config backup");
         assert_eq!(loaded_path, path);
         assert!(key.is_none(), "fallback must not mint a new pairing key");
         // Main restored from backup, corrupt copy preserved, and
         // the degraded state landed in actions.log.
         let restored: Config =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(restored.port, 1111);
+        assert_eq!(restored.port, 2222);
         assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
             .file_name()
             .to_string_lossy()
@@ -437,7 +431,7 @@ mod tests {
         save_config(&path, &sample_config(2222)).unwrap();
         std::fs::remove_file(&path).unwrap();
         let (config, _, key) = load_or_create_config(&dir).unwrap();
-        assert_eq!(config.port, 1111);
+        assert_eq!(config.port, 2222, "backup mirrors latest saved config");
         assert!(key.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -463,8 +457,8 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(config_bak_path(&path)).unwrap())
                 .unwrap();
         assert_eq!(
-            bak.port, 1111,
-            "good backup survived a save over corrupt main"
+            bak.port, 3333,
+            "backup mirrors the config just saved over corrupt main"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -532,7 +532,8 @@ pub(crate) fn setup_wizard_html(state: &State, csrf: &str, mode: &str) -> String
          <button type=\"button\" onclick=\"keepApprove(this)\">{shield} Keep Approve</button>\
          <button type=\"button\" onclick=\"copyText('setup-prompt-wizard',this)\">{copy} Copy setup prompt</button>\
          <button type=\"button\" onclick=\"pollSetup()\">Re-check now</button>\
-         <button type=\"button\" onclick=\"finishSetup(this)\">{flag} Finish</button></div>\
+         <button type=\"button\" onclick=\"finishSetup(this)\">{flag} Finish</button>\
+         <button type=\"button\" onclick=\"hideSetup()\">Hide setup</button></div>\
          <p class=\"ok-line\" id=\"setup-done\" hidden>{check} Setup complete. \
          Muse can reach this PC. <button type=\"button\" class=\"small\" \
          onclick=\"resetSetupMarks()\">Reset wizard marks</button></p>\
@@ -541,7 +542,9 @@ pub(crate) fn setup_wizard_html(state: &State, csrf: &str, mode: &str) -> String
          Uninstall is one command in PowerShell:</span>\
          <div class=\"code-row\"><code id=\"uninstall-cmd\">{UNINSTALL_COMMAND}</code>\
          <button type=\"button\" onclick=\"copyText('uninstall-cmd',this)\">{copy} Copy uninstall command</button></div></div>\
-         </section>",
+         </section>\
+         <p id=\"setup-show-row\" hidden><button type=\"button\" class=\"small\" \
+         onclick=\"showSetup()\">Show setup wizard</button></p>",
         list = icon("list-checks"),
         count = steps.done_count(),
         copy = icon("copy"),
@@ -1338,12 +1341,22 @@ function finishSetup(btn) {
   setSetupMark('finished', true);
   pollSetup();
 }
+function applySetupHidden() {
+  var hidden = setupMark('hidden');
+  var panel = document.getElementById('setup-wizard');
+  var row = document.getElementById('setup-show-row');
+  if (panel) { panel.hidden = hidden; }
+  if (row) { row.hidden = !hidden; }
+}
+function hideSetup() { setSetupMark('hidden', true); applySetupHidden(); }
+function showSetup() { setSetupMark('hidden', false); applySetupHidden(); }
 function resetSetupMarks() {
   setSetupMark('finished', false);
   setSetupMark('mode_chosen', false);
   setSetupMark('trial', false);
   pollSetup();
 }
+applySetupHidden();
 pollSetup();
 setInterval(pollSetup, 5000);
 // Timeline: newest first, filter by kind, undo per checkpoint,
@@ -1384,14 +1397,18 @@ function renderTimeline() {
     shown++;
     var row = document.createElement('div');
     row.className = 'timeline-row';
-    var thumb = String(timelineField(ev, ['thumb', 'thumbnail', 'thumbnail_name', 'thumb_name']) || '');
-    if (showThumbs && thumb) {
-      var img = document.createElement('img');
-      img.className = 'timeline-thumb';
-      img.alt = '';
-      img.loading = 'lazy';
-      img.src = '/dashboard/thumb/' + encodeURIComponent(thumb.split(/[\\/]/).pop());
-      row.appendChild(img);
+    if (showThumbs) {
+      ['thumb_before', 'thumb_after', 'thumb'].forEach(function (field) {
+        var thumb = String(ev[field] || '');
+        if (!thumb) { return; }
+        var img = document.createElement('img');
+        img.className = 'timeline-thumb';
+        img.alt = field === 'thumb_after' ? 'after' : 'before';
+        img.title = img.alt;
+        img.loading = 'lazy';
+        img.src = '/dashboard/thumb/' + encodeURIComponent(thumb.split(/[\\/]/).pop());
+        row.appendChild(img);
+      });
     }
     var main = document.createElement('div');
     main.className = 'timeline-main';

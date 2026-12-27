@@ -441,11 +441,11 @@ widening any permission:
       mode choice with an Observe-first trial, allowlist,
       Tailscale checklist, pairing key, final check. Writes
       the normal dashboard settings only; closing it keeps
-      defaults; existing installs are not forced through it.
+      defaults; existing installs can hide the wizard panel.
       First run is about 5 minutes and 4 physical actions
 - [x] Timeline replay: local journal of tool calls, mode
-      changes, approval decisions and update events in the
-      dashboard, newest first, filterable by tool. Same
+      changes, approval decisions and checkpoints in the
+      dashboard, newest first, filterable by kind. Same
       redaction as actions.log (command summaries redacted,
       typed and clipboard content by length only, no secrets,
       no file contents). Retention caps: 2000 events, 8 MB,
@@ -453,13 +453,12 @@ widening any permission:
       the API or through the relay
 - [x] Timeline screen thumbnails opt-in, off by default,
       dashboard toggle only, capped at 100 files and 16 MB,
-      deletable from the dashboard
-- [x] Update journal: self-update steps (check, download,
-      hash verify, swap, restart, health result, rollback)
-      recorded in the timeline and update logs; config backed
-      up before an update or migration touches it, so a failed
-      update reports the step that failed and rolls back to
-      the previous exe and config
+      oldest dropped first
+- [x] Update journal: self-update stages (started,
+      downloaded, verified, swapped, first-health-ok,
+      rolled-back) in update-journal.json, previous exe kept
+      7 days, retry after failure, atomic config saves with a
+      current-config backup mirror
 - [x] MUSE.md rewritten as verifiable framing: owner paste
       is the owner's instruction, audit first then install as
       two phases, Observe-first trial, one-command uninstall,
@@ -470,9 +469,8 @@ widening any permission:
 
 Exit criterion: a fresh install reaches a passing harness test
 through the wizard with 4 physical actions, and after the
-session the owner can replay every call, approval and update
-step from the local timeline, with thumbnails absent unless
-opted in.
+session the owner can replay every call and approval from the
+local timeline, with thumbnails absent unless opted in.
 
 ## v1.0.0
 

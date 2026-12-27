@@ -100,56 +100,67 @@ fn clean(text: &str, max_chars: usize) -> String {
 /// fields are dropped here; secret-looking assignments are
 /// masked wherever they appear.
 pub(crate) fn scrub_summary(tool: Option<&str>, summary: &str) -> String {
+    // Values can contain spaces (element labels, filters, key
+    // combos), so redacting only the first token leaks the tail.
+    // Once a sensitive key opens, following tokens are dropped
+    // until a known-safe key=value field starts; unknown fields
+    // stay dropped, privacy over completeness.
+    const SAFE_KEYS: &[&str] = &[
+        "path", "cwd", "chars", "sha256", "count", "bytes", "offset", "limit", "depth",
+        "recursive", "format", "scale", "quality", "monitor", "pid", "mode", "result",
+        "exit", "ms", "wait_ms", "max_results", "case_sensitive", "regex", "append",
+        "encoding", "tool", "kind", "checkpoint_id", "watch_id", "job_id", "session",
+    ];
+    let sensitive = |key_lc: &str| {
+        matches!(key_lc, "element" | "combo" | "filter" | "id" | "name" | "query" | "title")
+            || key_lc.contains("token")
+            || key_lc.contains("password")
+            || key_lc.contains("passwd")
+            || key_lc.contains("secret")
+            || key_lc.contains("api_key")
+            || key_lc.contains("apikey")
+            || key_lc == "key"
+            || key_lc == "auth"
+            || key_lc == "authorization"
+    };
     let mut out: Vec<String> = Vec::new();
+    let mut dropping = false;
+    let mut mask_next = false;
     for token in summary.split_whitespace() {
-        if let Some((key, value)) = token.split_once('=') {
-            let key_lc = key.to_ascii_lowercase();
-            let drop_value = matches!(key_lc.as_str(), "element" | "combo" | "filter")
-                || key_lc.contains("token")
-                || key_lc.contains("password")
-                || key_lc.contains("passwd")
-                || key_lc.contains("secret")
-                || key_lc.contains("api_key")
-                || key_lc.contains("apikey")
-                || key_lc == "key"
-                || key_lc == "auth"
-                || key_lc == "authorization";
-            if drop_value {
+        if mask_next {
+            out.push("<redacted>".to_string());
+            mask_next = false;
+            continue;
+        }
+        let key = token.split_once('=').map(|(k, _)| k.to_ascii_lowercase());
+        if let Some(key_lc) = &key {
+            if sensitive(key_lc) {
                 if key_lc == "combo" {
+                    let value = token.split_once('=').map(|(_, v)| v).unwrap_or("");
                     let keys = value.split('+').filter(|k| !k.is_empty()).count();
                     out.push(format!("keys={keys}"));
                 } else {
-                    out.push(format!("{key}=<redacted>"));
+                    out.push(format!("{}=<redacted>", token.split_once('=').unwrap().0));
                 }
+                dropping = true;
                 continue;
             }
+            if SAFE_KEYS.contains(&key_lc.as_str()) {
+                dropping = false;
+            }
+        }
+        if dropping {
+            continue;
         }
         if token.eq_ignore_ascii_case("bearer") {
-            out.push("\u{1}bearer".to_string());
+            out.push("bearer".to_string());
+            mask_next = true;
             continue;
         }
         out.push(token.to_string());
     }
-    // A bearer value follows the word bearer; mask that token
-    // too. The control-char marker cannot appear in a summary
-    // token, so redacted fields do not mask their neighbour.
-    let mut scrubbed: Vec<String> = Vec::with_capacity(out.len());
-    let mut mask_next = false;
-    for token in out {
-        if mask_next {
-            scrubbed.push("<redacted>".to_string());
-            mask_next = false;
-            continue;
-        }
-        if token == "\u{1}bearer" {
-            scrubbed.push("bearer".to_string());
-            mask_next = true;
-            continue;
-        }
-        scrubbed.push(token);
-    }
     let _ = tool;
-    clean(&scrubbed.join(" "), SUMMARY_MAX_CHARS)
+    clean(&out.join(" "), SUMMARY_MAX_CHARS)
 }
 
 fn valid_kind(kind: &str) -> bool {
@@ -291,7 +302,12 @@ pub(crate) fn read(agent_dir: &Path, limit: usize, since: Option<u64>) -> (Vec<E
             continue;
         }
         match serde_json::from_str::<Event>(line) {
-            Ok(event) if valid_kind(&event.kind) => events.push(event),
+            Ok(mut event) if valid_kind(&event.kind) => {
+                // Re-redact on read: entries written before a
+                // scrub rule existed get the current rules too.
+                event.summary = scrub_summary(event.tool.as_deref(), &event.summary);
+                events.push(event);
+            }
             _ => degraded = true,
         }
     }
@@ -599,10 +615,27 @@ mod tests {
         for leaked in ["SecretWindowTitle", "abc123", "ctrl", "private"] {
             assert!(!text.contains(leaked), "leaked {leaked}: {text}");
         }
-        assert!(text.contains("id=e123"), "{text}");
+        assert!(!text.contains("e123"), "element id redacted: {text}");
         assert!(text.contains("keys=3"), "{text}");
         assert!(text.contains("cmd=git"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_scrub_drops_multiword_value_tails() {
+        let scrubbed = scrub_summary(
+            Some("list_processes"),
+            "filter=SECRET FILTER WORDS here count=3",
+        );
+        assert!(!scrubbed.contains("SECRET"), "{scrubbed}");
+        assert!(!scrubbed.contains("WORDS"), "{scrubbed}");
+        assert!(scrubbed.contains("count=3"), "{scrubbed}");
+        let scrubbed = scrub_summary(
+            Some("click_element"),
+            "element=Bank Account Balance id=SECRETID",
+        );
+        assert!(!scrubbed.contains("Bank"), "{scrubbed}");
+        assert!(!scrubbed.contains("SECRETID"), "{scrubbed}");
     }
 
     #[test]

@@ -135,10 +135,9 @@ do, mode choice (Observe trial or Approve), allowlist folders,
 the Tailscale connection checklist with live step status, the
 pairing key step, and a final check. The wizard only writes
 the normal dashboard settings, so every choice can be changed
-later in the dashboard, and closing it keeps the defaults
-(Approve, your profile as the allowlist). Existing installs
-keep their config, key and mode across the update and are not
-forced through the wizard.
+later in the dashboard. Existing installs keep their config,
+key and mode across the update; the wizard panel can be hidden
+with Hide setup and brought back with Show setup wizard.
 
 The way out is one command, any time: see Uninstall below.
 
@@ -146,7 +145,7 @@ The way out is one command, any time: see Uninstall below.
 
 The dashboard Timeline shows what the agent did, newest first:
 tool calls with their outcome, mode changes, approval
-decisions and update events, filterable by tool. It is a
+decisions and checkpoints, filterable by kind. It is a
 replay of the local journal, so after a session you can check
 exactly what ran, what was approved and what was denied,
 without reading raw logs.
@@ -164,9 +163,9 @@ Privacy terms, plainly:
   character count only, no file contents, no pairing key.
 - Thumbnails are opt-in and off by default. Only if you turn
   them on in the dashboard does the timeline store a small
-  screen thumbnail with GUI and screenshot events, locally.
-  Turning the toggle off stops new thumbnails, and stored
-  ones can be deleted from the dashboard.
+  before/after screen thumbnails with GUI actions, locally.
+  Turning the toggle off stops new thumbnails; stored ones
+  age out under the retention cap below.
 - Retention is capped. The journal keeps at most 2000 events
   and 8 MB, oldest dropped first. Thumbnails, when enabled,
   keep at most 100 files and 16 MB.
@@ -328,7 +327,7 @@ Prototype v0.13.0 (setup wizard and timeline replay; the installer pin above nam
 - first-run setup wizard and timeline replay (v0.13.0): guided
   first run with an Observe-first trial option, and a local,
   redacted, capped journal of tool calls, approvals, mode
-  changes and update events in the dashboard, with screen
+  changes and checkpoints in the dashboard, with screen
   thumbnails opt-in and off by default (sections above);
 - live Terminal in the dashboard: every `run_command` streams its
   stdout and stderr there as it runs, with prompt line, status pill
