@@ -158,18 +158,31 @@ poll or answer another agent's queue and the client token
 cannot impersonate an agent. The legacy single RELAY_TOKEN
 still works during migration and is used only for a side with
 no split token configured; remove it once both sides are set.
-Only `/v1/*` and `/mcp` paths are queued, dashboard paths are
+Only `/v1/*`, `/mcp` and `/sealed` paths are queued, dashboard paths are
 rejected at the relay and again in the agent by transport
 origin, and forwarded headers are allowlisted (Authorization,
 Content-Type, Accept, MCP metadata) so Host, Origin, Cookie
 and forwarding headers cannot be spoofed through the relay.
 The pairing key still travels end to end in Authorization and
 is checked by the agent, so the relay alone cannot call tools.
-The relay does see request metadata (timing, sizes, agent id,
-paths) and, because TLS terminates at the owner's reverse
-proxy, the traffic itself including the pairing key in
-transit. Run it only on a server you control, behind TLS.
-Blind end-to-end encryption is future work and is not claimed.
+On the plaintext path the relay does see request metadata
+(timing, sizes, agent id, paths) and, because TLS terminates
+at the owner's reverse proxy, the traffic itself including
+the pairing key in transit. Run it only on a server you
+control, behind TLS.
+Sealed envelopes (v0.16.0): a client using the muse-relay
+proxy seals each request to the agent public key pinned from
+the dashboard (X25519 + HKDF-SHA256 + AES-256-GCM, HPKE base
+mode shape, custom wire format, not RFC 9180). The relay then
+queues ciphertext only and sees metadata (timing, sizes,
+agent id, the sealed marker). Sealed-only mode in the
+dashboard refuses plaintext relay jobs. Limits, plainly: the
+static agent key gives no forward secrecy, so recorded
+ciphertext plus a later private-key compromise decrypts past
+requests including the pairing key inside; rotate both keys
+on suspected compromise. Generic clients that cannot run the
+proxy, including the Muse cloud connector, remain on the
+plaintext path and get no blind claim.
 The dashboard relay token field holds the per-agent token and
 is write-only: the saved value is never rendered back or
 logged. The client token never lives in the agent config.

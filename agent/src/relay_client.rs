@@ -88,7 +88,7 @@ fn poll_once(
     let token = token.to_string();
     let id = id.to_string();
     std::thread::spawn(move || {
-        let resp = handle_with_origin(&state, &request, TransportOrigin::Relay);
+        let resp = dispatch_relay_job(&state, &request, &id);
         let payload = serde_json::json!({
             "status": resp.status,
             "headers": resp.headers,
@@ -145,5 +145,141 @@ mod tests {
         assert!(!super::relay_url_allowed("http://127.0.0.1@evil.example"));
         assert!(!super::relay_url_allowed("http://localhost.evil.example"));
         assert!(!super::relay_url_allowed("https://user@relay.example.com"));
+    }
+}
+
+/// One relay job: sealed envelope, sealed-only refusal, or the
+/// plaintext path. Sealed inner requests dispatch with the same
+/// Relay origin and header sanitization, so the dashboard stays
+/// unreachable and spoofed Host/Origin inside the envelope is
+/// stripped exactly as on the plaintext path.
+fn dispatch_relay_job(
+    state: &std::sync::Arc<Mutex<State>>,
+    request: &HttpRequest,
+    agent_id: &str,
+) -> HttpResponse {
+    let sealed_only = state.lock().unwrap().config.relay_sealed_only;
+    if request.url != "/sealed" {
+        if sealed_only {
+            return HttpResponse::json(
+                403,
+                serde_json::json!({"error": "sealed_only", "message": "this agent accepts sealed relay envelopes only"}),
+            );
+        }
+        return handle_with_origin(state, request, TransportOrigin::Relay);
+    }
+    if request.body.len() > sealed::MAX_SEALED_BYTES {
+        return HttpResponse::json(413, serde_json::json!({"error": "sealed_too_large"}));
+    }
+    let envelope: sealed::Envelope = match serde_json::from_str(&request.body) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            return HttpResponse::json(400, serde_json::json!({"error": "bad_sealed_envelope"}))
+        }
+    };
+    let private = {
+        let state = state.lock().unwrap();
+        decode_sealed_private(&state.config.relay_sealed_private)
+    };
+    let Some(private) = private else {
+        return HttpResponse::json(
+            400,
+            serde_json::json!({"error": "sealed_not_configured", "message": "generate a sealed key in the dashboard relay panel"}),
+        );
+    };
+    let (inner, opened) = match sealed::open_request(&private, agent_id, &envelope) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return HttpResponse::json(
+                400,
+                serde_json::json!({"error": "sealed_open_failed", "message": message}),
+            )
+        }
+    };
+    if inner.body.len() > 1024 * 1024 {
+        return HttpResponse::json(413, serde_json::json!({"error": "sealed_inner_too_large"}));
+    }
+    let inner_request = HttpRequest {
+        method: inner.method.clone(),
+        url: inner.path.clone(),
+        headers: sanitize_forwarded_headers(&inner.headers),
+        body: inner.body.clone(),
+    };
+    // Authenticate before touching the replay cache: anyone with
+    // the public key can seal, and inserting unauthenticated
+    // nonces would let a relay operator fill the cache and block
+    // legitimate sealed calls. Unauthenticated envelopes still
+    // dispatch and get their sealed 401, they just do not burn
+    // replay slots. Timestamp window is checked for everyone.
+    let authenticated = {
+        let mut state = state.lock().unwrap();
+        crate::check_auth(&mut state, &inner_request).is_ok()
+    };
+    if authenticated {
+        let mut state = state.lock().unwrap();
+        if let Err(message) =
+            state
+                .sealed_replay
+                .check_and_insert(&inner.nonce, inner.ts, now_unix())
+        {
+            return HttpResponse::json(
+                409,
+                serde_json::json!({"error": "sealed_replay", "message": message}),
+            );
+        }
+        save_replay_cache(&state);
+    } else if inner.ts > now_unix() + 120 || now_unix().saturating_sub(inner.ts) > 600 {
+        return HttpResponse::json(
+            409,
+            serde_json::json!({"error": "sealed_replay", "message": "sealed request outside timestamp window"}),
+        );
+    }
+    let resp = handle_with_origin(state, &inner_request, TransportOrigin::Relay);
+    let inner_response = sealed::InnerResponse {
+        status: resp.status,
+        headers: resp.headers.clone(),
+        body: resp.body.clone(),
+    };
+    match opened.seal_response(agent_id, &inner_response) {
+        Ok(sealed_response) => HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_string(&sealed_response).unwrap_or_default(),
+        },
+        Err(message) => HttpResponse::json(
+            500,
+            serde_json::json!({"error": "sealed_response_failed", "message": message}),
+        ),
+    }
+}
+
+pub(crate) fn decode_sealed_private(text: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()?;
+    bytes.try_into().ok()
+}
+
+pub(crate) fn encode_sealed_private(private: &[u8; 32]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(private)
+}
+
+fn replay_cache_path(agent_dir: &std::path::Path) -> std::path::PathBuf {
+    agent_dir.join("sealed-replay.json")
+}
+
+pub(crate) fn load_replay_cache(agent_dir: &std::path::Path) -> sealed::ReplayCache {
+    std::fs::read_to_string(replay_cache_path(agent_dir))
+        .map(|text| sealed::ReplayCache::from_json(&text))
+        .unwrap_or_default()
+}
+
+fn save_replay_cache(state: &State) {
+    let path = replay_cache_path(&state.agent_dir);
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, state.sealed_replay.to_json()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }

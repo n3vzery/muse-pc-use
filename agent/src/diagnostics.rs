@@ -63,6 +63,11 @@ fn extension(path: &Path) -> String {
 /// (Store python) are excluded.
 fn resolve_on_path(name: &str, edited_parent: &Path) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    // Canonical edited tree root for the planted-checker test:
+    // comparing a canonical candidate against a raw parent let
+    // symlinks, junctions and 8.3 names slip a planted checker
+    // inside the edited tree past the check.
+    let edited_canon = std::fs::canonicalize(edited_parent).ok();
     let names: Vec<String> = if cfg!(windows) {
         vec![
             format!("{name}.exe"),
@@ -89,7 +94,14 @@ fn resolve_on_path(name: &str, edited_parent: &Path) -> Option<PathBuf> {
                 continue;
             }
             // A checker inside the edited tree could be planted.
-            if canon.starts_with(edited_parent) {
+            // Test both the raw candidate (a .cmd shim in the
+            // tree can point anywhere) and the canonical target.
+            if candidate.starts_with(edited_parent)
+                || edited_canon
+                    .as_ref()
+                    .map(|root| canon.starts_with(root) || candidate.starts_with(root))
+                    .unwrap_or(false)
+            {
                 continue;
             }
             return Some(canon);
@@ -328,22 +340,28 @@ fn run_checker(
     };
     let mut stdout_pipe = child.take_stdout();
     let mut stderr_pipe = child.take_stderr();
-    let stdout_thread = std::thread::spawn(move || {
+    // Pipe readers report over channels so the join has a
+    // deadline: a checker that spawns a grandchild inheriting
+    // the pipes keeps them open after the checker itself is
+    // killed, and a plain join would hang past the timeout.
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stdout_pipe.as_mut() {
             let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
             // Drain the rest so gofmt/rustfmt cannot deadlock.
             let _ = std::io::copy(pipe, &mut std::io::sink());
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let _ = stdout_tx.send(String::from_utf8_lossy(&buf).to_string());
     });
-    let stderr_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = stderr_pipe.as_mut() {
             let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
             let _ = std::io::copy(pipe, &mut std::io::sink());
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let _ = stderr_tx.send(String::from_utf8_lossy(&buf).to_string());
     });
     let deadline = Instant::now() + budget;
     let status = loop {
@@ -360,8 +378,22 @@ fn run_checker(
             Err(_) => break None,
         }
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    // Bounded wait for pipe EOF; on expiry the reader threads
+    // are detached (they die with the process or when the
+    // grandchild finally closes the pipe) and the call reports
+    // timeout instead of hanging.
+    let pipe_deadline = deadline.max(Instant::now() + Duration::from_millis(250));
+    let stdout = stdout_rx
+        .recv_timeout(pipe_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(pipe_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let status = if status.is_some() && started.elapsed() > budget + Duration::from_millis(500) {
+        None
+    } else {
+        status
+    };
     match status {
         None => base("timeout", None, vec![]),
         Some(status) if status.success() => base("ok", status.code(), vec![]),

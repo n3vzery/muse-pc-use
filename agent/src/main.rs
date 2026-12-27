@@ -23,6 +23,7 @@ mod plan;
 mod relay_client;
 mod resources;
 mod sandbox;
+mod sealed;
 mod server;
 mod stdio_bridge;
 mod term;
@@ -138,6 +139,8 @@ pub(crate) struct State {
     /// Approved plans (plan approval), memory only, revoked on
     /// kill switch and Observe like session approvals.
     pub(crate) plans: plan::PlanBook,
+    /// Blind relay replay guard, memory only.
+    pub(crate) sealed_replay: sealed::ReplayCache,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -431,6 +434,13 @@ impl HttpResponse {
             body: String::new(),
         }
     }
+    pub(crate) fn json(status: u16, value: serde_json::Value) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: value.to_string(),
+        }
+    }
     pub(crate) fn html(body: String) -> Self {
         Self {
             status: 200,
@@ -623,6 +633,7 @@ fn main() {
         update_status: "not checked yet".to_string(),
         started_at: Instant::now(),
         plans: plan::PlanBook::default(),
+        sealed_replay: relay_client::load_replay_cache(&dir),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -781,6 +792,8 @@ mod tests {
             relay_url: String::new(),
             relay_token: String::new(),
             relay_id: String::new(),
+            relay_sealed_private: String::new(),
+            relay_sealed_only: false,
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),
@@ -902,6 +915,7 @@ mod tests {
             update_status: "not checked yet".to_string(),
             started_at: Instant::now(),
             plans: plan::PlanBook::default(),
+            sealed_replay: sealed::ReplayCache::default(),
         }
     }
 

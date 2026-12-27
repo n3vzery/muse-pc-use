@@ -151,6 +151,24 @@ pub(crate) fn validate_new_key(
     Ok((name, scopes))
 }
 
+/// Mint a client key id that collides with nothing: not an
+/// existing client key and not the reserved master id. A
+/// collision would make revoke, session approvals and plan
+/// ownership hit both keys at once. Regenerates on collision;
+/// the generator is injected so the loop is testable.
+pub(crate) fn unique_client_id(
+    existing: &[ClientKey],
+    mut generate: impl FnMut() -> Result<String, String>,
+) -> Result<String, String> {
+    for _ in 0..16 {
+        let id = generate()?;
+        if id != "master" && !existing.iter().any(|k| k.id == id) {
+            return Ok(id);
+        }
+    }
+    Err("could not mint a unique client key id".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +223,25 @@ mod tests {
         assert!(files.allows("plan_submit", &ok));
         assert!(!files.allows("plan_submit", &bad));
         assert!(!files.allows("plan_submit", &serde_json::json!({"steps":[]})));
+    }
+
+    #[test]
+    fn client_id_regenerates_on_collision() {
+        let existing = vec![ClientKey {
+            id: "taken".into(),
+            name: "a".into(),
+            key_hash: "x".into(),
+            scopes: vec!["read".into()],
+            created_unix: 0,
+        }];
+        let mut calls = 0;
+        let id = unique_client_id(&existing, || {
+            calls += 1;
+            Ok(if calls < 3 { "taken" } else { "fresh" }.to_string())
+        })
+        .unwrap();
+        assert_eq!(id, "fresh");
+        assert!(unique_client_id(&existing, || Ok("master".to_string())).is_err());
     }
 
     #[test]

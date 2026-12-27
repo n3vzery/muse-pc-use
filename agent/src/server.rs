@@ -1734,37 +1734,6 @@ pub(crate) fn execute_tool_cancellable(
             return Err(fail(403, "blocked_by_hook", reason));
         }
     }
-    if tool == "screenshot" {
-        touch_watch(state_mutex);
-        // Answer from the frame buffer when it is fresh.
-        let fresh_frame = {
-            let state = state_mutex.lock().unwrap();
-            state.frame_buffer.as_ref().and_then(|frame| {
-                if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                    Some((frame.raw.clone(), frame.cursor))
-                } else {
-                    None
-                }
-            })
-        };
-        let fresh = fresh_frame.and_then(|(raw, cursor)| {
-            #[cfg(windows)]
-            let value = screenshot_value(&raw, cursor, body).ok().map(|mut v| {
-                v["from_buffer"] = serde_json::json!(true);
-                v
-            });
-            #[cfg(not(windows))]
-            let value: Option<serde_json::Value> = None;
-            value
-        });
-        if let Some(value) = fresh {
-            let mut state = state_mutex.lock().unwrap();
-            state.log(tool, &summary, "ok buffer");
-            tl(&state, "tool", Some(tool), &summary, "ok buffer");
-            drop(state);
-            return Ok(value);
-        }
-    }
     if is_gui_tool(tool) {
         touch_watch(state_mutex);
     }
@@ -1830,6 +1799,41 @@ pub(crate) fn execute_tool_cancellable(
                     "the covering plan was revoked, expired or exhausted".to_string(),
                 ));
             }
+        }
+    }
+    if tool == "screenshot" {
+        touch_watch(state_mutex);
+        // Answer from the frame buffer when it is fresh. This
+        // runs after the recheck above: the buffer fast path
+        // used to return before it, so a key revoked (or a
+        // deny rule added) during the approval wait still got
+        // a screenshot.
+        let fresh_frame = {
+            let state = state_mutex.lock().unwrap();
+            state.frame_buffer.as_ref().and_then(|frame| {
+                if frame.captured_at.elapsed() < Duration::from_millis(500) {
+                    Some((frame.raw.clone(), frame.cursor))
+                } else {
+                    None
+                }
+            })
+        };
+        let fresh = fresh_frame.and_then(|(raw, cursor)| {
+            #[cfg(windows)]
+            let value = screenshot_value(&raw, cursor, body).ok().map(|mut v| {
+                v["from_buffer"] = serde_json::json!(true);
+                v
+            });
+            #[cfg(not(windows))]
+            let value: Option<serde_json::Value> = None;
+            value
+        });
+        if let Some(value) = fresh {
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, "ok buffer");
+            tl(&state, "tool", Some(tool), &summary, "ok buffer");
+            drop(state);
+            return Ok(value);
         }
     }
     // Timeline hooks around the actual run: checkpoint ids
@@ -2733,6 +2737,54 @@ pub(crate) fn handle_with_origin(
                 let _ = save_config(&path, &config);
                 state.log("dashboard", "relay settings saved", "ok");
             }
+            "/dashboard/relay-sealed-generate" => match sealed::generate_private() {
+                Ok(private) => {
+                    let mut config = state.config.clone();
+                    config.relay_sealed_private = relay_client::encode_sealed_private(&private);
+                    match save_config(&state.config_path.clone(), &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.log("dashboard", "sealed relay key generated", "ok");
+                        }
+                        Err(e) => {
+                            state.key_notice = Some(format!("Could not save config: {e}"));
+                        }
+                    }
+                }
+                Err(message) => {
+                    state.key_notice = Some(message);
+                }
+            },
+            "/dashboard/relay-sealed-only" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                if enabled
+                    && relay_client::decode_sealed_private(&state.config.relay_sealed_private)
+                        .is_none()
+                {
+                    state.key_notice =
+                        Some("Generate a sealed key before enabling sealed only.".into());
+                } else {
+                    let mut config = state.config.clone();
+                    config.relay_sealed_only = enabled;
+                    match save_config(&state.config_path.clone(), &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.log(
+                                "dashboard",
+                                if enabled {
+                                    "relay sealed-only on"
+                                } else {
+                                    "relay sealed-only off"
+                                },
+                                "ok",
+                            );
+                        }
+                        Err(e) => {
+                            state.key_notice = Some(format!("Could not save config: {e}"));
+                        }
+                    }
+                }
+            }
             "/dashboard/terminal-clear" => {
                 // Display clear only: the live session keeps running.
                 state.term_session.clear_display();
@@ -2824,7 +2876,10 @@ pub(crate) fn handle_with_origin(
                     .map(|(_, v)| v.to_string())
                     .collect();
                 match keys::validate_new_key(&state.config.client_keys, &name, &scopes) {
-                    Ok((name, scopes)) => match (random_hex(8), random_hex(32)) {
+                    Ok((name, scopes)) => match (
+                        keys::unique_client_id(&state.config.client_keys, || random_hex(16)),
+                        random_hex(32),
+                    ) {
                         (Ok(id), Ok(secret)) => {
                             let key = format!("mpcu1_{id}_{secret}");
                             let mut config = state.config.clone();
@@ -3368,6 +3423,8 @@ mod tests {
             relay_url: String::new(),
             relay_token: String::new(),
             relay_id: String::new(),
+            relay_sealed_private: String::new(),
+            relay_sealed_only: false,
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),
@@ -3409,6 +3466,7 @@ mod tests {
             update_status: "not checked yet".to_string(),
             started_at: Instant::now(),
             plans: plan::PlanBook::default(),
+            sealed_replay: sealed::ReplayCache::default(),
         }))
     }
 

@@ -1142,8 +1142,7 @@ mod tests {
         record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 100).unwrap();
         record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Downloaded, 110).unwrap();
         // Download/verify failure, then retry the same pair.
-        let journal =
-            record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 200).unwrap();
+        let journal = record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Started, 200).unwrap();
         assert_eq!(journal.stage, UpdateStage::Started);
         assert_eq!(journal.started_at, 200);
         record_stage(&dir, "0.12.0", "0.13.0", UpdateStage::Downloaded, 210).unwrap();

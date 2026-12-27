@@ -73,6 +73,16 @@ pub(crate) struct Config {
     pub(crate) relay_token: String,
     #[serde(default)]
     pub(crate) relay_id: String,
+    /// Blind relay sealed-envelope private key, base64 32 bytes,
+    /// generated only from the dashboard. Same sensitivity class
+    /// as relay_token; never rendered back, only the public key
+    /// and fingerprint are shown for pinning in the client proxy.
+    #[serde(default)]
+    pub(crate) relay_sealed_private: String,
+    /// When on, plaintext relay jobs are refused: only sealed
+    /// envelopes dispatch. Dashboard only, needs a sealed key.
+    #[serde(default)]
+    pub(crate) relay_sealed_only: bool,
     /// Shell sandbox level for Approve/Auto/Observe: empty or
     /// "level1" (default, job containment + clean env), "level2"
     /// (write-restricted token, opt-in), "off" only by dashboard.
@@ -135,7 +145,7 @@ pub(crate) fn default_payload_alg() -> String {
     "aes-256-gcm".to_string()
 }
 pub(crate) fn default_kex_alg() -> String {
-    "x25519mlkem768".to_string()
+    "x25519-hkdf-sha256 sealed-v1 (mlkem deferred)".to_string()
 }
 
 pub(crate) fn default_mode() -> String {
@@ -323,6 +333,8 @@ pub(crate) fn load_or_create_config(
         relay_url: String::new(),
         relay_token: String::new(),
         relay_id: String::new(),
+        relay_sealed_private: String::new(),
+        relay_sealed_only: false,
         sandbox_level: String::new(),
         hooks: hooks::HooksConfig::default(),
         client_keys: Vec::new(),
@@ -386,6 +398,8 @@ mod tests {
             relay_url: String::new(),
             relay_token: String::new(),
             relay_id: String::new(),
+            relay_sealed_private: String::new(),
+            relay_sealed_only: false,
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),

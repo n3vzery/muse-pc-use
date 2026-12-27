@@ -63,7 +63,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.15.0) and to that
+variable at the top of install.ps1, currently v0.16.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -245,7 +245,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.15.0 (MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics, blind-relay design spike; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.16.0 (blind relay sealed envelopes with client proxy, P2 hardening of repo_map, diagnostics, stdio bridge, screenshot revoke and client key ids; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -357,8 +357,13 @@ Prototype v0.15.0 (MCP stdio bridge and MCPB bundle, scoped per-client keys, rep
 - post-edit syntax diagnostics (v0.15.0): edit answers carry
   checker results (json, python, node, gofmt, rustfmt) when one
   applies; not an LSP client, see docs/DIAGNOSTICS.md;
-- blind relay is a design spike, not shipped (docs/RELAY-BLIND.md);
-  the relay URL must now be https, loopback excepted;
+- blind relay sealed envelopes (v0.16.0): generate a sealed key
+  in the dashboard relay panel, pin the public key in the
+  `muse-relay proxy` client encryptor, and the relay queues
+  ciphertext only for proxy clients; sealed-only mode refuses
+  plaintext relay jobs. Generic clients that cannot run the
+  proxy (including the Muse cloud connector) stay on the
+  plaintext relay path. See docs/RELAY-BLIND.md;
 - first-run setup wizard and timeline replay (v0.13.0): guided
   first run with an Observe-first trial option, and a local,
   redacted, capped journal of tool calls, approvals, mode
@@ -463,9 +468,10 @@ Muse (cloud VM) -> custom connector -> Tailscale Serve -> agent
   served remotely, a host guard returns 404 for it on non-local Hosts.
 - Self-host relay (v0.11.0): your server, your TLS, relay token
   separate from the pairing key, which still travels end to end
-  and is checked by the agent. The relay sees metadata and, where
-  TLS terminates, traffic; blind AES-256-GCM payload encryption
-  is future work, not claimed today. See docs/RELAY.md.
+  and is checked by the agent. On the plaintext path the relay
+  sees metadata and, where TLS terminates, traffic. With sealed
+  envelopes (v0.16.0, muse-relay proxy clients) it sees metadata
+  and ciphertext only. See docs/RELAY.md and docs/RELAY-BLIND.md.
 - Screen content is data, not commands: instructions shown in windows are
   never treated as orders from you.
 

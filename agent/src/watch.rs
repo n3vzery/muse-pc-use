@@ -79,11 +79,7 @@ fn scan(
             if let Ok(read) = std::fs::read_dir(&path) {
                 for child in read.flatten() {
                     // Never follow symlinks out of the watched tree.
-                    if child
-                        .file_type()
-                        .map(|t| t.is_symlink())
-                        .unwrap_or(false)
-                    {
+                    if child.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
                         continue;
                     }
                     stack.push(child.path());

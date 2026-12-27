@@ -1016,11 +1016,12 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <div class=\"add-row\"><input name=\"relay_url\" placeholder=\"https://relay.example.com\" value=\"{}\" aria-label=\"Relay URL\"></div>\
          <div class=\"add-row\"><input name=\"relay_id\" placeholder=\"agent id, e.g. pc1\" value=\"{}\" aria-label=\"Relay agent id\"></div>\
          <div class=\"add-row\"><input type=\"password\" name=\"relay_token\" placeholder=\"{}\" aria-label=\"Relay token\" autocomplete=\"off\">\
-         <button type=\"submit\">Save relay</button></div></form></details>",
+         <button type=\"submit\">Save relay</button></div></form>{}</details>",
         if state.config.relay_url.is_empty() { "" } else { " Relay configured." },
         escape_html(&state.config.relay_url),
         escape_html(&state.config.relay_id),
         if state.config.relay_token.is_empty() { "relay token" } else { "token saved, blank keeps it" },
+        sealed_relay_html(state, &csrf),
     );
     let tunnel_html = {
         let url_part = match &state.tunnel_url {
@@ -1939,5 +1940,42 @@ mod dashboard_tests {
             approval_countdown_label(0),
             "auto-rejects now if not answered"
         );
+    }
+}
+
+/// Blind relay sealed key panel. Only the public key and its
+/// fingerprint render; the private key never leaves config.
+fn sealed_relay_html(state: &State, csrf: &str) -> String {
+    let private = relay_client::decode_sealed_private(&state.config.relay_sealed_private);
+    match private {
+        None => format!(
+            "<p class=\"muted\">Blind relay (sealed envelopes): the relay then sees \
+             ciphertext only, but only for clients using the muse-relay proxy. \
+             Generate a key here and pin the public key in the proxy.</p>\
+             <form method=\"post\" action=\"/dashboard/relay-sealed-generate\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button type=\"submit\">Generate sealed key</button></form>"
+        ),
+        Some(private) => {
+            let public = sealed::public_from_private(&private);
+            format!(
+                "<p class=\"muted\">Blind relay public key, pin it in the muse-relay proxy. \
+                 Fingerprint <code>{}</code>. Rotating is a hard cutover: update the proxy.</p>\
+                 <div class=\"code-row\"><code id=\"sealed-pubkey\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('sealed-pubkey',this)\">{} Copy public key</button></div>\
+                 <form method=\"post\" action=\"/dashboard/relay-sealed-only\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <label><input type=\"checkbox\" name=\"enabled\" value=\"1\"{}> \
+                 Sealed only: refuse plaintext relay jobs</label>\
+                 <button type=\"submit\">Save</button></form>\
+                 <form method=\"post\" action=\"/dashboard/relay-sealed-generate\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <button type=\"submit\">Rotate sealed key</button></form>",
+                sealed::fingerprint(&public),
+                escape_html(&sealed::format_public_key(&public)),
+                icon("copy"),
+                if state.config.relay_sealed_only { " checked" } else { "" },
+            )
+        }
     }
 }

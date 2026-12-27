@@ -516,12 +516,22 @@ Exit criterion: the API is documented and versioned.
 - [x] Blind relay design spike (docs/RELAY-BLIND.md), relay URL
       https enforced; blind itself waits for a client encryptor
 
+## v0.16.0 Blind relay sealed envelopes, P2 hardening
+
+- [x] Sealed envelope (X25519 + HKDF-SHA256 + AES-256-GCM)
+      agent decrypt, relay opaque queue, muse-relay proxy
+      client encryptor, sealed-only mode, replay cache
+- [x] P2: repo_map junction and bounded collect, diagnostics
+      pipe timeout and PATH canonical check, stdio bounded
+      line read, screenshot revoke recheck, client key id
+      collision regeneration
+
 ## Later ideas, not promised
 
-- Own relay, self-hosted: shipped v0.11.0 as muse-relay with
-  outbound long-poll from the agent (docs/RELAY.md). Blind pipe
-  AES-256-GCM payload encryption and hybrid X25519MLKEM768
-  pairing remain future work; no hosted relay is promised
+- Own relay, self-hosted: shipped v0.11.0; blind sealed
+  envelopes shipped v0.16.0 for proxy clients. Hybrid
+  X25519MLKEM768 pairing and forward secrecy remain future
+  work; no hosted relay is promised
 - Multiple PCs under one Muse
 - Linux and macOS agents
 - Optional WebRTC live view in the dashboard

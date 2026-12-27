@@ -58,6 +58,49 @@ fn resolve_port(args: &[String]) -> u16 {
 
 type Writer = Arc<Mutex<std::io::BufWriter<std::io::Stdout>>>;
 
+/// Read one newline-terminated line with the cap enforced
+/// during the read, not after: read_line allocated the whole
+/// line first, so a client could force an unbounded allocation
+/// with one giant line and only then hit MAX_LINE_BYTES.
+/// Oversized lines are drained to the newline (bounded memory)
+/// and reported once. None means EOF with nothing read.
+fn read_bounded_line<R: BufRead>(reader: &mut R, cap: usize) -> Option<Result<String, ()>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(_) => return None,
+        };
+        if chunk.is_empty() {
+            if buf.is_empty() && !overflow {
+                return None;
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|b| *b == b'\n');
+        let take = newline.map(|pos| pos + 1).unwrap_or(chunk.len());
+        if !overflow {
+            if buf.len() + take > cap {
+                overflow = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if overflow {
+        Some(Err(()))
+    } else {
+        Some(Ok(String::from_utf8_lossy(&buf).into_owned()))
+    }
+}
+
 fn write_line(writer: &Writer, line: &str) {
     let mut guard = writer.lock().unwrap();
     let _ = guard.write_all(line.as_bytes());
@@ -140,10 +183,13 @@ fn forward(agent: &ureq::Agent, port: u16, key: Option<&str>, line: &str, writer
         .unwrap_or("")
         .to_string();
     if content_type.contains("text/event-stream") {
-        let reader = BufReader::new(response.body_mut().as_reader());
+        let mut reader = BufReader::new(response.body_mut().as_reader());
         let mut saw_final = false;
-        for raw in reader.lines() {
-            let Ok(raw) = raw else { break };
+        loop {
+            let raw = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+                Some(Ok(raw)) => raw.trim_end().to_string(),
+                _ => break,
+            };
             let Some(data) = raw.strip_prefix("data:") else {
                 continue;
             };
@@ -238,20 +284,19 @@ pub(crate) fn run(args: &[String]) -> i32 {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return 0,
-            Ok(_) => {}
-        }
+        let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            None => return 0,
+            Some(Err(())) => {
+                write_line(
+                    &writer,
+                    &error_line(&serde_json::Value::Null, -32000, "message too large"),
+                );
+                continue;
+            }
+            Some(Ok(line)) => line,
+        };
         let line = line.trim().to_string();
         if line.is_empty() {
-            continue;
-        }
-        if line.len() > MAX_LINE_BYTES {
-            write_line(
-                &writer,
-                &error_line(&serde_json::Value::Null, -32000, "message too large"),
-            );
             continue;
         }
         let is_notification = serde_json::from_str::<serde_json::Value>(&line)
@@ -285,6 +330,23 @@ pub(crate) fn run(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounded_line_caps_during_read_and_drains() {
+        use std::io::Cursor;
+        let mut reader = Cursor::new(b"ok\n0123456789abcdef\nafter\n".to_vec());
+        assert_eq!(
+            super::read_bounded_line(&mut reader, 8).unwrap().unwrap(),
+            "ok\n"
+        );
+        assert!(super::read_bounded_line(&mut reader, 8).unwrap().is_err());
+        // The oversized line was drained, the next line is intact.
+        assert_eq!(
+            super::read_bounded_line(&mut reader, 8).unwrap().unwrap(),
+            "after\n"
+        );
+        assert!(super::read_bounded_line(&mut reader, 8).is_none());
+    }
+
     #[test]
     fn port_env_garbage_falls_back() {
         // resolve_port reads env; just assert it never panics and

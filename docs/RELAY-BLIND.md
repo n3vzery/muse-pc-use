@@ -1,11 +1,15 @@
-# Blind relay: design spike, not shipped
+# Blind relay: sealed envelopes, shipped v0.16.0 for proxy clients
 
-Status: design only. The shipped relay is **not blind**: it sees
-request metadata and, where TLS terminates on the relay, the
-traffic itself, including the pairing key in `Authorization`.
-That is stated in README, SECURITY.md and RELAY.md and stays true
-until everything below ships end to end with a live test through
-a relay that logs ciphertext only.
+Status: shipped as the sealed-envelope design below, scoped to
+clients that run the `muse-relay proxy` encryptor. For those
+clients the relay queues ciphertext only (metadata still
+visible). Generic clients that cannot run the proxy, including
+the Muse cloud connector, stay on the plaintext relay path,
+where the relay sees traffic at TLS termination; no blind claim
+applies there. Verified by relay integration tests asserting
+the queued job and the client-visible response contain no
+pairing key, path or tool name strings. A live run through a
+real deployed relay has not been done yet.
 
 ## Why TLS passthrough does not fit
 
@@ -46,21 +50,21 @@ Keep the queue, tokens and long-poll. Change what crosses it:
   Fixing that needs an interactive handshake through the queue.
   ML-KEM (the `x25519mlkem768` aspiration in config) is deferred.
 
-Dependencies when the time comes: `x25519-dalek`, `aes-gcm`,
-`hkdf` on the existing `sha2`, or the `hpke` crate. No rustls, no
-cert generation, no mux protocol.
+Shipped dependencies: `curve25519-dalek` (Montgomery ladder,
+clamped scalar), `aes-gcm`, `hkdf` on the existing `sha2`,
+`getrandom` for CSPRNG on every platform. The wire format is
+a custom protocol in HPKE base mode shape, not RFC 9180.
+No rustls, no cert generation, no mux protocol.
 
-## Decision gate
+## Decision gate, met in v0.16.0
 
-Blind ships only together with a client-side encryptor (a small
-local proxy on the client side, or connector support), because
-without it the agent decrypt path is dead code and generic
-clients keep sending plaintext. Agent-only decryption behind a
-flag is the worst outcome: untested crypto that looks like a
-feature. If a public hosted relay is ever offered, blind stops
-being optional and becomes the precondition.
+Blind shipped together with the client-side encryptor
+(`muse-relay proxy`), the agent decrypt path, opaque relay
+queueing and a sealed-only dashboard mode that refuses
+plaintext jobs, so the decrypt path is not dead code. If a
+public hosted relay is ever offered, blind stops being
+optional and becomes the precondition.
 
-Shipped in the meantime (v0.15.0): the relay URL must be https
+Also shipped earlier (v0.15.0): the relay URL must be https
 (loopback http allowed for local testing), validated in the
-dashboard and again in the relay client, so a plain-http relay
-can no longer send tokens and pairing keys in cleartext.
+dashboard and again in the relay client.

@@ -220,6 +220,44 @@ pub struct DirEntry {
     pub depth: usize,
 }
 
+/// Symlink or Windows reparse point (junction, mount point).
+/// DirEntry::file_type reports is_symlink for junctions on some
+/// Windows builds and plain dir on others, so check the reparse
+/// attribute explicitly: a junction must never be descended into,
+/// it can point at a denied tree or outside the allowlist.
+pub(crate) fn is_link_like(entry: &std::fs::DirEntry) -> bool {
+    if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if let Ok(meta) = entry.metadata() {
+            return meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        }
+    }
+    false
+}
+
+/// Collect at most `cap` children of a directory. The unbounded
+/// collect this replaces let one huge directory allocate without
+/// limit before any scan cap was consulted. Returns the children
+/// and whether more existed (truncation is reported, not silent).
+fn bounded_children(dir: &Path, cap: usize) -> Option<(Vec<std::fs::DirEntry>, bool)> {
+    let read = std::fs::read_dir(dir).ok()?;
+    let mut children = Vec::new();
+    let mut overflow = false;
+    for entry in read.flatten() {
+        if children.len() >= cap {
+            overflow = true;
+            break;
+        }
+        children.push(entry);
+    }
+    Some((children, overflow))
+}
+
 /// List with optional recursion depth (1 = flat, cap 5) and a name
 /// substring filter, so one call can map a small tree instead of
 /// many flat calls. Deny dirs are never descended into.
@@ -257,7 +295,7 @@ pub fn list_dir_opts(
             if is_dir
                 && level < depth
                 && !DENY_DIRS.contains(&name.to_lowercase().as_str())
-                && !entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+                && !is_link_like(&entry)
             {
                 stack.push((entry.path(), level + 1));
             }
@@ -822,7 +860,7 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
                     depth: 1,
                 });
             }
-            if is_dir {
+            if is_dir && !is_link_like(&entry) {
                 stack.push(entry.path());
             }
         }
@@ -1036,10 +1074,14 @@ pub fn glob_files(
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
     'walk: while let Some((dir, rel)) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let Some((mut children, overflow)) =
+            bounded_children(&dir, GLOB_SCAN_CAP.saturating_sub(scanned).max(1))
+        else {
             continue;
         };
-        let mut children: Vec<_> = read.flatten().collect();
+        if overflow {
+            truncated = true;
+        }
         children.sort_by_key(|e| e.file_name());
         for entry in children {
             if scanned >= GLOB_SCAN_CAP {
@@ -1050,7 +1092,7 @@ pub fn glob_files(
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if is_link_like(&entry) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -1263,7 +1305,7 @@ pub fn grep_files_opts(
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if is_link_like(&entry) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -1805,10 +1847,14 @@ pub fn repo_map(
     // by (dir, rel, depth) pushed in reverse sorted order.
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
     'walk: while let Some((dir, rel, depth)) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let Some((mut children, overflow)) =
+            bounded_children(&dir, 20_000usize.saturating_sub(scanned).max(1))
+        else {
             continue;
         };
-        let mut children: Vec<_> = read.flatten().collect();
+        if overflow {
+            truncated = true;
+        }
         children.sort_by(|a, b| {
             let ad = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let bd = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -1824,7 +1870,7 @@ pub fn repo_map(
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if is_link_like(&entry) {
                 skipped += 1;
                 continue;
             }
@@ -1840,6 +1886,14 @@ pub fn repo_map(
                     || SKIP_DIRS.contains(&lower.as_str())
                     || exclude.iter().any(|e| e.eq_ignore_ascii_case(&name))
                     || is_under(&entry.path(), agent_dir)
+                    || check_path(
+                        allowlist,
+                        agent_dir,
+                        &entry.path().to_string_lossy(),
+                        false,
+                        bypass,
+                    )
+                    .is_err()
                 {
                     skipped += 1;
                     continue;

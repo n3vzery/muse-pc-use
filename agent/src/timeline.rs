@@ -106,14 +106,43 @@ pub(crate) fn scrub_summary(tool: Option<&str>, summary: &str) -> String {
     // until a known-safe key=value field starts; unknown fields
     // stay dropped, privacy over completeness.
     const SAFE_KEYS: &[&str] = &[
-        "path", "cwd", "chars", "sha256", "count", "bytes", "offset", "limit", "depth",
-        "recursive", "format", "scale", "quality", "monitor", "pid", "mode", "result",
-        "exit", "ms", "wait_ms", "max_results", "case_sensitive", "regex", "append",
-        "encoding", "tool", "kind", "checkpoint_id", "watch_id", "job_id", "session",
+        "path",
+        "cwd",
+        "chars",
+        "sha256",
+        "count",
+        "bytes",
+        "offset",
+        "limit",
+        "depth",
+        "recursive",
+        "format",
+        "scale",
+        "quality",
+        "monitor",
+        "pid",
+        "mode",
+        "result",
+        "exit",
+        "ms",
+        "wait_ms",
+        "max_results",
+        "case_sensitive",
+        "regex",
+        "append",
+        "encoding",
+        "tool",
+        "kind",
+        "checkpoint_id",
+        "watch_id",
+        "job_id",
+        "session",
     ];
     let sensitive = |key_lc: &str| {
-        matches!(key_lc, "element" | "combo" | "filter" | "id" | "name" | "query" | "title")
-            || key_lc.contains("token")
+        matches!(
+            key_lc,
+            "element" | "combo" | "filter" | "id" | "name" | "query" | "title"
+        ) || key_lc.contains("token")
             || key_lc.contains("password")
             || key_lc.contains("passwd")
             || key_lc.contains("secret")
