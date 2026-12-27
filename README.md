@@ -63,7 +63,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.14.0) and to that
+variable at the top of install.ps1, currently v0.15.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -245,7 +245,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.14.0 (shell sandbox levels 1-2, apply_patch, hooks, plan approval; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.15.0 (MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics, blind-relay design spike; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -343,6 +343,22 @@ Prototype v0.14.0 (shell sandbox levels 1-2, apply_patch, hooks, plan approval; 
 - plan approval (v0.14.0): plan_submit lists steps, one dashboard
   card approves the whole plan within a budget and expiry; deny
   rules and destructive calls still override;
+- scoped client keys (v0.15.0): one key per client from the
+  dashboard Keys panel, scopes read, gui, files, shell, admin or
+  full as a ceiling under the modes; revoke per client, master
+  pairing key stays full access. Session approvals and plans are
+  bound to the client they were approved for;
+- MCP stdio bridge and MCPB (v0.15.0): `--mcp-stdio` forwards
+  newline JSON-RPC to the running agent on 127.0.0.1 for stdio-only
+  clients; the release ships a `.mcpb` bundle for Claude Desktop
+  with the key in OS-keychain user config. See docs/clients.md;
+- repo_map (v0.15.0): tree plus heuristic symbols per file in one
+  read call, hard deny per entry;
+- post-edit syntax diagnostics (v0.15.0): edit answers carry
+  checker results (json, python, node, gofmt, rustfmt) when one
+  applies; not an LSP client, see docs/DIAGNOSTICS.md;
+- blind relay is a design spike, not shipped (docs/RELAY-BLIND.md);
+  the relay URL must now be https, loopback excepted;
 - first-run setup wizard and timeline replay (v0.13.0): guided
   first run with an Observe-first trial option, and a local,
   redacted, capped journal of tool calls, approvals, mode

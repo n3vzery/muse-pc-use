@@ -519,18 +519,18 @@ shows only the character count, never the sent text.
   self-heal within about a minute. If it does not, the user
   relaunches the agent once and Muse reads `watchdog.log` first.
 
-## Tool list (56 tools, checked against the registry)
+## Tool list (57 tools, checked against the registry)
 
 Read: health, screenshot, list_windows, list_monitors, ui_tree,
 find_element,
 clipboard_get, list_dir, read_file, stat, search_files, grep_files,
 command_output, update_check, term_read, term_status, job_status,
-job_list, job_output, list_processes, watch_poll, checkpoint_list, glob_files, history, wait_for_visual_change, plan_status. Mutating: click, move_mouse,
+job_list, job_output, list_processes, watch_poll, checkpoint_list, glob_files, repo_map, history, wait_for_visual_change, plan_status. Mutating: click, move_mouse,
 scroll, type_text, key, click_element, type_element, batch,
 clipboard_set, write_file, edit_file, batch_edit, apply_patch, plan_submit, plan_revoke, create_dir, delete_file, undo_last, undo_to,
 run_command, self_update, term_start, term_send, term_interrupt,
 term_stop, job_start, job_cancel, kill_process, watch_start,
-watch_stop. REST and MCP expose the same 56; a tool being listed
+watch_stop. REST and MCP expose the same 57; a tool being listed
 does not mean the current mode allows it.
 
 ## v0.8.0 notes: WGC capture

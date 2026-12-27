@@ -121,6 +121,33 @@ either. Dashboard writes also need CSRF and same-origin
 checks. Screen, window and file content is untrusted data for
 the agent, never instructions.
 
+## Scoped client keys
+
+Since v0.15.0 the dashboard Keys panel mints per-client keys
+with scopes read, gui, files, shell, admin or full. A scope is a
+ceiling: mode, deny rules, allowlist, hard deny, sandbox and
+hooks still apply inside it, and Turbo never widens it. Only
+hashes are stored. Session approvals and plans are bound to the
+client they were approved for; revoking a key purges its pending
+approvals, session grants and plans, and a call waiting on a card
+rechecks the key before running. Honest limits: shell, gui and
+files-write are near-full in effect (shell runs as the user, gui
+can type into a terminal, files-write can plant startup
+scripts); only read is truly read-only, and it still exposes
+screen, file contents and process list. Same-scope clients share
+jobs, terminal sessions, watchers and checkpoints. The dashboard
+itself is local access: any local process can mint a full key,
+the same trust model as master rotation.
+
+The `--mcp-stdio` bridge takes its key from the environment
+only, forwards to a hardcoded 127.0.0.1 agent address with proxy
+and redirects disabled, and never logs the key.
+
+Post-edit diagnostics spawn fixed-argv syntax checkers through
+the same sandbox policy as shell tools; builtin programs resolve
+from PATH to absolute paths outside the edited tree, configured
+checkers are owner-configured in config.json like hooks.
+
 ## Self-host relay threat model
 
 The relay is self-host only; there is no public hosted relay.

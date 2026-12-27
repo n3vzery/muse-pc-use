@@ -231,6 +231,10 @@ pub(crate) struct Plan {
     /// (reject, revoke, last consume). Expiry has no action, so
     /// an expired plan keeps None here.
     pub(crate) finished_unix: Option<u64>,
+    /// Client key id that submitted the plan; only that client
+    /// (or master/admin) is covered by it.
+    pub(crate) owner_id: String,
+    pub(crate) owner_name: String,
 }
 
 impl Plan {
@@ -402,6 +406,16 @@ impl PlanBook {
     /// the plan id for the dashboard card. Nothing is covered
     /// until approve.
     pub(crate) fn submit(&mut self, request: PlanRequest, now_unix: u64) -> Result<u64, PlanError> {
+        self.submit_owned(request, now_unix, "master", "master")
+    }
+
+    pub(crate) fn submit_owned(
+        &mut self,
+        request: PlanRequest,
+        now_unix: u64,
+        owner_id: &str,
+        owner_name: &str,
+    ) -> Result<u64, PlanError> {
         let (title, steps, ttl_secs, budget) = validate_request(request)?;
         self.prune(now_unix);
         if self.pending(now_unix).len() >= PLAN_MAX_PENDING {
@@ -421,6 +435,8 @@ impl PlanBook {
             budget,
             used: 0,
             finished_unix: None,
+            owner_id: owner_id.to_string(),
+            owner_name: owner_name.to_string(),
         });
         Ok(id)
     }
@@ -458,6 +474,15 @@ impl PlanBook {
 
     /// Stop a pending or approved plan from covering anything
     /// further. Calls already covered are not undone.
+    pub(crate) fn revoke_client(&mut self, client_id: &str, now_unix: u64) {
+        for plan in self.plans.iter_mut() {
+            if plan.owner_id == client_id && !plan.effective_status(now_unix).is_terminal() {
+                plan.status = PlanStatus::Revoked;
+                plan.finished_unix = Some(now_unix);
+            }
+        }
+    }
+
     pub(crate) fn revoke(&mut self, id: u64, now_unix: u64) -> Result<(), PlanError> {
         let plan = self
             .plans
@@ -491,11 +516,21 @@ impl PlanBook {
     /// with uses left first, so a single-use step is spent before
     /// a reusable twin. Pure: safe inside approval_gate.
     pub(crate) fn peek(&self, tool: &str, subject: &str, now_unix: u64) -> Option<PlanMatch> {
+        self.peek_for(tool, subject, now_unix, "master")
+    }
+
+    pub(crate) fn peek_for(
+        &self,
+        tool: &str,
+        subject: &str,
+        now_unix: u64,
+        client_id: &str,
+    ) -> Option<PlanMatch> {
         if !plan_coverable_tool(tool) {
             return None;
         }
         for plan in &self.plans {
-            if !plan.is_active(now_unix) {
+            if !plan.is_active(now_unix) || plan.owner_id != client_id {
                 continue;
             }
             for (step_index, step) in plan.steps.iter().enumerate() {

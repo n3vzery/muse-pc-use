@@ -87,6 +87,7 @@ pub(crate) fn tool_is_read(tool: &str) -> Option<bool> {
         | "list_monitors"
         | "checkpoint_list"
         | "glob_files"
+        | "repo_map"
         | "history"
         | "wait_for_visual_change"
         | "plan_status" => Some(true),
@@ -935,6 +936,42 @@ pub(crate) fn run_file_tool(
                 .unwrap_or(files::GLOB_DEFAULT_RESULTS);
             checked(false).and_then(|p| {
                 files::glob_files(&p, pattern, max_results, allowlist, agent_dir, bypass)
+            })
+        }
+        "repo_map" => {
+            let max_depth = body.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let max_entries = body
+                .get("max_entries")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(400) as usize;
+            let symbols = body
+                .get("symbols")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let exclude: Vec<String> = body
+                .get("exclude")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|s| !s.contains(['/', '\\']))
+                        .take(32)
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            checked(false).and_then(|p| {
+                files::repo_map(
+                    &p,
+                    max_depth,
+                    max_entries,
+                    symbols,
+                    &exclude,
+                    allowlist,
+                    agent_dir,
+                    bypass,
+                )
             })
         }
         "undo_to" => {

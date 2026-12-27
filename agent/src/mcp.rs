@@ -189,8 +189,10 @@ pub fn tool_definitions() -> Vec<Value> {
         tool("edit_file", "Replace one exact string occurrence in a file, or every occurrence with replace_all=true; the Approve card shows a diff preview", schema(json!({
             "path": path(), "old": s("Exact string to replace, must occur once unless replace_all"), "new": s("Replacement"),
             "replace_all": b("Replace every occurrence, at least one must exist"),
+            "diagnostics": b("Default true; false skips post-edit syntax check"),
         }), &["path", "old", "new"]), false, false),
         tool("batch_edit", "Apply up to 50 exact-string edits across files as one approved batch with one diff preview. All edits validate against simulated contents first, each touched file is checkpointed and written once, and a write failure rolls written files back.", schema(json!({
+            "diagnostics": b("Default true; false skips post-edit syntax check"),
             "edits": {"type": "array", "description": "Edits in order; several may touch one file and chain", "items": {"type": "object", "properties": {
                 "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"},
                 "replace_all": {"type": "boolean"},
@@ -198,6 +200,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }), &["edits"]), false, false),
         tool("apply_patch", "Apply a multi-file patch in one approved call: *** Begin Patch, *** Add File:, *** Update File: with @@ hunks, *** Delete File:, *** End Patch. All-or-nothing, checkpointed, diff preview on the card, rollback on write failure.", schema(json!({
             "patch": s("Patch text in the Begin Patch DSL"),
+            "diagnostics": b("Default true; false skips post-edit syntax check"),
         }), &["patch"]), false, false),
         tool("plan_submit", "Submit a plan for one dashboard approval card covering the listed steps (tool, summary, pattern) within a budget and expiry. Deny rules and destructive calls still override. Returns a pending plan id.", schema(json!({
             "title": s("Plan title"), "steps": {"type": "array", "items": {"type": "object", "properties": {
@@ -225,6 +228,10 @@ pub fn tool_definitions() -> Vec<Value> {
             "path": path(), "pattern": s("Relative glob pattern, for example src/**/*.rs"),
             "max_results": i("Default 200, cap 500"),
         }), &["path", "pattern"]), true, false),
+        tool("repo_map", "Repository map in one call: deterministic tree with heuristic symbols per file (function, class, struct, line, signature). Build and VCS dirs skipped, hard deny respected per entry, denied names omitted.", schema(json!({
+            "path": path(), "max_depth": i("Default 8, cap 12"), "max_entries": i("Default 400, cap 2000"),
+            "symbols": b("Default true"), "exclude": {"type": "array", "items": {"type": "string"}, "description": "Extra directory names to skip"},
+        }), &["path"]), true, false),
         tool("grep_files", "Content search under a folder, literal by default, regex=true for regex, context_lines adds surrounding lines, hard deny respected per file", schema(json!({
             "path": path(), "pattern": s("Literal substring"),
             "max_results": i("Default 100, cap 500"),
@@ -572,7 +579,7 @@ mod tests {
         for def in &defs {
             assert_eq!(def["inputSchema"]["type"], "object");
         }
-        assert_eq!(defs.len(), 56, "tool count changed, update docs too");
+        assert_eq!(defs.len(), 57, "tool count changed, update docs too");
     }
 
     #[test]

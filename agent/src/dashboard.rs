@@ -586,6 +586,82 @@ pub(crate) fn timeline_panel_html(state: &State) -> String {
     )
 }
 
+/// Scoped client keys panel: list, create, revoke. The created
+/// key is shown once here; the list never contains key or hash.
+pub(crate) fn client_keys_html(state: &State, csrf: &str) -> String {
+    let notice = state
+        .key_notice
+        .as_ref()
+        .map(|n| format!("<p class=\"muted\">{}</p>", escape_html(n)))
+        .unwrap_or_default();
+    let shown = state
+        .shown_client_key
+        .as_ref()
+        .map(|(_, name, key)| {
+            format!(
+                "<div class=\"key-block\"><p>Client key for <strong>{}</strong>, shown once. \
+                 Paste it into that client's connector card or MCP config only.</p>\
+                 <div class=\"code-row\"><code id=\"client-key\">{}</code>\
+                 <button type=\"button\" onclick=\"copyText('client-key',this)\">Copy key</button></div>\
+                 <form method=\"post\" action=\"/dashboard/client-keys-dismiss\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <button type=\"submit\">I saved it</button></form></div>",
+                escape_html(name),
+                escape_html(key),
+            )
+        })
+        .unwrap_or_default();
+    let rows: String = if state.config.client_keys.is_empty() {
+        "<p class=\"muted\">No client keys yet. Prefer one scoped key per client; \
+         the master pairing key is full access.</p>"
+            .to_string()
+    } else {
+        state
+            .config
+            .client_keys
+            .iter()
+            .map(|key| {
+                let last = state
+                    .client_last_used
+                    .get(&key.id)
+                    .map(|_| "used this run")
+                    .unwrap_or("not used this run");
+                format!(
+                    "<div class=\"row\"><span><strong>{}</strong> <span class=\"muted\">{} · {} · {last}</span></span>\
+                     <form method=\"post\" action=\"/dashboard/client-keys-revoke\" \
+                     onsubmit=\"return confirm('Revoke this client key? It stops working now.')\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                     <button type=\"submit\" class=\"danger small\">Revoke</button></form></div>",
+                    escape_html(&key.name),
+                    escape_html(&key.scopes.join(", ")),
+                    escape_html(&key.id),
+                    escape_html(&key.id),
+                )
+            })
+            .collect()
+    };
+    let scope_boxes: String = keys::SCOPES
+        .iter()
+        .map(|scope| {
+            format!(
+                "<label><input type=\"checkbox\" name=\"scope\" value=\"{scope}\"> {scope}</label> "
+            )
+        })
+        .collect();
+    format!(
+        "{notice}{shown}{rows}\
+         <form method=\"post\" action=\"/dashboard/client-keys-create\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"row\"><input type=\"text\" name=\"name\" maxlength=\"64\" \
+         placeholder=\"Client name, for example claude-desktop\" required></div>\
+         <div class=\"row\">{scope_boxes}</div>\
+         <p class=\"muted\">Scopes are a ceiling, modes still apply. shell, gui, admin (self_update) and \
+         files-write are near-full in effect; read is the only truly read-only scope.</p>\
+         <button type=\"submit\" class=\"primary\">Create client key</button></form>"
+    )
+}
+
 pub(crate) fn dashboard_html(state: &mut State) -> String {
     let csrf = state.csrf_token.clone();
     let mode = state.effective_mode();
@@ -718,7 +794,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                 )
             };
             format!(
-                "<section class=\"panel approval\"><h2>{} Approval needed: {}</h2>\
+                "<section class=\"panel approval\"><h2>{} Approval needed: {} (client: {})</h2>\
                  <pre class=\"block approval-text\" id=\"approval-text-{}\">{}</pre>\
                  <p class=\"muted\">Session approval would cover: <code>{}</code>. \
                  <span class=\"approval-countdown\" data-approval-id=\"{}\" data-remaining-secs=\"{}\">{}</span></p>\
@@ -734,6 +810,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                  </form></div></section>",
                 icon("shield"),
                 escape_html(&p.tool),
+                escape_html(&p.client_name),
                 p.id,
                 escape_html(&p.summary),
                 escape_html(&p.pattern),
@@ -1019,6 +1096,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
             icon("power")
         )
     };
+    let client_keys_html = client_keys_html(state, &csrf);
     let rotate_html = format!(
         "<p class=\"muted\">Existing config: the current key cannot be \
          shown again, only its hash is on disk. If you lost it, rotate \
@@ -1110,7 +1188,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <div class=\"stack\">\
          <section class=\"panel\" id=\"conn-panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{relay_html}{tunnel_html}</section>\
-         <section class=\"panel\" id=\"pair-panel\"><h2>{} Pairing key</h2>{rotate_html}\
+         <section class=\"panel\" id=\"pair-panel\"><h2>{} Keys</h2>{rotate_html}\n         <h2 class=\"sub-h\">Client keys</h2>{client_keys_html}\
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}\
          <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section></div></div>\
          {terminal_html_section}{timeline_html}\

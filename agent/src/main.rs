@@ -11,10 +11,12 @@
 
 mod config;
 mod dashboard;
+mod diagnostics;
 mod files;
 mod gui;
 mod hooks;
 mod jobs;
+mod keys;
 mod mcp;
 mod patch;
 mod plan;
@@ -22,6 +24,7 @@ mod relay_client;
 mod resources;
 mod sandbox;
 mod server;
+mod stdio_bridge;
 mod term;
 mod timeline;
 mod tools;
@@ -93,7 +96,13 @@ pub(crate) struct State {
     pub(crate) frame_buffer: Option<Frame>,
     pub(crate) watch_until: Option<Instant>,
     pub(crate) watch_running: bool,
-    pub(crate) session_approvals: Vec<(String, String)>,
+    /// (client_id, tool, grant): a session grant covers only
+    /// the client it was approved for.
+    pub(crate) session_approvals: Vec<(String, String, String)>,
+    /// Client key shown once after dashboard creation.
+    pub(crate) shown_client_key: Option<(String, String, String)>,
+    pub(crate) key_notice: Option<String>,
+    pub(crate) client_last_used: std::collections::HashMap<String, u64>,
     pub(crate) next_approval_id: u64,
     /// Current quick tunnel URL, None while starting, off or restarting.
     pub(crate) tunnel_url: Option<String>,
@@ -318,6 +327,8 @@ struct PendingApproval {
     /// instead of counting from first sight.
     created_unix: u64,
     timeout_secs: u64,
+    client_id: String,
+    client_name: String,
 }
 
 impl State {
@@ -452,20 +463,46 @@ pub(crate) fn header_value<'a>(request: &'a HttpRequest, name: &str) -> Option<&
 
 /// Check the bearer key. Returns Err(status, body) on failure and applies
 /// rate limiting after repeated failures.
-pub(crate) fn check_auth(state: &mut State, request: &HttpRequest) -> Result<(), (u16, String)> {
+pub(crate) fn check_auth(
+    state: &mut State,
+    request: &HttpRequest,
+) -> Result<keys::AuthIdentity, (u16, String)> {
     let presented = header_value(request, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     let presented_hash = sha256_hex(presented);
-    // The correct key always passes, even during a lockout: the tunnel
-    // address is public, and a stranger spamming bad keys must not be
-    // able to lock the real Muse out.
-    if !presented.is_empty()
-        && constant_time_eq(presented_hash.as_bytes(), state.config.key_hash.as_bytes())
-    {
+    // Compare against master and every client key with no early
+    // exit. A correct key always passes, even during a lockout:
+    // the tunnel address is public, and a stranger spamming bad
+    // keys must not lock the real client out. Duplicate hashes
+    // are ambiguous and fail closed.
+    let mut matched: Option<keys::AuthIdentity> = None;
+    let mut ambiguous = false;
+    if presented.len() >= 32 {
+        if constant_time_eq(presented_hash.as_bytes(), state.config.key_hash.as_bytes()) {
+            matched = Some(keys::AuthIdentity::master(state.config.key_hash.clone()));
+        }
+        for client in &state.config.client_keys {
+            if constant_time_eq(presented_hash.as_bytes(), client.key_hash.as_bytes()) {
+                if matched.is_some() {
+                    ambiguous = true;
+                }
+                matched = Some(keys::AuthIdentity {
+                    id: client.id.clone(),
+                    name: client.name.clone(),
+                    scopes: keys::normalize_scopes(&client.scopes),
+                    key_hash: client.key_hash.clone(),
+                });
+            }
+        }
+    }
+    if let Some(identity) = matched.filter(|_| !ambiguous) {
         state.auth_failures = 0;
         state.auth_locked_until = None;
-        return Ok(());
+        state
+            .client_last_used
+            .insert(identity.id.clone(), server::now_unix());
+        return Ok(identity);
     }
     if let Some(until) = state.auth_locked_until {
         if Instant::now() < until {
@@ -493,6 +530,9 @@ fn main() {
     // Checked before config load so autostart can start the
     // watchdog first and let it bring the agent up.
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp-stdio") {
+        std::process::exit(stdio_bridge::run(&args));
+    }
     if args.iter().any(|a| a == "--version") {
         println!("{}", watchdog::version_line());
         return;
@@ -562,6 +602,9 @@ fn main() {
         watch_until: None,
         watch_running: false,
         session_approvals: Vec::new(),
+        shown_client_key: None,
+        key_notice: None,
+        client_last_used: std::collections::HashMap::new(),
         next_approval_id: 1,
         tunnel_url: None,
         tunnel_status: "starting".to_string(),
@@ -740,18 +783,20 @@ mod tests {
             relay_id: String::new(),
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
+            client_keys: Vec::new(),
+            diagnostics: diagnostics::DiagnosticsConfig::default(),
         }
     }
 
     #[test]
     fn cancel_registry_and_shell_pick() {
         let id = serde_json::json!(42);
-        let flag = register_cancel(&id);
+        let flag = register_cancel("master", &id);
         assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(request_cancel(&id));
+        assert!(request_cancel("master", &id));
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
-        unregister_cancel(&id);
-        assert!(!request_cancel(&id));
+        unregister_cancel("master", &id);
+        assert!(!request_cancel("master", &id));
         assert_eq!(files::pick_shell(true), "pwsh.exe");
         assert_eq!(files::pick_shell(false), "powershell.exe");
     }
@@ -839,6 +884,9 @@ mod tests {
             watch_until: None,
             watch_running: false,
             session_approvals: Vec::new(),
+            shown_client_key: None,
+            key_notice: None,
+            client_last_used: std::collections::HashMap::new(),
             next_approval_id: 1,
             tunnel_url: None,
             tunnel_status: "off".to_string(),

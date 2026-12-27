@@ -725,7 +725,7 @@ pub(crate) fn approval_gate(
     tool: &str,
     body: &serde_json::Value,
     rules: &[ApprovalRule],
-    session_approvals: &[(String, String)],
+    session_approvals: &[(String, String, String)],
     now_unix: u64,
 ) -> ApprovalGate {
     approval_gate_plans(
@@ -737,6 +737,7 @@ pub(crate) fn approval_gate(
         session_approvals,
         now_unix,
         None,
+        "master",
     )
 }
 
@@ -747,9 +748,10 @@ pub(crate) fn approval_gate_plans(
     tool: &str,
     body: &serde_json::Value,
     rules: &[ApprovalRule],
-    session_approvals: &[(String, String)],
+    session_approvals: &[(String, String, String)],
     now_unix: u64,
     plans: Option<&plan::PlanBook>,
+    client_id: &str,
 ) -> ApprovalGate {
     if deny_rule_blocks(tool, body, rules) {
         return ApprovalGate::HardDeny;
@@ -764,9 +766,9 @@ pub(crate) fn approval_gate_plans(
     let allowed = rules
         .iter()
         .any(|r| r.decision == "allow" && rule_matches(r, tool, &subject))
-        || session_approvals
-            .iter()
-            .any(|(t, grant)| t == tool && session_grant_matches(tool, body, grant, now_unix));
+        || session_approvals.iter().any(|(client, t, grant)| {
+            client == client_id && t == tool && session_grant_matches(tool, body, grant, now_unix)
+        });
     if allowed {
         return ApprovalGate::Allowed;
     }
@@ -779,7 +781,7 @@ pub(crate) fn approval_gate_plans(
         // Plan last: budget is spent only when a card would
         // otherwise show. Deny and destructive already returned.
         if let Some(plans) = plans {
-            if let Some(matched) = plans.peek(tool, &subject, now_unix) {
+            if let Some(matched) = plans.peek_for(tool, &subject, now_unix, client_id) {
                 let step_cwd = plans
                     .get(matched.plan_id)
                     .and_then(|plan| plan.steps.get(matched.step_index))
@@ -1069,7 +1071,7 @@ fn boot_id_value() -> String {
         "unknown".to_string()
     }
 }
-pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
+pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::Value {
     #[cfg(windows)]
     let pc = win::computer_name();
     #[cfg(not(windows))]
@@ -1098,7 +1100,11 @@ pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
             "version": watchdog_status.version,
         },
         "tunnel_enabled": state.config.tunnel_enabled,
-        "tunnel_url": state.tunnel_url,
+        "tunnel_url": if show_tunnel {
+            serde_json::json!(state.tunnel_url)
+        } else {
+            serde_json::Value::Null
+        },
         "resources": resources::snapshot(state.started_at.elapsed().as_secs()),
         "checkpoints": files::checkpoint_count(&state.agent_dir),
         "sandbox_level": if state.config.sandbox_level.is_empty() { "level1".to_string() } else { state.config.sandbox_level.clone() },
@@ -1245,14 +1251,16 @@ fn query_value(url: &str, name: &str) -> Option<String> {
 /// redacted summaries. Neither transport can widen access.
 pub(crate) fn execute_tool(
     state_mutex: &std::sync::Arc<Mutex<State>>,
+    identity: &keys::AuthIdentity,
     tool: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, ToolFailure> {
-    execute_tool_cancellable(state_mutex, tool, body, None)
+    execute_tool_cancellable(state_mutex, identity, tool, body, None)
 }
 
 pub(crate) fn execute_tool_cancellable(
     state_mutex: &std::sync::Arc<Mutex<State>>,
+    identity: &keys::AuthIdentity,
     tool: &str,
     body: &serde_json::Value,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1266,6 +1274,23 @@ pub(crate) fn execute_tool_cancellable(
     let Some(is_read) = tool_is_read(tool) else {
         return Err(fail(404, "unknown_tool", format!("unknown tool: {tool}")));
     };
+    if !identity.allows(tool, body) {
+        let mut state = state_mutex.lock().unwrap();
+        let summary = params_summary(tool, body);
+        state.log(
+            tool,
+            &summary,
+            &format!("scope denied client={}", identity.id),
+        );
+        return Err(fail(
+            403,
+            "scope_denied",
+            format!(
+                "key '{}' lacks the scope for {tool}; create a wider client key in the dashboard",
+                identity.name
+            ),
+        ));
+    }
     let summary = params_summary(tool, body);
     let (mode, gate) = {
         let mut state = state_mutex.lock().unwrap();
@@ -1280,7 +1305,7 @@ pub(crate) fn execute_tool_cancellable(
         let now = now_unix();
         state
             .session_approvals
-            .retain(|(_, grant)| !session_grant_expired(grant, now));
+            .retain(|(_, _, grant)| !session_grant_expired(grant, now));
         let gate = approval_gate_plans(
             &mode,
             is_read,
@@ -1290,6 +1315,7 @@ pub(crate) fn execute_tool_cancellable(
             &state.session_approvals,
             now,
             Some(&state.plans),
+            &identity.id,
         );
         // Plan budget is consumed late, just before run_tool,
         // after hooks and the mode/deny recheck.
@@ -1315,7 +1341,13 @@ pub(crate) fn execute_tool_cancellable(
             // REST /v1/health and on the MCP health resource.
             // No timeline event: health is polled, recording it
             // would evict real actions from the timeline cap.
-            return Ok(health_value(&mut state));
+            let show_tunnel =
+                identity.is_master() || identity.scopes.iter().any(|s| s == "admin" || s == "full");
+            let mut value = health_value(&mut state, show_tunnel);
+            value["client"] = serde_json::json!({
+                "id": identity.id, "name": identity.name, "scopes": identity.scopes,
+            });
+            return Ok(value);
         }
         if mode == "observe" && !is_read {
             state.log(tool, "-", "denied observe mode");
@@ -1335,7 +1367,10 @@ pub(crate) fn execute_tool_cancellable(
                 Ok(req) => req,
                 Err(e) => return Err(fail(400, "bad_request", format!("plan_submit: {e}"))),
             };
-            return match state.plans.submit(request, now) {
+            return match state
+                .plans
+                .submit_owned(request, now, &identity.id, &identity.name)
+            {
                 Ok(id) => {
                     state.log(tool, &summary, &format!("plan #{id} pending"));
                     tl(
@@ -1354,7 +1389,11 @@ pub(crate) fn execute_tool_cancellable(
         }
         if tool == "plan_status" {
             let now2 = now_unix();
-            let plans: Vec<serde_json::Value> = state.plans.plans().iter().map(|plan| {
+            let see_all =
+                identity.is_master() || identity.scopes.iter().any(|s| s == "admin" || s == "full");
+            let plans: Vec<serde_json::Value> = state.plans.plans().iter()
+                .filter(|plan| see_all || plan.owner_id == identity.id)
+                .map(|plan| {
                 serde_json::json!({
                     "id": plan.id, "title": plan.title,
                     "status": format!("{:?}", plan.effective_status(now2)).to_lowercase(),
@@ -1367,6 +1406,12 @@ pub(crate) fn execute_tool_cancellable(
         }
         if tool == "plan_revoke" {
             let id = body.get("plan_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let owned = state.plans.get(id).map(|p| p.owner_id.clone());
+            let see_all =
+                identity.is_master() || identity.scopes.iter().any(|s| s == "admin" || s == "full");
+            if !see_all && owned.as_deref() != Some(identity.id.as_str()) {
+                return Err(fail(404, "not_found", format!("plan {id} not found")));
+            }
             return match state.plans.revoke(id, now) {
                 Ok(()) => Ok(serde_json::json!({"ok": true, "plan_id": id, "status": "revoked"})),
                 Err(e) => Err(fail(400, "bad_request", format!("plan_revoke: {e:?}"))),
@@ -1523,6 +1568,8 @@ pub(crate) fn execute_tool_cancellable(
                 decision: None,
                 created_unix: now_unix(),
                 timeout_secs,
+                client_id: identity.id.clone(),
+                client_name: identity.name.clone(),
             });
             state.log(tool, &summary, "waiting approval");
             id
@@ -1646,6 +1693,7 @@ pub(crate) fn execute_tool_cancellable(
         mode_now,
         hooks_config,
         sandbox_level,
+        diagnostics_config,
     ) = {
         let mut state = state_mutex.lock().unwrap();
         (
@@ -1659,6 +1707,7 @@ pub(crate) fn execute_tool_cancellable(
             state.effective_mode(),
             state.config.hooks.clone(),
             state.config.sandbox_level.clone(),
+            state.config.diagnostics.clone(),
         )
     };
     let sandbox_policy = match sandbox_policy_for(&mode_now, &sandbox_level) {
@@ -1735,6 +1784,20 @@ pub(crate) fn execute_tool_cancellable(
                 "a deny approval rule blocks this call".to_string(),
             ));
         }
+        let key_still_valid = if identity.is_master() {
+            state.config.key_hash == identity.key_hash
+        } else {
+            state
+                .config
+                .client_keys
+                .iter()
+                .any(|k| k.id == identity.id && k.key_hash == identity.key_hash)
+        };
+        if !key_still_valid {
+            state.log(tool, &summary, "key revoked before run");
+            drop(state);
+            return Err(fail(403, "scope_denied", "key revoked".to_string()));
+        }
         if mode_recheck == "observe" && !is_read {
             state.log(tool, &summary, "denied observe mode before run");
             drop(state);
@@ -1791,7 +1854,7 @@ pub(crate) fn execute_tool_cancellable(
     } else {
         None
     };
-    let result = run_tool(
+    let mut result = run_tool(
         tool,
         body,
         &allowlist,
@@ -1804,6 +1867,78 @@ pub(crate) fn execute_tool_cancellable(
         port,
         &sandbox_policy,
     );
+    // Post-edit syntax diagnostics: data in the response only,
+    // never fails or rolls back the edit.
+    if matches!(tool, "edit_file" | "batch_edit" | "apply_patch")
+        && body
+            .get("diagnostics")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    {
+        if let Ok(value) = &mut result {
+            let mut paths: Vec<std::path::PathBuf> = Vec::new();
+            match tool {
+                "edit_file" => {
+                    if let Some(raw) = body.get("path").and_then(|v| v.as_str()) {
+                        if let Ok(p) = files::check_path(
+                            &allowlist,
+                            &agent_dir,
+                            raw,
+                            false,
+                            mode_now == "turbo",
+                        ) {
+                            paths.push(p);
+                        }
+                    }
+                }
+                "batch_edit" => {
+                    if let Some(items) = body.get("edits").and_then(|v| v.as_array()) {
+                        for item in items {
+                            if let Some(raw) = item.get("path").and_then(|v| v.as_str()) {
+                                if let Ok(p) = files::check_path(
+                                    &allowlist,
+                                    &agent_dir,
+                                    raw,
+                                    false,
+                                    mode_now == "turbo",
+                                ) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(written) = value.get("written").and_then(|v| v.as_array()) {
+                        let root = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        for item in written {
+                            if let Some(rel) = item.as_str() {
+                                let raw =
+                                    if std::path::Path::new(rel).is_absolute() || root.is_empty() {
+                                        rel.to_string()
+                                    } else {
+                                        format!("{root}\\{rel}")
+                                    };
+                                if let Ok(p) = files::check_path(
+                                    &allowlist,
+                                    &agent_dir,
+                                    &raw,
+                                    false,
+                                    mode_now == "turbo",
+                                ) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(diag) = diagnostics::diagnose(&diagnostics_config, &paths, &sandbox_policy)
+            {
+                value["diagnostics"] = diag;
+            }
+        }
+    }
     // PostToolUse hooks: warn only, never block the result.
     if hooks_config.has_enabled() {
         let outcome = if result.is_ok() { "ok" } else { "error" };
@@ -1894,17 +2029,20 @@ pub(crate) fn handle_mcp(
             mcp::rpc_error(serde_json::Value::Null, -32000, "invalid Origin").to_string(),
         );
     }
-    {
+    let identity = {
         let mut state = state_mutex.lock().unwrap();
-        if let Err((status, _)) = check_auth(&mut state, request) {
-            state.log("auth", "/mcp", &format!("denied {status}"));
-            return respond(
-                status,
-                mcp::rpc_error(serde_json::Value::Null, -32001, "bad or missing API key")
-                    .to_string(),
-            );
+        match check_auth(&mut state, request) {
+            Ok(identity) => identity,
+            Err((status, _)) => {
+                state.log("auth", "/mcp", &format!("denied {status}"));
+                return respond(
+                    status,
+                    mcp::rpc_error(serde_json::Value::Null, -32001, "bad or missing API key")
+                        .to_string(),
+                );
+            }
         }
-    }
+    };
     if request.method != "POST" {
         let mut resp = json_response(
             405,
@@ -1956,7 +2094,7 @@ pub(crate) fn handle_mcp(
     if id.is_none() {
         if rpc_method == "notifications/cancelled" {
             if let Some(request_id) = obj.get("params").and_then(|p| p.get("requestId")) {
-                request_cancel(request_id);
+                request_cancel(&identity.id, request_id);
             }
         }
         return HttpResponse::empty(202);
@@ -2015,7 +2153,7 @@ pub(crate) fn handle_mcp(
         "tools/list" => {
             return respond(
                 200,
-                mcp::rpc_result(id, serde_json::json!({"tools": mcp::tool_definitions()}))
+                mcp::rpc_result(id, serde_json::json!({"tools": mcp::tool_definitions().into_iter().filter(|tool| identity.allows_tool_name(tool["name"].as_str().unwrap_or(""))).collect::<Vec<_>>()}))
                     .to_string(),
             );
         }
@@ -2047,40 +2185,34 @@ pub(crate) fn handle_mcp(
             };
             let result = match request {
                 mcp::ResourceRequest::Health => {
-                    execute_tool(state_mutex, "health", &serde_json::json!({}))
+                    execute_tool(state_mutex, &identity, "health", &serde_json::json!({}))
                         .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
                 }
-                mcp::ResourceRequest::History => {
-                    execute_tool(state_mutex, "history", &serde_json::json!({"limit": 50}))
-                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
-                }
-                mcp::ResourceRequest::Checkpoints => {
-                    execute_tool(state_mutex, "checkpoint_list", &serde_json::json!({}))
-                        .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
-                }
+                mcp::ResourceRequest::History => execute_tool(
+                    state_mutex,
+                    &identity,
+                    "history",
+                    &serde_json::json!({"limit": 50}),
+                )
+                .map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
+                mcp::ResourceRequest::Checkpoints => execute_tool(
+                    state_mutex,
+                    &identity,
+                    "checkpoint_list",
+                    &serde_json::json!({}),
+                )
+                .map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
                 mcp::ResourceRequest::Jobs => {
-                    execute_tool(state_mutex, "job_list", &serde_json::json!({}))
+                    execute_tool(state_mutex, &identity, "job_list", &serde_json::json!({}))
                         .map(|v| mcp::text_resource(uri, "application/json", v.to_string()))
                 }
                 mcp::ResourceRequest::Screenshot => {
-                    execute_tool(state_mutex, "screenshot", &serde_json::json!({})).map(|v| {
-                        mcp::blob_resource(
-                            uri,
-                            "image/jpeg",
-                            v.get("image_base64")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        )
-                    })
-                }
-                mcp::ResourceRequest::File(path) => {
-                    execute_tool(state_mutex, "read_file", &serde_json::json!({"path": path})).map(
+                    execute_tool(state_mutex, &identity, "screenshot", &serde_json::json!({})).map(
                         |v| {
-                            mcp::text_resource(
+                            mcp::blob_resource(
                                 uri,
-                                "text/plain",
-                                v.get("text")
+                                "image/jpeg",
+                                v.get("image_base64")
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("")
                                     .to_string(),
@@ -2088,6 +2220,22 @@ pub(crate) fn handle_mcp(
                         },
                     )
                 }
+                mcp::ResourceRequest::File(path) => execute_tool(
+                    state_mutex,
+                    &identity,
+                    "read_file",
+                    &serde_json::json!({"path": path}),
+                )
+                .map(|v| {
+                    mcp::text_resource(
+                        uri,
+                        "text/plain",
+                        v.get("text")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                }),
             };
             return respond(
                 200,
@@ -2116,7 +2264,7 @@ pub(crate) fn handle_mcp(
                     mcp::rpc_error(id, -32602, "arguments must be an object").to_string(),
                 );
             }
-            match execute_tool(state_mutex, name, &arguments) {
+            match execute_tool(state_mutex, &identity, name, &arguments) {
                 Ok(value) => {
                     schedule_exit_if_updated(name);
                     return respond(
@@ -2386,8 +2534,8 @@ pub(crate) fn handle_with_origin(
                         .pending
                         .iter()
                         .find(|p| p.id == id)
-                        .map(|p| p.tool.clone());
-                    if let Some(tool) = tool {
+                        .map(|p| (p.tool.clone(), p.client_id.clone()));
+                    if let Some((tool, client_id)) = tool {
                         // A session grant comes from the template
                         // registered when the card was created,
                         // never from card text. Calls with no
@@ -2405,7 +2553,9 @@ pub(crate) fn handle_with_origin(
                                         &template,
                                         now_unix() + SESSION_APPROVAL_TTL_SECS,
                                     );
-                                    state.session_approvals.push((tool.clone(), grant));
+                                    state
+                                        .session_approvals
+                                        .push((client_id, tool.clone(), grant));
                                 }
                                 None => {
                                     log_decision = "session-unavailable-once".to_string();
@@ -2561,7 +2711,13 @@ pub(crate) fn handle_with_origin(
             }
             "/dashboard/relay" => {
                 if let Some(url) = form_value(&body_text, "relay_url") {
-                    state.config.relay_url = url.trim().trim_end_matches('/').to_string();
+                    let url = url.trim().trim_end_matches('/').to_string();
+                    if url.is_empty() || relay_client::relay_url_allowed(&url) {
+                        state.config.relay_url = url;
+                    } else {
+                        state.key_notice =
+                            Some("Relay URL must be https (loopback http allowed).".into());
+                    }
                 }
                 if let Some(id) = form_value(&body_text, "relay_id") {
                     state.config.relay_id = id.trim().to_string();
@@ -2658,6 +2814,76 @@ pub(crate) fn handle_with_origin(
                     &format!("timeline-thumbs={}", if enabled { "on" } else { "off" }),
                     "ok",
                 );
+            }
+            "/dashboard/client-keys-create" => {
+                let name = form_value(&body_text, "name").unwrap_or_default();
+                let scopes: Vec<String> = body_text
+                    .split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .filter(|(k, _)| *k == "scope")
+                    .map(|(_, v)| v.to_string())
+                    .collect();
+                match keys::validate_new_key(&state.config.client_keys, &name, &scopes) {
+                    Ok((name, scopes)) => match (random_hex(8), random_hex(32)) {
+                        (Ok(id), Ok(secret)) => {
+                            let key = format!("mpcu1_{id}_{secret}");
+                            let mut config = state.config.clone();
+                            config.client_keys.push(keys::ClientKey {
+                                id: id.clone(),
+                                name: name.clone(),
+                                key_hash: sha256_hex(&key),
+                                scopes,
+                                created_unix: now_unix(),
+                            });
+                            // Save-then-commit: a key that is not
+                            // on disk must never be shown or work.
+                            match save_config(&state.config_path.clone(), &config) {
+                                Ok(()) => {
+                                    state.config = config;
+                                    state.shown_client_key = Some((id, name, key));
+                                    state.key_notice = None;
+                                    state.log("dashboard", "client key created", "ok");
+                                }
+                                Err(e) => {
+                                    state.key_notice = Some(format!("Could not save config: {e}"));
+                                }
+                            }
+                        }
+                        _ => {
+                            state.key_notice = Some("Key generation failed.".into());
+                        }
+                    },
+                    Err(e) => state.key_notice = Some(e),
+                }
+            }
+            "/dashboard/client-keys-revoke" => {
+                let id = form_value(&body_text, "id").unwrap_or_default();
+                let mut config = state.config.clone();
+                config.client_keys.retain(|k| k.id != id);
+                match save_config(&state.config_path.clone(), &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.pending.retain(|p| p.client_id != id);
+                        state.session_approvals.retain(|(c, _, _)| c != &id);
+                        state.plans.revoke_client(&id, now_unix());
+                        if state
+                            .shown_client_key
+                            .as_ref()
+                            .map(|(shown_id, _, _)| shown_id == &id)
+                            .unwrap_or(false)
+                        {
+                            state.shown_client_key = None;
+                        }
+                        state.key_notice = None;
+                        state.log("dashboard", "client key revoked", "ok");
+                    }
+                    Err(e) => {
+                        state.key_notice = Some(format!("Could not save config: {e}"));
+                    }
+                }
+            }
+            "/dashboard/client-keys-dismiss" => {
+                state.shown_client_key = None;
             }
             "/dashboard/dismiss-key" => {
                 state.pairing_key = None;
@@ -2770,14 +2996,17 @@ pub(crate) fn handle_with_origin(
     // API. Everything under /v1/ requires the bearer key.
     if path.starts_with("/v1/") {
         let mut state = state_mutex.lock().unwrap();
-        if let Err((status, body)) = check_auth(&mut state, request) {
-            state.log("auth", &path, &format!("denied {status}"));
-            return json_response(status, body);
-        }
+        let identity = match check_auth(&mut state, request) {
+            Ok(identity) => identity,
+            Err((status, body)) => {
+                state.log("auth", &path, &format!("denied {status}"));
+                return json_response(status, body);
+            }
+        };
 
         if method == "GET" && path == "/v1/health" {
             drop(state);
-            return match execute_tool(state_mutex, "health", &serde_json::json!({})) {
+            return match execute_tool(state_mutex, &identity, "health", &serde_json::json!({})) {
                 Ok(body) => json_response(200, body.to_string()),
                 Err(failure) => json_response(
                     failure.status,
@@ -2809,7 +3038,7 @@ pub(crate) fn handle_with_origin(
                     }
                 };
                 drop(state);
-                match execute_tool(state_mutex, &tool, &body) {
+                match execute_tool(state_mutex, &identity, &tool, &body) {
                     Ok(value) => {
                         schedule_exit_if_updated(&tool);
                         return json_response(200, value.to_string());
@@ -3022,19 +3251,23 @@ async fn mcp_streaming(
     ) {
         return Some(deny(403, -32000, "invalid Origin"));
     }
-    {
+    let identity = {
         let mut guard = state.lock().unwrap();
-        if let Err((status, _)) = check_auth(&mut guard, request) {
-            guard.log("auth", "/mcp", &format!("denied {status}"));
-            return Some(deny(status, -32001, "bad or missing API key"));
+        match check_auth(&mut guard, request) {
+            Ok(identity) => identity,
+            Err((status, _)) => {
+                guard.log("auth", "/mcp", &format!("denied {status}"));
+                return Some(deny(status, -32001, "bad or missing API key"));
+            }
         }
-    }
-    let cancel = register_cancel(&id);
+    };
+    let client_id = identity.id.clone();
+    let cancel = register_cancel(&client_id, &id);
     let state2 = state.clone();
     let name2 = name.clone();
     let cancel2 = cancel.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        execute_tool_cancellable(&state2, &name2, &arguments, Some(cancel2))
+        execute_tool_cancellable(&state2, &identity, &name2, &arguments, Some(cancel2))
     });
     let (tx, rx) = tokio::sync::mpsc::channel::<
         Result<axum::response::sse::Event, std::convert::Infallible>,
@@ -3066,35 +3299,45 @@ async fn mcp_streaming(
                 }
             }
         }
-        unregister_cancel(&id);
+        unregister_cancel(&client_id, &id);
     });
     Some(axum::response::Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response())
 }
 
 pub(crate) static CANCEL_REGISTRY: std::sync::OnceLock<
-    Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    Mutex<
+        std::collections::HashMap<(String, String), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    >,
 > = std::sync::OnceLock::new();
 
-fn cancel_registry(
-) -> &'static Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>
-{
+fn cancel_registry() -> &'static Mutex<
+    std::collections::HashMap<(String, String), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+> {
     CANCEL_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 pub(crate) fn register_cancel(
+    client_id: &str,
     id: &serde_json::Value,
 ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     cancel_registry()
         .lock()
         .unwrap()
-        .insert(id.to_string(), flag.clone());
+        .insert((client_id.to_string(), id.to_string()), flag.clone());
     flag
 }
-pub(crate) fn unregister_cancel(id: &serde_json::Value) {
-    cancel_registry().lock().unwrap().remove(&id.to_string());
+pub(crate) fn unregister_cancel(client_id: &str, id: &serde_json::Value) {
+    cancel_registry()
+        .lock()
+        .unwrap()
+        .remove(&(client_id.to_string(), id.to_string()));
 }
-pub(crate) fn request_cancel(id: &serde_json::Value) -> bool {
-    if let Some(flag) = cancel_registry().lock().unwrap().get(&id.to_string()) {
+pub(crate) fn request_cancel(client_id: &str, id: &serde_json::Value) -> bool {
+    if let Some(flag) = cancel_registry()
+        .lock()
+        .unwrap()
+        .get(&(client_id.to_string(), id.to_string()))
+    {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
     } else {
@@ -3113,7 +3356,7 @@ mod tests {
             elevated_opt_in: false,
             turbo_until: None,
             turbo_persistent: false,
-            key_hash: sha256_hex("test-key"),
+            key_hash: sha256_hex("test-key-0123456789abcdef0123456789"),
             allowlist: Vec::new(),
             autostart_asked: false,
             autostart_default_done: false,
@@ -3127,6 +3370,8 @@ mod tests {
             relay_id: String::new(),
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
+            client_keys: Vec::new(),
+            diagnostics: diagnostics::DiagnosticsConfig::default(),
         };
         std::sync::Arc::new(Mutex::new(State {
             config,
@@ -3146,6 +3391,9 @@ mod tests {
             watch_until: None,
             watch_running: false,
             session_approvals: Vec::new(),
+            shown_client_key: None,
+            key_notice: None,
+            client_last_used: std::collections::HashMap::new(),
             next_approval_id: 1,
             tunnel_url: None,
             tunnel_status: "off".to_string(),
@@ -3422,7 +3670,13 @@ mod tests {
         );
         // End to end: Turbo does not run a denied command.
         let state = test_state("turbo", rules);
-        let err = execute_tool(&state, "run_command", &body).unwrap_err();
+        let err = execute_tool(
+            &state,
+            &keys::AuthIdentity::master("x".into()),
+            "run_command",
+            &body,
+        )
+        .unwrap_err();
         assert_eq!((err.status, err.code), (403, "denied_by_rule"));
     }
 
@@ -3963,9 +4217,21 @@ mod tests {
     fn health_and_mcp_jobs_go_through_the_gate() {
         let rules = vec![rule("deny", "health", "*"), rule("deny", "job_status", "*")];
         let state = test_state("turbo", rules);
-        let err = execute_tool(&state, "health", &serde_json::json!({})).unwrap_err();
+        let err = execute_tool(
+            &state,
+            &keys::AuthIdentity::master("x".into()),
+            "health",
+            &serde_json::json!({}),
+        )
+        .unwrap_err();
         assert_eq!((err.status, err.code), (403, "denied_by_rule"));
-        let err = execute_tool(&state, "job_list", &serde_json::json!({})).unwrap_err();
+        let err = execute_tool(
+            &state,
+            &keys::AuthIdentity::master("x".into()),
+            "job_list",
+            &serde_json::json!({}),
+        )
+        .unwrap_err();
         assert_eq!((err.status, err.code), (403, "denied_by_rule"));
         // REST /v1/health is gated too, not a side door.
         let response = handle_with_origin(
@@ -3973,7 +4239,10 @@ mod tests {
             &request(
                 "GET",
                 "/v1/health",
-                vec![("authorization", "Bearer test-key")],
+                vec![(
+                    "authorization",
+                    "Bearer test-key-0123456789abcdef0123456789",
+                )],
                 "",
             ),
             TransportOrigin::RemoteApi,
@@ -3990,7 +4259,10 @@ mod tests {
             &request(
                 "POST",
                 "/mcp",
-                vec![("authorization", "Bearer test-key")],
+                vec![(
+                    "authorization",
+                    "Bearer test-key-0123456789abcdef0123456789",
+                )],
                 &body,
             ),
             TransportOrigin::RemoteApi,

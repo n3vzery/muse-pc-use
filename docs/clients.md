@@ -1,7 +1,10 @@
 # Clients: Muse, Claude Code, Cursor and anything MCP
 
 One agent, three ways in. Every client gets the same tools, the
-same pairing key check, the same modes and the same hard deny.
+same key check, the same modes and the same hard deny. Prefer a
+scoped client key per client (dashboard Keys panel: read, gui,
+files, shell, admin, full); the master pairing key is full
+access. Revoking one client never touches the others.
 No client can raise the mode: Observe, Approve, Auto and Turbo
 change only in the local dashboard or config.json.
 
@@ -66,12 +69,40 @@ the real key.
 }
 ```
 
+## Claude Desktop (MCPB) and stdio clients
+
+The release ships `muse-pc-use-<version>-win32-x64.mcpb`. Install
+the agent first and keep it running, create a scoped client key
+in the dashboard Keys panel, then install the bundle in Claude
+Desktop and paste the key into the extension settings (stored in
+the OS keychain). The bundle is only a bridge: it forwards MCP
+calls to the agent on 127.0.0.1, modes and approval cards stay
+with the agent.
+
+Any stdio MCP client can run the same bridge directly:
+
+```json
+{
+  "mcpServers": {
+    "muse-pc-use": {
+      "command": "C:\\Users\\you\\AppData\\Local\\muse-pc-use\\muse-host-agent.exe",
+      "args": ["--mcp-stdio"],
+      "env": {"MUSE_PC_USE_PAIRING_KEY": "<scoped client key>"}
+    }
+  }
+}
+```
+
+The key comes from the environment only, never argv. The bridge
+never starts the agent; if the agent is down, calls error with
+instructions instead of hanging.
+
 ## Any MCP client
 
 Streamable HTTP at `/mcp`, stateless, Origin-checked against DNS
 rebinding, screenshots as image content, progress notifications
-and cancellation over SSE (v0.11.0). `tools/list` returns every
-tool with its JSON schema plus health; the dashboard mode still
+and cancellation over SSE (v0.11.0). `tools/list` returns the tools
+the key's scopes allow, with JSON schemas plus health; the dashboard mode still
 rules every `tools/call`, so an Approve-mode call waits for a
 dashboard click no matter which client sent it. The approval card
 shows the full command text and an exact countdown; it

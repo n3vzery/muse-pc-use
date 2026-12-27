@@ -15,12 +15,17 @@ pub(crate) fn supervise(state: std::sync::Arc<Mutex<State>>) {
         let (url, token, id) = {
             let state = state.lock().unwrap();
             (
-                state.config.relay_url.trim().trim_end_matches('/').to_string(),
+                state
+                    .config
+                    .relay_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
                 state.config.relay_token.clone(),
                 state.config.relay_id.clone(),
             )
         };
-        if url.is_empty() || token.is_empty() || id.is_empty() {
+        if url.is_empty() || token.is_empty() || id.is_empty() || !relay_url_allowed(&url) {
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
@@ -38,6 +43,8 @@ fn poll_once(
     id: &str,
 ) -> Result<(), String> {
     let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(40)))
         .build()
         .new_agent();
@@ -50,7 +57,10 @@ fn poll_once(
     if resp.status() == 204 {
         return Ok(());
     }
-    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
     let job: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let request_id = job["request_id"].as_str().unwrap_or("").to_string();
     let headers: Vec<(String, String)> = job["headers"]
@@ -58,12 +68,7 @@ fn poll_once(
         .map(|items| {
             items
                 .iter()
-                .filter_map(|h| {
-                    Some((
-                        h[0].as_str()?.to_string(),
-                        h[1].as_str()?.to_string(),
-                    ))
-                })
+                .filter_map(|h| Some((h[0].as_str()?.to_string(), h[1].as_str()?.to_string())))
                 .collect()
         })
         .unwrap_or_default();
@@ -90,6 +95,8 @@ fn poll_once(
             "body": resp.body,
         });
         let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .new_agent();
@@ -100,4 +107,43 @@ fn poll_once(
             .send_json(payload);
     });
     Ok(())
+}
+
+/// Relay URL must be https, except loopback for local testing.
+/// Plain http would send the per-agent token and every pairing
+/// key in cleartext.
+pub(crate) fn relay_url_allowed(url: &str) -> bool {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some(pair) => pair,
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo is never legitimate here and hides the real host.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if scheme == "https" {
+        return !host.is_empty();
+    }
+    scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_url_https_only() {
+        assert!(super::relay_url_allowed("https://relay.example.com"));
+        assert!(super::relay_url_allowed("http://127.0.0.1:9000"));
+        assert!(!super::relay_url_allowed("http://relay.example.com"));
+        assert!(!super::relay_url_allowed("ftp://relay.example.com"));
+        assert!(!super::relay_url_allowed("http://127.0.0.1@evil.example"));
+        assert!(!super::relay_url_allowed("http://localhost.evil.example"));
+        assert!(!super::relay_url_allowed("https://user@relay.example.com"));
+    }
 }

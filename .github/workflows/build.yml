@@ -66,6 +66,14 @@ jobs:
           if ($script -match "\$PinnedSha256 = '([0-9a-fA-F]*)'") { $hash = $Matches[1] } else { Write-Output '::error::PinnedSha256 missing'; exit 1 }
           if ($hash -and $hash -notmatch '^[0-9a-fA-F]{64}$') { Write-Output '::error::PinnedSha256 is not a SHA-256'; exit 1 }
           if (-not $hash) { Write-Output '::warning::PinnedSha256 empty: pinned install fails closed until the hash follow-up commit on main' }
+
+          $cargo = Get-Content agent/Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "(\d+\.\d+\.\d+)"') { Write-Output '::error::Cargo version missing'; exit 1 }
+          $cargoVersion = $Matches[1]
+          $manifest = Get-Content mcpb/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $cargoVersion) { Write-Output "::error::mcpb manifest version $($manifest.version) does not match Cargo version $cargoVersion"; exit 1 }
+          if (-not $manifest.user_config.pairing_key.sensitive) { Write-Output '::error::mcpb pairing_key must be sensitive'; exit 1 }
+          if ($manifest.user_config.pairing_key.default) { Write-Output '::error::mcpb pairing_key must not have a default'; exit 1 }
           Write-Output "pin ok: $pinned hash length $($hash.Length)"
 
       # rustup ships on the runner image, so no third-party

@@ -47,6 +47,14 @@ jobs:
           if ($hash -and $hash -notmatch '^[0-9a-fA-F]{64}$') { Write-Output '::error::PinnedSha256 is not a SHA-256'; exit 1 }
           if (-not $hash) { Write-Output '::warning::PinnedSha256 empty: pinned install fails closed until the hash follow-up commit on main' }
           if ($env:GITHUB_REF_NAME -ne $pinned) { Write-Output "::error::tag $env:GITHUB_REF_NAME does not match PinnedVersion $pinned"; exit 1 }
+
+          $cargo = Get-Content agent/Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "(\d+\.\d+\.\d+)"') { Write-Output '::error::Cargo version missing'; exit 1 }
+          $cargoVersion = $Matches[1]
+          $manifest = Get-Content mcpb/manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $cargoVersion) { Write-Output "::error::mcpb manifest version $($manifest.version) does not match Cargo version $cargoVersion"; exit 1 }
+          if (-not $manifest.user_config.pairing_key.sensitive) { Write-Output '::error::mcpb pairing_key must be sensitive'; exit 1 }
+          if ($manifest.user_config.pairing_key.default) { Write-Output '::error::mcpb pairing_key must not have a default'; exit 1 }
           Write-Output "pin ok: $pinned hash length $($hash.Length)"
 
       # rustup ships on the runner image, so no third-party
@@ -130,7 +138,18 @@ jobs:
           Copy-Item agent/target/x86_64-pc-windows-msvc/release/muse-relay.exe dist/
           $hash = (Get-FileHash dist/muse-host-agent.exe -Algorithm SHA256).Hash.ToLower()
           $relayHash = (Get-FileHash dist/muse-relay.exe -Algorithm SHA256).Hash.ToLower()
-          @("$hash  muse-host-agent.exe", "$relayHash  muse-relay.exe") | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          # MCPB bundle for Claude Desktop: manifest plus the
+          # same exe as the stdio bridge. Zipped with explicit
+          # forward-slash entry names, no third-party packer.
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $mcpbName = "muse-pc-use-$version-win32-x64.mcpb"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::Open("dist/$mcpbName", 'Create')
+          [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Resolve-Path mcpb/manifest.json), 'manifest.json')
+          [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Resolve-Path dist/muse-host-agent.exe), 'server/muse-host-agent.exe')
+          $zip.Dispose()
+          $mcpbHash = (Get-FileHash "dist/$mcpbName" -Algorithm SHA256).Hash.ToLower()
+          @("$hash  muse-host-agent.exe", "$relayHash  muse-relay.exe", "$mcpbHash  $mcpbName") | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
 
       # Build provenance attestation: anyone can verify the exe
@@ -142,6 +161,7 @@ jobs:
           subject-path: |
             dist/muse-host-agent.exe
             dist/muse-relay.exe
+            dist/*.mcpb
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -152,3 +172,4 @@ jobs:
             dist/muse-host-agent.exe
             dist/muse-relay.exe
             dist/SHA256SUMS.txt
+            dist/*.mcpb

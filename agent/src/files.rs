@@ -1760,6 +1760,294 @@ pub fn undo_to(agent_dir: &Path, id: &str) -> Result<serde_json::Value, String> 
     }))
 }
 
+/// Repo map: deterministic tree plus heuristic symbols per file,
+/// one call instead of list_dir + grep rounds. Hard deny per
+/// entry exactly like grep: denied names are omitted entirely,
+/// only the skipped counter moves. Symlinks not followed, build
+/// and VCS directories skipped by name (mapping one directly as
+/// root still works).
+pub fn repo_map(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+    symbols: bool,
+    exclude: &[String],
+    allowlist: &[String],
+    agent_dir: &Path,
+    bypass: bool,
+) -> Result<serde_json::Value, String> {
+    if !root.is_dir() {
+        return Err("bad_request: repo_map path must be a directory".into());
+    }
+    let max_depth = max_depth.clamp(1, 12);
+    let max_entries = max_entries.clamp(1, 2000);
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".next",
+        ".cache",
+    ];
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    let mut truncated = false;
+    let mut depth_limited = 0usize;
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    let mut symbols_total = 0usize;
+    // Pre-order DFS with an explicit stack of iterators simulated
+    // by (dir, rel, depth) pushed in reverse sorted order.
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    'walk: while let Some((dir, rel, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by(|a, b| {
+            let ad = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let bd = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            bd.cmp(&ad).then(a.file_name().cmp(&b.file_name()))
+        });
+        let mut subdirs: Vec<(PathBuf, String, usize)> = Vec::new();
+        for entry in children {
+            if scanned >= 20_000 || entries.len() >= max_entries {
+                truncated = true;
+                break 'walk;
+            }
+            scanned += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                skipped += 1;
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_lowercase();
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if file_type.is_dir() {
+                if DENY_DIRS.contains(&lower.as_str())
+                    || SKIP_DIRS.contains(&lower.as_str())
+                    || exclude.iter().any(|e| e.eq_ignore_ascii_case(&name))
+                    || is_under(&entry.path(), agent_dir)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                dirs += 1;
+                entries.push(serde_json::json!({
+                    "path": child_rel, "type": "dir", "depth": depth + 1,
+                }));
+                if depth + 1 >= max_depth {
+                    depth_limited += 1;
+                } else {
+                    subdirs.push((entry.path(), child_rel, depth + 1));
+                }
+            } else if file_type.is_file() {
+                let path_text = entry.path().to_string_lossy().to_string();
+                let Ok(path) = check_path(allowlist, agent_dir, &path_text, false, bypass) else {
+                    skipped += 1;
+                    continue;
+                };
+                files += 1;
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let mut item = serde_json::json!({
+                    "path": child_rel, "type": "file", "depth": depth + 1, "size": size,
+                });
+                if symbols {
+                    if let Some((language, lines, syms, sym_trunc)) = extract_symbols(&path, size) {
+                        symbols_total += syms.len();
+                        item["language"] = serde_json::json!(language);
+                        item["lines"] = serde_json::json!(lines);
+                        item["symbols"] = serde_json::json!(syms);
+                        item["symbols_truncated"] = serde_json::json!(sym_trunc);
+                    }
+                }
+                entries.push(item);
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    Ok(serde_json::json!({
+        "root": root.to_string_lossy(),
+        "entries": entries,
+        "truncated": truncated,
+        "scanned": scanned,
+        "skipped": skipped,
+        "depth_limited_dirs": depth_limited,
+        "files": files,
+        "dirs": dirs,
+        "symbols_total": symbols_total,
+    }))
+}
+
+fn language_of(path: &Path) -> Option<&'static str> {
+    Some(
+        match path.extension()?.to_string_lossy().to_lowercase().as_str() {
+            "rs" => "rust",
+            "py" => "python",
+            "js" | "jsx" | "mjs" | "cjs" => "javascript",
+            "ts" | "tsx" => "typescript",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cpp" | "hpp" | "cc" | "cxx" => "cpp",
+            "cs" => "csharp",
+            "java" => "java",
+            "ps1" | "psm1" => "powershell",
+            _ => return None,
+        },
+    )
+}
+
+/// Heuristic symbol extraction, documented as such: regex per
+/// language over lines, comment lines skipped, strings and block
+/// comments can false-positive.
+fn extract_symbols(
+    path: &Path,
+    size: u64,
+) -> Option<(&'static str, usize, Vec<serde_json::Value>, bool)> {
+    let language = language_of(path)?;
+    if size > 256 * 1024 {
+        return Some((language, 0, Vec::new(), true));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let patterns: &[(&str, &str)] = match language {
+        "rust" => &[
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "function",
+            ),
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "struct",
+            ),
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "enum",
+            ),
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "trait",
+            ),
+            (
+                r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+                "impl",
+            ),
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "const",
+            ),
+            (
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "mod",
+            ),
+        ],
+        "python" => &[
+            (
+                r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)",
+                "function",
+            ),
+            (r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)", "class"),
+        ],
+        "javascript" | "typescript" => &[
+            (
+                r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+                "function",
+            ),
+            (
+                r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>",
+                "function",
+            ),
+            (
+                r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+                "class",
+            ),
+            (
+                r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+                "interface",
+            ),
+            (
+                r"^\s*(?:export\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+                "enum",
+            ),
+        ],
+        "go" => &[
+            (
+                r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+                "function",
+            ),
+            (
+                r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)",
+                "type",
+            ),
+        ],
+        "powershell" => &[(r"^\s*function\s+([A-Za-z_][A-Za-z0-9_-]*)", "function")],
+        _ => &[(
+            r"^\s*(?:public\s+|private\s+|protected\s+|internal\s+|static\s+|final\s+|abstract\s+|sealed\s+)*(?:class|interface|enum|record|struct|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            "class",
+        )],
+    };
+    let compiled: Vec<(regex::Regex, &str)> = patterns
+        .iter()
+        .filter_map(|(pat, kind)| regex::Regex::new(pat).ok().map(|re| (re, *kind)))
+        .collect();
+    let mut symbols = Vec::new();
+    let mut truncated = false;
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("/*")
+        {
+            continue;
+        }
+        for (re, kind) in &compiled {
+            if let Some(caps) = re.captures(line) {
+                let name = caps
+                    .get(caps.len() - 1)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                if symbols.len() >= 50 {
+                    truncated = true;
+                    break;
+                }
+                symbols.push(serde_json::json!({
+                    "name": name,
+                    "kind": kind,
+                    "line": idx + 1,
+                    "signature": trimmed.chars().take(120).collect::<String>(),
+                }));
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    Some((language, lines.len(), symbols, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

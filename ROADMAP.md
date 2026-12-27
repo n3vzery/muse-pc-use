@@ -503,6 +503,19 @@ while a deny rule still hard-blocks.
 
 Exit criterion: the API is documented and versioned.
 
+## v0.15.0 Stdio bridge, scoped keys, repo map, diagnostics
+
+- [x] `--mcp-stdio` bridge to the running agent, MCPB bundle in
+      the release, key from environment or OS keychain only
+- [x] Scoped per-client keys (read, gui, files, shell, admin,
+      full), dashboard create and revoke, session approvals and
+      plans bound to their client
+- [x] repo_map read tool, tree plus heuristic symbols
+- [x] Post-edit syntax diagnostics in edit answers, not an LSP
+      client (docs/DIAGNOSTICS.md)
+- [x] Blind relay design spike (docs/RELAY-BLIND.md), relay URL
+      https enforced; blind itself waits for a client encryptor
+
 ## Later ideas, not promised
 
 - Own relay, self-hosted: shipped v0.11.0 as muse-relay with

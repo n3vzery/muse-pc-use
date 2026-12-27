@@ -83,6 +83,13 @@ pub(crate) struct Config {
     /// Never accepted from the API or tool params.
     #[serde(default)]
     pub(crate) hooks: hooks::HooksConfig,
+    /// Scoped per-client keys, dashboard-created only. Hashes
+    /// only, same as the master key. Empty on old configs.
+    #[serde(default)]
+    pub(crate) client_keys: Vec<keys::ClientKey>,
+    /// Post-edit syntax diagnostics, config/dashboard only.
+    #[serde(default)]
+    pub(crate) diagnostics: diagnostics::DiagnosticsConfig,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -318,6 +325,8 @@ pub(crate) fn load_or_create_config(
         relay_id: String::new(),
         sandbox_level: String::new(),
         hooks: hooks::HooksConfig::default(),
+        client_keys: Vec::new(),
+        diagnostics: diagnostics::DiagnosticsConfig::default(),
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -379,6 +388,8 @@ mod tests {
             relay_id: String::new(),
             sandbox_level: String::new(),
             hooks: hooks::HooksConfig::default(),
+            client_keys: Vec::new(),
+            diagnostics: diagnostics::DiagnosticsConfig::default(),
         }
     }
 
