@@ -418,7 +418,10 @@ impl Backend {
                 &spec,
                 &mut startup.StartupInfo,
                 EXTENDED_STARTUPINFO_PRESENT.0,
-                true,
+                // ConPTY sample and pre-sandbox code: no handle
+                // inheritance, the pseudoconsole attribute is the
+                // child's console. Inheriting broke the prompt.
+                false,
             );
             DeleteProcThreadAttributeList(attr_list);
             let spawned = match spawned {
