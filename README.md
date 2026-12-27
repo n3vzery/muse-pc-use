@@ -52,7 +52,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.11.0) and to that
+variable at the top of install.ps1, currently v0.12.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -72,8 +72,12 @@ is lost, rotate it in the dashboard Pairing key section and paste
 the new key into a fresh connector card. The old key dies at once,
 access returns when the new key is saved, nothing else resets. The
 dashboard Connection section is a checklist with live step
-statuses and a Copy hostname button for the exact connector card
-value.
+statuses, a Copy hostname button for the exact connector card
+value and a Copy setup prompt button that produces a paste-ready
+prompt carrying the hostname (never the pairing key). The
+checklist re-checks Tailscale every minute, so installing or
+logging into Tailscale after the agent started needs no restart.
+All client variants are in [docs/clients.md](docs/clients.md).
 
 Connection is Tailscale Serve: the agent stays on 127.0.0.1 and Tailscale
 publishes it inside your own tailnet at an https://name.tailnet.ts.net
@@ -122,10 +126,6 @@ other clients. People with their own server can self-host the relay instead:
 inbound port on the PC. No public hosted relay exists. Deploy
 guide: [docs/RELAY.md](docs/RELAY.md).
 
-Autostart with Windows is off by default and the installer does not
-enable it. The dashboard asks once on first launch and keeps a toggle.
-Autostart launches the watchdog, which starts the agent.
-
 ## Desktop shortcut and autostart
 
 Since v0.8.3 the installer and the first run of each version create
@@ -134,26 +134,35 @@ per-user HKCU Run entry that launches the watchdog with Windows.
 Double-clicking the shortcut starts the agent when it is down and
 opens the dashboard when it is already running. Deleting the
 shortcut or turning autostart off in the dashboard is respected
-until the next update.
+until the next update. The dashboard autostart state is truthful:
+it reads the Run entry path and flag plus the StartupApproved
+switch Task Manager and Settings write, so "on" means Windows
+will really launch this exe at logon, and stale-path or
+disabled-by-Windows states say so with a one-click rewrite.
 
 ## Watchdog: the agent revives itself
 
 Since v0.8.1 the same exe also runs as a watchdog supervisor
 (`muse-host-agent.exe --watchdog`). The agent spawns it detached at
 startup, autostart starts it first, and it polls the dashboard on
-127.0.0.1 every 15 seconds. If the agent dies or hangs, the watchdog
-restarts it after three failed polls, so a dead agent is back in
-about a minute with nobody at the PC; persistent Turbo then applies
-again by itself. Restarts back off and cap at 10 per hour so a crash
+127.0.0.1 every 15 seconds while healthy and every 2 seconds while
+the agent is down or starting. Cold start spawns the agent on the
+first failed poll; a dead or hung agent restarts after three
+failed polls, so it is back in about 20 seconds with nobody at the
+PC; persistent Turbo then applies again by itself. The agent
+revives a dead watchdog in return, so supervision has no single
+point of silent failure. Restarts back off and cap at 10 per hour so a crash
 loop cannot spin the CPU. Every restart is logged with its reason to
 `watchdog.log` in the agent folder (`%LOCALAPPDATA%\muse-pc-use`),
 and the dashboard Watchdog section shows status, restart count and
 last restart; health reports the same under `watchdog`.
 
-Stopping for good stays possible: tray Quit or the dashboard
-"Stop agent and watchdog" button stops both, and the watchdog does
-not revive an intentional stop. Starting the agent by hand re-arms
-supervision. The kill switch to Observe is only a mode change and
+Stopping stays possible: tray Quit or the dashboard
+"Stop agent and watchdog" button stops both for this boot, and the
+watchdog does not revive an intentional stop. Starting the agent
+by hand re-arms supervision, and a stop flag left over from before
+a reboot is stale and cleared, so autostart can never be silently
+disabled forever by an old stop. The kill switch to Observe is only a mode change and
 never stops the watchdog. During a self-update the watchdog pauses
 and the update restart works as before; afterwards supervision
 hands over to the new exe. The watchdog binds nothing and adds no
@@ -162,7 +171,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.11.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.12.0. v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -196,7 +205,7 @@ Prototype v0.11.0. v0.3.0 was verified live from the Muse cloud on a real Window
   and `next_offset` reported), `stat`, `search_files`, `grep_files`
   (literal or `regex` content search with optional `context_lines`, hard deny respected per file),
   `command_output` (page through the last command output by offset),
-  `job_status` and `job_output` (poll background jobs), `list_processes`
+  `job_list`, `job_status` and `job_output` (poll background jobs), `list_processes`
   (pid, name, memory and CPU, substring filter) and `update_check`;
 - mutating tools: click, move mouse, scroll, type Unicode text, key
   combos, `click_element` and `type_element` by UI Automation element
@@ -232,12 +241,18 @@ Prototype v0.11.0. v0.3.0 was verified live from the Muse cloud on a real Window
   system drive, and agent uptime; the dashboard header shows the
   same numbers on one line;
 - approval rules in the dashboard: allow or deny per tool with a glob
-  pattern over the command or path, deny wins; session approvals
-  remember the pattern (approving `git status` covers `git *`, not
-  every shell command);
-- local dashboard with mode switch, approval cards, allowlist editor,
-  kill switch back to Observe and the recent action log. Every call,
-  mode change and approval decision is appended to `actions.log`;
+  pattern over the command or path, deny wins and follows
+  equivalent tools (`batch_edit` is edit/write, undo is
+  write/delete, `job_start` and `term_send` are `run_command`,
+  a batch is its inner actions); session approvals remember the
+  pattern (approving `git status` covers exactly `git status`,
+  approving `git push origin main` covers `git push *` in that
+  folder, never a force refspec);
+- local dashboard with mode switch, approval cards (full command
+  text, session pattern and an exact auto-reject countdown),
+  allowlist editor, kill switch back to Observe and the recent
+  action log. Every call, mode change and approval decision is
+  appended to `actions.log`;
 - live Terminal in the dashboard: every `run_command` streams its
   stdout and stderr there as it runs, with prompt line, status pill
   (running, exit code, timeout), duration and copy-output button.
@@ -270,8 +285,11 @@ Prototype v0.11.0. v0.3.0 was verified live from the Muse cloud on a real Window
   and `job_cancel` kills the process tree. No lifetime cap; cancel
   is the stop. At most 8 jobs run at once, output is retained in
   memory only (4 MB per stream), jobs stream into the dashboard
-  Terminal like run_command, and they die with the agent: the kill
-  switch and Observe mode cancel them all. `list_processes` and
+  Terminal like run_command, and the kill switch and Observe
+  mode cancel them all. Job metadata (redacted command summary
+  only) journals to `jobs.json`, so finished and interrupted
+  jobs and monotonic ids survive an agent restart; health
+  reports `jobs.degraded` if that journal was corrupt. `list_processes` and
   `kill_process` cover the process list; kill refuses system pids
   and the agent itself and asks in Auto mode like a delete;
 - MCP Streamable HTTP adapter (v0.7.0) at `/mcp` inside the same
@@ -384,7 +402,14 @@ spike and the relay design. Never paste a pairing key into an issue.
 ## Code signing policy
 
 Releases are unsigned today and SHA-256 verified; SmartScreen
-will warn. A SignPath Foundation application package is prepared
+will warn. Supply chain: every GitHub Action is pinned by commit
+SHA, the toolchain comes from the runner's own rustup, cargo audit
+gates both build and release, the release workflow runs the full
+test suite before building, and each release exe carries a build
+provenance attestation verifiable with
+`gh attestation verify muse-host-agent.exe --repo n3vzery/muse-pc-use`.
+Release exes also carry a Windows version resource with product
+name and version. A SignPath Foundation application package is prepared
 in [docs/signing.md](docs/signing.md). Policy: only binaries built
 by this repository's GitHub Actions release workflow from tagged
 source are submitted for signing, locally built binaries never

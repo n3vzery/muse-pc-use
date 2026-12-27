@@ -14,11 +14,16 @@
 //! the watchdog, which starts the agent. A named mutex keeps one
 //! watchdog per user session, duplicates exit silently.
 //!
-//! Intentional stop stays stopped: tray Quit and the dashboard
-//! stop button write `watchdog-stop.flag`, the watchdog sees it
-//! and exits. A manual agent launch clears the flag, so starting
-//! the agent by hand re-arms supervision. The kill switch to
-//! Observe is a mode change and never touches the watchdog.
+//! Intentional stop stays stopped for this boot: tray Quit and
+//! the dashboard stop button write `watchdog-stop.flag` with the
+//! current boot id, the watchdog sees it and exits. A manual
+//! agent launch clears the flag, so starting the agent by hand
+//! re-arms supervision, and a flag left over from before a reboot
+//! is stale and cleared, so autostart can never be silently
+//! disabled forever by an old stop. The kill switch to Observe
+//! is a mode change and never touches the watchdog. The agent
+//! also revives a dead watchdog while it runs, so supervision
+//! has no single point of silent failure.
 //!
 //! Self-update coordination: `perform_update` writes
 //! `update/update-in-flight.flag` before the swap, the watchdog
@@ -48,8 +53,26 @@ pub const POLL_SECS: u64 = 15;
 /// in about 45 s, a single slow dashboard render never restarts.
 const FAIL_THRESHOLD: u32 = 3;
 /// Before the first healthy answer (autostart starts the watchdog
-/// first) two failed polls are enough to start the agent.
-const COLD_FAIL_THRESHOLD: u32 = 2;
+/// first) one failed poll is enough to start the agent: cold start
+/// must not wait out two poll intervals with nothing running. A
+/// duplicate spawn while the agent is already starting is harmless,
+/// the second copy waits on --wait-port and exits if the first
+/// binds. Update and relaunch pauses still gate this.
+const COLD_FAIL_THRESHOLD: u32 = 1;
+/// Poll cadence: slow while healthy, fast while the agent is down
+/// or starting, so revival lands in about 20 s instead of 45 s
+/// without polling a healthy dashboard every two seconds forever.
+pub const FAST_POLL_SECS: u64 = 2;
+
+pub fn poll_delay_secs(healthy: bool, paused: bool) -> u64 {
+    if healthy {
+        POLL_SECS
+    } else if paused {
+        5
+    } else {
+        FAST_POLL_SECS
+    }
+}
 /// Crash-loop cap: at most this many restarts per rolling hour,
 /// with growing backoff between them, so a broken agent cannot
 /// spin the CPU or fill the disk with logs.
@@ -125,15 +148,121 @@ pub fn agent_startup(dir: &Path, port: u16) {
             let port_arg = port.to_string();
             let _ = spawn_detached(&exe, &["--watchdog", "--port", &port_arg]);
         }
+        spawn_watchdog_supervisor(dir.to_path_buf(), port);
     }
     #[cfg(not(windows))]
     let _ = port;
 }
 
+/// The watchdog revives the agent; this thread is the other half:
+/// if the watchdog itself dies while the agent runs (killed,
+/// crashed, an update handover that never landed), the agent
+/// respawns it. Without this, one watchdog death silently ended
+/// supervision until the next manual launch or reboot. Intentional
+/// stop and update or relaunch pauses are respected, and the
+/// named mutex makes a redundant spawn exit on its own.
+#[cfg(windows)]
+fn spawn_watchdog_supervisor(dir: PathBuf, port: u16) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(45));
+        let now = now_unix();
+        if stop_flag_active(&dir, now) {
+            continue;
+        }
+        if flag_fresh(&update_flag(&dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
+            || flag_fresh(&grace_flag(&dir), now, GRACE_MAX_AGE_SECS)
+        {
+            continue;
+        }
+        if read_status(&dir).running(now) {
+            continue;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let port_arg = port.to_string();
+            match spawn_detached(&exe, &["--watchdog", "--port", &port_arg]) {
+                Ok(()) => log_line(&dir, "agent revived watchdog (status stale)"),
+                Err(e) => log_line(&dir, &format!("agent watchdog revive failed: {e}")),
+            }
+        }
+    });
+}
+
+/// Current boot id, for boot-scoping the stop flag.
+pub fn current_boot_id() -> String {
+    #[cfg(windows)]
+    {
+        crate::win::boot_id()
+    }
+    #[cfg(not(windows))]
+    {
+        "boot-0".to_string()
+    }
+}
+
+fn boot_secs(boot_id: &str) -> Option<u64> {
+    boot_id.strip_prefix("boot-")?.parse().ok()
+}
+
+/// Is a stop flag still an intentional stop, or leftover from a
+/// previous boot? Pure, unit tested. A flag from before this boot
+/// is stale: autostart starting the watchdog after a reboot is
+/// newer intent than a stop clicked before shutdown, and honoring
+/// the old flag made autostart silently never start anything.
+/// Boot ids derive from wall clock minus uptime, so a small clock
+/// step must not flip the verdict: 120 s tolerance. An unparseable
+/// flag is stale, never a silent permanent stop.
+pub fn stop_flag_is_stale(contents: &str, current_boot_id: &str, now: u64) -> bool {
+    let mut lines = contents.lines();
+    let written: Option<u64> = lines.next().and_then(|l| l.trim().parse().ok());
+    let flag_boot = lines.next().map(|l| l.trim().to_string());
+    let Some(written) = written else {
+        return true;
+    };
+    if now.saturating_sub(written) > 7 * 24 * 3600 {
+        return true;
+    }
+    match (
+        flag_boot.as_deref().and_then(boot_secs),
+        boot_secs(current_boot_id),
+    ) {
+        (Some(flag), Some(current)) => flag.abs_diff(current) > 120,
+        // Old format, timestamp only: stale when it predates this boot.
+        (None, Some(current)) => written + 120 < current,
+        _ => false,
+    }
+}
+
+/// Stop flag present and still intentional for this boot. A stale
+/// flag is removed here so every caller (watchdog loop, agent
+/// supervisor, dashboard, doctor) agrees and it cannot linger.
+pub fn stop_flag_active(dir: &Path, now: u64) -> bool {
+    let path = stop_flag(dir);
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if stop_flag_is_stale(&contents, &current_boot_id(), now) {
+        let _ = std::fs::remove_file(&path);
+        log_line(
+            dir,
+            "stale watchdog stop flag from a previous boot, cleared",
+        );
+        false
+    } else {
+        true
+    }
+}
+
 /// Intentional stop: tray Quit and the dashboard stop button.
-/// The watchdog sees the flag within one poll and exits.
+/// The watchdog sees the flag within one poll and exits. The flag
+/// carries this boot id, so it stops supervision for this boot
+/// only; after a reboot autostart wins again unless the user
+/// stops it again. Starting the agent by hand also re-arms.
 pub fn request_stop(dir: &Path) {
-    write_flag(&stop_flag(dir));
+    let path = stop_flag(dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{}\n{}\n", now_unix(), current_boot_id()));
 }
 
 /// Short pause while the agent relaunches itself (elevated
@@ -243,6 +372,7 @@ impl Policy {
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub pid: u32,
+    pub version: String,
     pub last_check: u64,
     pub restart_count: u64,
     pub last_restart: Option<u64>,
@@ -264,6 +394,11 @@ pub fn read_status(dir: &Path) -> Status {
     };
     Status {
         pid: value.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+        version: value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         last_check: value
             .get("last_check")
             .and_then(|v| v.as_u64())
@@ -294,6 +429,94 @@ fn write_status(dir: &Path, policy: &Policy, now: u64) {
     if std::fs::write(&tmp, value.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, status_path(dir));
     }
+}
+
+/// On intentional stop the status must say not running at once,
+/// not stay fresh-looking for a minute with a dead pid.
+fn write_status_stopped(dir: &Path, policy: &Policy, now: u64) {
+    let value = serde_json::json!({
+        "pid": 0,
+        "version": crate::VERSION,
+        "last_check": now,
+        "restart_count": policy.restart_count,
+        "last_restart": policy.last_restart,
+        "restarts": policy.restarts,
+        "stopped": true,
+    });
+    let tmp = dir.join("watchdog-status.json.tmp");
+    if std::fs::write(&tmp, value.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, status_path(dir));
+    }
+}
+
+pub fn version_line() -> String {
+    format!("muse-host-agent {}", crate::VERSION)
+}
+
+/// Plain-text self check for `--doctor`: every fact a user or a
+/// Muse needs to see why the agent is or is not reachable,
+/// without opening the dashboard. Read-only, binds nothing, the
+/// one network touch is the same localhost poll the watchdog
+/// uses. Never prints key material.
+pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
+    let port = port_arg.unwrap_or_else(|| config_port(dir));
+    let now = now_unix();
+    let status = read_status(dir);
+    let healthy = poll_healthy(port);
+    let mut lines = vec![
+        version_line(),
+        format!("agent_dir: {}", dir.display()),
+        format!("port: {port}"),
+        format!("boot_id: {}", current_boot_id()),
+        format!(
+            "dashboard: {}",
+            if healthy {
+                "answering on 127.0.0.1"
+            } else {
+                "not answering"
+            }
+        ),
+        format!(
+            "watchdog: {} (pid {}, version {}, restarts {}, last_restart {:?})",
+            if status.running(now) {
+                "running"
+            } else {
+                "not running"
+            },
+            status.pid,
+            if status.version.is_empty() {
+                "unknown"
+            } else {
+                &status.version
+            },
+            status.restart_count,
+            status.last_restart
+        ),
+        format!(
+            "stop_flag: {}",
+            if stop_flag_active(dir, now) {
+                "active, intentional stop this boot; start the agent by hand to re-arm"
+            } else {
+                "none"
+            }
+        ),
+        format!(
+            "update_pause: {}",
+            flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
+        ),
+        format!("config_present: {}", dir.join("config.json").exists()),
+        format!("log: {}", log_path(dir).display()),
+    ];
+    #[cfg(windows)]
+    {
+        let autostart = crate::win::autostart_status();
+        lines.push(format!("autostart: {}", autostart.state));
+        if let Some(command) = &autostart.run_command {
+            lines.push(format!("autostart_command: {command}"));
+        }
+        lines.push(format!("elevated: {}", crate::win::is_elevated()));
+    }
+    lines.join("\n")
 }
 
 fn log_line(dir: &Path, message: &str) {
@@ -540,14 +763,14 @@ pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
     );
     loop {
         let now = now_unix();
-        let stop = stop_flag(dir).exists();
+        let stop = stop_flag_active(dir, now);
         let paused = flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
             || flag_fresh(&grace_flag(dir), now, GRACE_MAX_AGE_SECS);
         let healthy = !stop && !paused && poll_healthy(port);
         match policy.on_poll(now, healthy, stop, paused) {
             Action::ExitStop => {
                 log_line(dir, "watchdog stop flag seen, exiting");
-                write_status(dir, &policy, now);
+                write_status_stopped(dir, &policy, now);
                 std::process::exit(0);
             }
             Action::Restart => {
@@ -586,7 +809,7 @@ pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
             );
             std::process::exit(0);
         }
-        std::thread::sleep(Duration::from_secs(POLL_SECS));
+        std::thread::sleep(Duration::from_secs(poll_delay_secs(healthy, paused)));
     }
 }
 
@@ -608,13 +831,54 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_starts_agent_after_two_failures() {
-        // Autostart path: watchdog first, no agent yet.
+    fn cold_start_starts_agent_on_first_failure() {
+        // Autostart path: watchdog first, no agent yet. Cold start
+        // spawns at once instead of waiting out poll intervals.
         let mut p = policy();
-        assert_eq!(p.on_poll(0, false, false, false), Action::Wait);
-        assert_eq!(p.on_poll(15, false, false, false), Action::Restart);
+        assert_eq!(p.on_poll(0, false, false, false), Action::Restart);
         assert_eq!(p.restart_count, 1);
-        assert_eq!(p.last_restart, Some(15));
+        assert_eq!(p.last_restart, Some(0));
+    }
+
+    #[test]
+    fn poll_cadence_fast_while_down_slow_while_healthy() {
+        assert_eq!(poll_delay_secs(true, false), POLL_SECS);
+        assert_eq!(poll_delay_secs(false, false), FAST_POLL_SECS);
+        assert_eq!(poll_delay_secs(false, true), 5);
+    }
+
+    #[test]
+    fn stop_flag_scoped_to_one_boot() {
+        let now = 2_000_000;
+        // Same boot: intentional, honored.
+        assert!(!stop_flag_is_stale(
+            "1999900\nboot-1900000\n",
+            "boot-1900000",
+            now
+        ));
+        // Small clock step between write and read: still honored.
+        assert!(!stop_flag_is_stale(
+            "1999900\nboot-1900060\n",
+            "boot-1900000",
+            now
+        ));
+        // Previous boot: stale, autostart wins after reboot.
+        assert!(stop_flag_is_stale(
+            "1800000\nboot-1700000\n",
+            "boot-1900000",
+            now
+        ));
+        // Old timestamp-only format from before this boot: stale.
+        assert!(stop_flag_is_stale("1800000\n", "boot-1900000", now));
+        // Old format written this boot: honored.
+        assert!(!stop_flag_is_stale("1999900\n", "boot-1900000", now));
+        // Garbage and ancient flags never stop supervision forever.
+        assert!(stop_flag_is_stale("junk", "boot-1900000", now));
+        assert!(stop_flag_is_stale(
+            &format!("{}\nboot-1900000\n", now - 8 * 24 * 3600),
+            "boot-1900000",
+            now
+        ));
     }
 
     #[test]

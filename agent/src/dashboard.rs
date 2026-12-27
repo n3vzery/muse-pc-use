@@ -115,6 +115,50 @@ pub(crate) fn terminal_html(state: &State) -> String {
     }
 }
 
+/// Default approval timeout in seconds, mirrors server.rs
+/// (MUSE_PC_USE_APPROVAL_TIMEOUT_SECS overrides it there). Each
+/// pending approval carries its server creation stamp and
+/// timeout, so the card countdown is exact even when the
+/// dashboard is opened halfway through the wait.
+pub(crate) const APPROVAL_TIMEOUT_SECS_DEFAULT: u64 = 120;
+
+pub(crate) fn approval_countdown_label(remaining_secs: u64) -> String {
+    if remaining_secs == 0 {
+        "auto-rejects now if not answered".to_string()
+    } else {
+        format!("auto-rejects in {remaining_secs} s if not answered")
+    }
+}
+
+/// Copy-paste setup prompt for the user's Muse: hostname, exact
+/// connector values and the order of steps, never the pairing key
+/// (the key goes into the connector card only, not chat). Pure,
+/// unit tested.
+pub(crate) fn setup_prompt(dns: Option<&str>, port: u16) -> String {
+    match dns {
+        Some(dns) => format!(
+            "Set up muse-pc-use on my PC. The agent dashboard is at \
+             http://127.0.0.1:{port}/ and Tailscale Serve publishes it at \
+             https://{dns} . Connector card values: api_hosts is exactly \
+             {dns} (bare hostname, no https://), auth is the pairing key \
+             I paste into the card myself, never in chat. First call \
+             health and report version, mode, autostart and watchdog \
+             state. Do not change the mode; Approve is the default and \
+             mutating calls wait for my click in the dashboard."
+        ),
+        None => format!(
+            "Set up muse-pc-use on my PC. The agent dashboard is at \
+             http://127.0.0.1:{port}/ . Tailscale is not detected yet: \
+             walk me through installing Tailscale, logging in, approving \
+             the Muse device in my tailnet and running \
+             tailscale serve --bg http://127.0.0.1:{port} . The dashboard \
+             Connection checklist re-checks every minute and will show \
+             the exact hostname for the connector card api_hosts value. \
+             The pairing key goes into the connector card only, never \
+             in chat."
+        ),
+    }
+}
 
 /// Connection checklist for the dashboard: one screen, every setup
 /// step with its live status, so the longest stage (Tailscale) is
@@ -135,9 +179,9 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
                 escape_html(&state.tailscale_state)
             )));
             match state.tailscale_serve {
-                Some(true) => items.push_str(&done(
-                    "Serve publishes this agent inside your tailnet",
-                )),
+                Some(true) => {
+                    items.push_str(&done("Serve publishes this agent inside your tailnet"))
+                }
                 _ => items.push_str(&todo(format!(
                     "Publish the agent inside the tailnet, one command:<br>\
                      <code>tailscale serve --bg http://127.0.0.1:{}</code>",
@@ -158,8 +202,8 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
         }
         None => {
             items.push_str(&todo(format!(
-                "Install Tailscale and log in on this PC (status here: {}), \
-                 then restart the agent so this checklist re-checks",
+                "Install Tailscale and log in on this PC (status here: {}). \
+                 This checklist re-checks every minute, no agent restart needed",
                 escape_html(&state.tailscale_state)
             )));
             items.push_str(&todo(format!(
@@ -167,11 +211,14 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
                  <code>tailscale serve --bg http://127.0.0.1:{}</code>",
                 state.port
             )));
-            items.push_str(&todo(
+            items.push_str(&todo(format!(
                 "Connector card hostname appears here once Tailscale is \
-                 detected: the bare name.tailnet.ts.net, no https://"
-                    .to_string(),
-            ));
+                 detected: the bare name.tailnet.ts.net, no https://\
+                 <span class=\"code-row\"><button type=\"button\" onclick=\"copyText('setup-prompt',this)\">{} Copy setup prompt for Muse</button></span>\
+                 <pre id=\"setup-prompt\" class=\"setup-prompt\">{}</pre>",
+                icon("copy"),
+                escape_html(&setup_prompt(None, state.port))
+            )));
         }
     }
     items.push_str(&todo(
@@ -308,29 +355,68 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                 .preview
                 .as_ref()
                 .map(|preview| {
-                    format!("<pre class=\"block\">{}</pre>", escape_html(preview))
+                    format!(
+                        "<pre class=\"block\" id=\"approval-preview-{}\">{}</pre>",
+                        p.id,
+                        escape_html(preview)
+                    )
                 })
                 .unwrap_or_default();
+            // Copy targets the full card text, not the redacted
+            // one-line summary.
+            let copy_target = if p.preview.is_some() {
+                format!("approval-preview-{}", p.id)
+            } else {
+                format!("approval-text-{}", p.id)
+            };
+            let remaining = (p.created_unix + p.timeout_secs).saturating_sub(now_unix());
+            let session_button = if p.pattern == "session approval not available for this call" {
+                String::new()
+            } else {
+                format!(
+                    "<button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session: {}</button>",
+                    escape_html(&p.pattern)
+                )
+            };
             format!(
                 "<section class=\"panel approval\"><h2>{} Approval needed: {}</h2>\
-                 <code class=\"block\">{}</code>{preview_html}\
+                 <pre class=\"block approval-text\" id=\"approval-text-{}\">{}</pre>\
+                 <p class=\"muted\">Session approval would cover: <code>{}</code>. \
+                 <span class=\"approval-countdown\" data-approval-id=\"{}\" data-remaining-secs=\"{}\">{}</span></p>\
+                 {preview_html}\
                  <div class=\"row\">\
+                 <button type=\"button\" onclick=\"copyText('{copy_target}',this)\">{} Copy full text</button>\
                  <form method=\"post\" action=\"/dashboard/approve\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"id\" value=\"{}\">\
                  <button type=\"submit\" class=\"primary\" name=\"decision\" value=\"once\">{} Approve once</button>\
-                 <button type=\"submit\" name=\"decision\" value=\"session\">Approve for this session: {}</button>\
+                 {session_button}\
                  <button type=\"submit\" class=\"danger\" name=\"decision\" value=\"reject\">Reject</button>\
                  </form></div></section>",
                 icon("shield"),
                 escape_html(&p.tool),
+                p.id,
                 escape_html(&p.summary),
+                escape_html(&p.pattern),
+                p.id,
+                remaining,
+                approval_countdown_label(remaining),
+                icon("copy"),
                 p.id,
                 icon("check"),
-                escape_html(&p.pattern)
             )
         })
         .collect();
+    let degraded_html = match state.jobs.degraded_reason() {
+        Some(reason) => format!(
+            "<section class=\"panel alert\"><h2>{} Degraded: job journal</h2>\
+             <p>{}</p><p class=\"muted\">Job ids were preserved, not reset. \
+             Health reports the same state under jobs.degraded.</p></section>",
+            icon("activity"),
+            escape_html(&reason)
+        ),
+        None => String::new(),
+    };
     let autostart_html = if !state.config.autostart_asked {
         format!(
             "<p>Start muse-pc-use with Windows? Autostart launches the \
@@ -341,16 +427,51 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
              <button type=\"submit\" name=\"enabled\" value=\"0\">No thanks</button></form></div>"
         )
     } else {
-        let enabled = autostart_enabled();
+        // Truthful state: Run entry path, --watchdog flag and the
+        // StartupApproved switch Windows itself honors. "On" here
+        // means Windows will really launch this exe at logon.
+        #[cfg(windows)]
+        let (state_label, detail, fix_label) = {
+            let status = crate::win::autostart_status();
+            let detail = match status.state {
+                "on" => "Run entry points at this exe with --watchdog, Windows Startup has it enabled.".to_string(),
+                "disabled_by_windows" => "Run entry exists but Windows Startup (Task Manager or Settings, Apps, Startup) has it disabled, so it never launches. Turn on rewrites both.".to_string(),
+                "stale_path" => format!(
+                    "Run entry points at another exe ({}), not this install, so logon starts the wrong copy or nothing. Turn on rewrites it.",
+                    escape_html(status.run_command.as_deref().unwrap_or(""))
+                ),
+                "no_watchdog_flag" => "Run entry starts the agent without the watchdog first. It still works, the agent spawns a watchdog, but revival after a crash is weaker. Turn on rewrites it.".to_string(),
+                _ => "No Run entry. The agent only runs when started by hand.".to_string(),
+            };
+            (
+                status.state,
+                detail,
+                if status.is_on() {
+                    "Turn off"
+                } else {
+                    "Turn on"
+                },
+            )
+        };
+        #[cfg(not(windows))]
+        let (state_label, detail, fix_label) = (
+            if autostart_enabled() { "on" } else { "off" },
+            "Autostart is Windows only.".to_string(),
+            if autostart_enabled() {
+                "Turn off"
+            } else {
+                "Turn on"
+            },
+        );
+        let enabled = state_label == "on";
         format!(
-            "<p>Autostart is <strong>{}</strong> (per-user Run key, no admin; \
+            "<p>Autostart is <strong>{state_label}</strong> (per-user Run key, no admin; \
              it launches the watchdog, which starts the agent).</p>\
+             <p class=\"muted\">{detail}</p>\
              <div class=\"row\"><form method=\"post\" action=\"/dashboard/autostart\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
-             <button type=\"submit\" name=\"enabled\" value=\"{}\">{}</button></form></div>",
-            if enabled { "on" } else { "off" },
-            if enabled { "0" } else { "1" },
-            if enabled { "Turn off" } else { "Turn on" }
+             <button type=\"submit\" name=\"enabled\" value=\"{}\">{fix_label}</button></form></div>",
+            if enabled { "0" } else { "1" }
         )
     };
     let allowlist_items: String = state
@@ -388,7 +509,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         "<form method=\"post\" action=\"/dashboard/approval-rules\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <textarea name=\"rules\" rows=\"4\" style=\"width:100%\" \
-         placeholder=\"allow run_command git *\" aria-label=\"Approval rules\">{}</textarea>\
+         placeholder=\"allow run_command git status *\" aria-label=\"Approval rules\">{}</textarea>\
          <div class=\"row\"><button type=\"submit\">Save rules</button></div></form>\
          <p class=\"muted\">One per line: allow or deny, tool, glob pattern over \
          the command or path. Deny wins. Example: deny write_file C:\\Users\\you\\docs\\*</p>",
@@ -451,11 +572,26 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
             Some(unix) => format!("last restart at unix time {unix}"),
             None => "no restarts yet".to_string(),
         };
+        let stop_note = if watchdog::stop_flag_active(&state.agent_dir, now) {
+            " An intentional stop flag is active for this boot: supervision \
+              stays off until the agent is started by hand or the PC reboots."
+        } else {
+            ""
+        };
+        let version_note = if status.running(now)
+            && !status.version.is_empty()
+            && status.version != VERSION
+        {
+            format!(" Watchdog runs version {}, agent is {VERSION}; it hands over to the new exe once the agent answers.", escape_html(&status.version))
+        } else {
+            String::new()
+        };
         format!(
             "<p>Watchdog is <strong>{}</strong>{}. It polls this dashboard \
-             every {} seconds and restarts the agent if it dies or hangs, \
-             {} restarts so far, {last}. Log: <code>watchdog.log</code> in \
-             the agent folder.</p>\
+             every {} seconds (every {} seconds while the agent is down) and \
+             restarts the agent if it dies or hangs, {} restarts so far, {last}. \
+             The agent revives a dead watchdog in return. Log: \
+             <code>watchdog.log</code> in the agent folder.{stop_note}{version_note}</p>\
              <div class=\"row\"><form method=\"post\" action=\"/dashboard/stop\" \
              onsubmit=\"return confirm('Stop the agent and the watchdog? Muse loses access until you start the agent again.')\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -467,6 +603,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                 String::new()
             },
             watchdog::POLL_SECS,
+            watchdog::FAST_POLL_SECS,
             status.restart_count,
             icon("power")
         )
@@ -541,7 +678,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <p class=\"sub\" id=\"resources-line\">{resources_line}</p></div></div>\
          <span class=\"mode-pill m-{mode}\" id=\"mode-pill\">{mode_label}</span></header>\
          <main>\
-         <div id=\"pending-approvals\">{pending_cards}</div>{pairing}\
+         <div id=\"pending-approvals\">{pending_cards}</div>{degraded_html}{pairing}\
          <div class=\"grid\"><div class=\"stack\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
@@ -593,21 +730,58 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
 /// A fragment holding the focused element is left alone until blur.
 pub(crate) const DASHBOARD_JS: &str = r#"
 function copyText(id, btn) {
-  var t = document.getElementById(id).textContent;
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(t).then(function () {
-      var old = btn.textContent;
-      btn.textContent = 'Copied';
-      setTimeout(function () { btn.textContent = old; }, 1200);
-    });
+  var el = document.getElementById(id);
+  if (!el) { return; }
+  var t = el.textContent;
+  var old = btn.textContent;
+  function done(ok) {
+    btn.textContent = ok ? 'Copied' : 'Copy failed';
+    setTimeout(function () { btn.textContent = old; }, 1200);
   }
+  function fallback() {
+    var ta = document.createElement('textarea');
+    ta.value = t;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    done(ok);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(t).then(function () { done(true); }, fallback);
+  } else {
+    fallback();
+  }
+}
+var approvalDeadlines = {};
+function tickApprovalCountdowns() {
+  var now = Date.now();
+  document.querySelectorAll('.approval-countdown').forEach(function (el) {
+    var id = el.getAttribute('data-approval-id');
+    if (!approvalDeadlines[id]) {
+      var remaining = parseInt(el.getAttribute('data-remaining-secs'), 10);
+      approvalDeadlines[id] = now + (isNaN(remaining) ? 120 : remaining) * 1000;
+    }
+    var left = Math.ceil((approvalDeadlines[id] - now) / 1000);
+    el.textContent = left > 0
+      ? 'auto-rejects in ' + left + ' s if not answered'
+      : 'auto-rejects now if not answered';
+  });
+}
+setInterval(tickApprovalCountdowns, 1000);
+function normalizeFragment(html) {
+  return html.replace(/auto-rejects[^<]*/g, 'auto-rejects')
+    .replace(/data-remaining-secs="\d+"/g, 'data-remaining-secs=""');
 }
 function swapFragment(id, doc) {
   var cur = document.getElementById(id);
   var nxt = doc.getElementById(id);
   if (!cur || !nxt) { return; }
   if (cur.contains(document.activeElement)) { return; }
-  if (cur.innerHTML !== nxt.innerHTML) {
+  if (normalizeFragment(cur.innerHTML) !== normalizeFragment(nxt.innerHTML)) {
     var open = [];
     cur.querySelectorAll('details').forEach(function (d, i) { if (d.open) { open.push(i); } });
     cur.innerHTML = nxt.innerHTML;
@@ -668,6 +842,7 @@ function refreshDashboard() {
         if (pill.textContent !== nextPill.textContent) { pill.textContent = nextPill.textContent; }
       }
       swapFragment('pending-approvals', doc);
+      tickApprovalCountdowns();
       swapFragment('mode-panel', doc);
       swapFragment('tailscale-status', doc);
       syncText('tunnel-summary', doc);
@@ -783,6 +958,12 @@ padding:6px 0;border-bottom:1px solid var(--line)}
 .add-row input{flex:1;min-width:0;font:inherit;font-size:14px;min-height:40px;
 padding:8px 12px;border-radius:var(--radius);border:1px solid var(--line);
 background:var(--panel);color:var(--ink)}
+.setup-prompt{display:none}
+pre.block{display:block;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);padding:10px 12px;margin:8px 0;
+white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:13px}
+.approval-text{max-height:240px;overflow:auto}
+.approval-countdown{font-weight:600;color:var(--turbo)}
 .log{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;
 white-space:pre-wrap;word-break:break-word;max-height:190px;overflow:auto;
 scrollbar-width:thin}
@@ -846,3 +1027,31 @@ pub(crate) fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[cfg(test)]
+mod dashboard_tests {
+    use super::{approval_countdown_label, setup_prompt};
+
+    #[test]
+    fn setup_prompt_carries_hostname_never_key() {
+        let prompt = setup_prompt(Some("pc.tail1234.ts.net"), 8765);
+        assert!(prompt.contains("pc.tail1234.ts.net"));
+        assert!(prompt.contains("api_hosts is exactly pc.tail1234.ts.net"));
+        assert!(prompt.contains("never in chat"));
+        assert!(!prompt.contains("Bearer"));
+        let no_dns = setup_prompt(None, 8765);
+        assert!(no_dns.contains("tailscale serve --bg http://127.0.0.1:8765"));
+        assert!(no_dns.contains("re-checks every minute"));
+    }
+
+    #[test]
+    fn countdown_label() {
+        assert_eq!(
+            approval_countdown_label(90),
+            "auto-rejects in 90 s if not answered"
+        );
+        assert_eq!(
+            approval_countdown_label(0),
+            "auto-rejects now if not answered"
+        );
+    }
+}

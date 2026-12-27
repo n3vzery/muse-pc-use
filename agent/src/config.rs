@@ -48,13 +48,20 @@ pub(crate) struct Config {
     /// config change, not a hunt through the code. See SPEC.md.
     #[serde(default)]
     pub(crate) crypto: CryptoConfig,
-    /// Persisted approval rules, dashboard-edited only. Deny wins
-    /// over allow and over session approvals.
+    /// Persisted approval rules, dashboard-edited only. A deny
+    /// rule is a hard block in every mode, Turbo included, with
+    /// no approval card. An allow rule skips the card only for
+    /// non-destructive calls; it never overrides a deny rule or
+    /// a destructive call.
     #[serde(default)]
     pub(crate) approval_rules: Vec<ApprovalRule>,
     /// Self-host relay (optional): outbound long-poll to the
-    /// owner's own relay. Token is a relay credential, separate
-    /// from the pairing key, never logged or rendered back.
+    /// owner's own relay. relay_token is the per-agent relay
+    /// token, bound to relay_id on the relay (RELAY_AGENT_TOKENS
+    /// there). The relay client token is a different secret held
+    /// by the relay and the client only; it is never stored in
+    /// this config. Neither token is the pairing key, and the
+    /// agent token is never logged or rendered back.
     #[serde(default)]
     pub(crate) relay_url: String,
     #[serde(default)]

@@ -2,10 +2,14 @@ use crate::*;
 
 /// Self-host relay client: the agent dials OUT to the owner's own
 /// relay and long-polls for queued requests, so no inbound port
-/// opens on the PC. The relay token authenticates agent and
-/// client to the relay; the pairing key still travels end to end
-/// in Authorization and is checked by this agent, so the relay
-/// alone cannot call tools.
+/// opens on the PC. The token in the agent config is the
+/// per-agent relay token, bound to this agent id on the relay;
+/// the client token is a different secret and never lives here.
+/// The pairing key still travels end to end in Authorization
+/// and is checked by this agent, so the relay alone cannot call
+/// tools. Relayed requests dispatch with TransportOrigin::Relay
+/// and an allowlisted header set, so spoofed Host, Origin or
+/// forwarding headers cannot reach the dashboard.
 pub(crate) fn supervise(state: std::sync::Arc<Mutex<State>>) {
     loop {
         let (url, token, id) = {
@@ -60,14 +64,16 @@ fn poll_once(
                         h[1].as_str()?.to_string(),
                     ))
                 })
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("x-relay-token"))
                 .collect()
         })
         .unwrap_or_default();
+    // Strip everything outside the forwarded-header allowlist
+    // again here: the relay already filters, but the agent does
+    // not trust it to keep Host or Origin spoofing out.
     let request = HttpRequest {
         method: job["method"].as_str().unwrap_or("GET").to_string(),
         url: job["path"].as_str().unwrap_or("/").to_string(),
-        headers,
+        headers: sanitize_forwarded_headers(&headers),
         body: job["body"].as_str().unwrap_or("").to_string(),
     };
     // Dispatch on a fresh thread so a long tool or approval wait
@@ -75,8 +81,9 @@ fn poll_once(
     let state = state.clone();
     let url = url.to_string();
     let token = token.to_string();
+    let id = id.to_string();
     std::thread::spawn(move || {
-        let resp = handle(&state, &request);
+        let resp = handle_with_origin(&state, &request, TransportOrigin::Relay);
         let payload = serde_json::json!({
             "status": resp.status,
             "headers": resp.headers,
@@ -89,6 +96,7 @@ fn poll_once(
         let _ = agent
             .post(&format!("{url}/agent/respond/{request_id}"))
             .header("X-Relay-Token", &token)
+            .header("X-Agent-Id", &id)
             .send_json(payload);
     });
     Ok(())

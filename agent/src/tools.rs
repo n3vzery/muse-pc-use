@@ -58,6 +58,7 @@ pub(crate) fn is_gui_tool(tool: &str) -> bool {
             | "clipboard_get"
             | "clipboard_set"
             | "list_monitors"
+            | "wait_for_visual_change"
     )
 }
 
@@ -65,13 +66,14 @@ pub(crate) fn tool_is_read(tool: &str) -> Option<bool> {
     match tool {
         "health" | "screenshot" | "list_windows" | "list_dir" | "read_file" | "stat"
         | "search_files" | "grep_files" | "command_output" | "update_check" | "term_read"
-        | "term_status" | "job_status" | "job_output" | "list_processes" | "watch_poll"
-        | "ui_tree" | "find_element" | "clipboard_get" | "list_monitors" => Some(true),
+        | "term_status" | "job_list" | "job_status" | "job_output" | "list_processes" | "watch_poll"
+        | "ui_tree" | "find_element" | "clipboard_get" | "list_monitors"
+        | "checkpoint_list" | "glob_files" | "history" | "wait_for_visual_change" => Some(true),
         "click" | "type_text" | "key" | "move_mouse" | "scroll" | "write_file" | "edit_file"
         | "create_dir" | "delete_file" | "run_command" | "self_update" | "term_start"
         | "term_send" | "term_interrupt" | "term_stop" | "job_start" | "job_cancel"
         | "kill_process" | "watch_start" | "watch_stop" | "click_element" | "type_element"
-        | "batch" | "clipboard_set" | "undo_last" => Some(false),
+        | "batch" | "clipboard_set" | "undo_last" | "batch_edit" | "undo_to" => Some(false),
         _ => None,
     }
 }
@@ -83,8 +85,24 @@ pub(crate) fn tool_is_read(tool: &str) -> Option<bool> {
 /// sandbox: shell still runs as the user (see SECURITY.md), Turbo
 /// stays bypass by the user's explicit choice.
 pub(crate) fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
-    if tool == "delete_file" || tool == "kill_process" {
+    if tool == "delete_file"
+        || tool == "kill_process"
+        || tool == "undo_last"
+        || tool == "undo_to"
+    {
+        // Undo overwrites the current file and can delete a file
+        // created since the checkpoint, so it asks like a delete
+        // in Auto and allow rules cannot skip its card.
         return true;
+    }
+    if tool == "self_update" {
+        // A downgrade is destructive in its own right. A normal
+        // self_update still always gets a card in Approve and
+        // Auto (approval_gate), allow rules cannot skip it.
+        return body
+            .get("allow_downgrade")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     }
     if tool != "run_command" && tool != "term_send" && tool != "job_start" {
         return false;
@@ -230,12 +248,85 @@ pub(crate) fn approval_subject(tool: &str, body: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        "term_start" => body
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .filter(|cwd| !cwd.trim().is_empty())
+            .unwrap_or(tool)
+            .to_string(),
+        "batch_edit" => body
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .map(|edits| {
+                edits
+                    .iter()
+                    .filter_map(|edit| edit.get("path").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|paths| !paths.is_empty())
+            .unwrap_or_else(|| tool.to_string()),
+        "undo_to" => body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(tool)
+            .to_string(),
+        "click_element" | "type_element" => body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(tool)
+            .to_string(),
         _ => body
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(tool)
             .to_string(),
     }
+}
+
+/// Persisted form of a shell command: first token, length and a
+/// short hash only. The full command can carry tokens, passwords
+/// and headers, so it never reaches the action log, history or
+/// the job journal. The first token itself is dropped when it
+/// looks like an assignment or a credentialed URL.
+pub(crate) fn redacted_command(command: &str) -> String {
+    // Already in redacted form (a journal entry loaded back):
+    // keep it byte for byte instead of re-redacting the summary.
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    if parts.len() == 3
+        && parts[1]
+            .strip_prefix("chars=")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        && parts[2].strip_prefix("sha256=").is_some_and(|h| {
+            h.len() == 12 && h.chars().all(|c| c.is_ascii_hexdigit())
+        })
+    {
+        return command.to_string();
+    }
+    let first_raw = command.split_whitespace().next().unwrap_or("");
+    let first = first_raw.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|' | '(' | ')'));
+    let first = if first.is_empty()
+        || first.contains('=')
+        || first.contains('@')
+        || first.contains("://")
+    {
+        "<redacted>"
+    } else {
+        first
+    };
+    let first: String = first
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    format!(
+        "{} chars={} sha256={}",
+        if first.is_empty() { "<redacted>" } else { &first },
+        command.chars().count(),
+        &sha256_hex(command)[..12]
+    )
 }
 
 /// Pattern a session approval remembers: first command token plus
@@ -286,7 +377,7 @@ pub(crate) fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         ),
         "screenshot" => format!(
             "format={} scale={}",
-            body.get("format").and_then(|v| v.as_str()).unwrap_or("png"),
+            body.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg"),
             body.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0)
         ),
         "ui_tree" => format!(
@@ -381,7 +472,7 @@ pub(crate) fn params_summary(tool: &str, body: &serde_json::Value) -> String {
         "run_command" | "job_start" => format!(
             "cwd={} cmd={}",
             body.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-            body.get("command").and_then(|v| v.as_str()).unwrap_or("")
+            redacted_command(body.get("command").and_then(|v| v.as_str()).unwrap_or(""))
         ),
         "job_status" | "job_cancel" => format!(
             "job_id={}",
@@ -434,6 +525,16 @@ pub(crate) fn params_summary(tool: &str, body: &serde_json::Value) -> String {
                 .map(|t| t.chars().count())
                 .unwrap_or(0)
         ),
+        "batch_edit" => {
+            let edits = body.get("edits").and_then(|v| v.as_array());
+            let paths: Vec<String> = edits.map(|a| a.iter().filter_map(|e| e.get("path").and_then(|v| v.as_str()).map(|x| x.to_string())).collect()).unwrap_or_default();
+            format!("edits={} paths={}", edits.map(|a| a.len()).unwrap_or(0), paths.join(","))
+        }
+        "glob_files" => format!("path={} pattern_chars={}", body.get("path").and_then(|v| v.as_str()).unwrap_or(""), body.get("pattern").and_then(|v| v.as_str()).map(|t| t.chars().count()).unwrap_or(0)),
+        "undo_to" => format!("id={}", body.get("id").and_then(|v| v.as_str()).unwrap_or("")),
+        "history" => format!("limit={} tool={}", body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50), body.get("tool").and_then(|v| v.as_str()).unwrap_or("")),
+        "checkpoint_list" | "job_list" => "-".to_string(),
+        "wait_for_visual_change" => format!("timeout_ms={}", body.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000)),
         "self_update" => format!(
             "allow_downgrade={}",
             body.get("allow_downgrade")
@@ -624,9 +725,9 @@ pub(crate) fn run_file_tool(
                 (Some(old), Some(new)) => checked(false).and_then(|p| {
                     // Validate first so a refused edit leaves no
                     // checkpoint behind.
-                    files::edit_preview(&p, old, new)?;
+                    files::edit_preview_opts(&p, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false))?;
                     let checkpointed = files::checkpoint_before(agent_dir, &p, "edit_file");
-                    files::edit_file(&p, old, new).map(|mut v| {
+                    files::edit_file_opts(&p, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false)).map(|mut v| {
                         v["checkpointed"] = serde_json::json!(checkpointed);
                         v
                     })
@@ -652,6 +753,39 @@ pub(crate) fn run_file_tool(
                     .and_then(|_| files::undo_last(agent_dir))
             }
         },
+        "checkpoint_list" => Ok(files::checkpoint_list(agent_dir)),
+        "history" => files::history(agent_dir, body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize, body.get("tool").and_then(|v| v.as_str())),
+        "glob_files" => {
+            let pattern = body.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let max_results = body.get("max_results").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(files::GLOB_DEFAULT_RESULTS);
+            checked(false).and_then(|p| files::glob_files(&p, pattern, max_results, allowlist, agent_dir, bypass))
+        }
+        "undo_to" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match files::checkpoint_peek_paths_to(agent_dir, id) {
+                Ok(targets) => {
+                    for target in &targets { if let Err(e)=files::check_path(allowlist, agent_dir, target, true, bypass) { return Some(Err(e)); } }
+                    files::undo_to(agent_dir, id)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "batch_edit" => {
+            let Some(items) = body.get("edits").and_then(|v| v.as_array()) else {
+                return Some(Err("bad_request: batch_edit needs an edits array".to_string()));
+            };
+            let mut edits = Vec::new();
+            for item in items {
+                let (Some(raw), Some(old), Some(new)) = (item.get("path").and_then(|v| v.as_str()), item.get("old").and_then(|v| v.as_str()), item.get("new").and_then(|v| v.as_str())) else {
+                    return Some(Err("bad_request: each batch edit needs path, old and new".to_string()));
+                };
+                match files::check_path(allowlist, agent_dir, raw, false, bypass) {
+                    Ok(path) => edits.push(files::BatchEdit { path, old: old.to_string(), new: new.to_string(), replace_all: item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false) }),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            files::batch_edit_checkpointed(agent_dir, &edits)
+        }
         "search_files" => {
             let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
             if query.is_empty() {
@@ -836,6 +970,7 @@ pub(crate) fn run_job_tool(
                 }
             }
         }
+        "job_list" => Ok(jobs.list()),
         "job_status" => jobs.status(job_id),
         "job_output" => {
             let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -963,58 +1098,33 @@ pub(crate) fn screenshot_value(
     cursor: (i32, i32),
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let format = body.get("format").and_then(|v| v.as_str()).unwrap_or("png");
-    if format != "png" && format != "jpeg" {
-        return Err("bad_request: screenshot format must be png or jpeg".to_string());
-    }
-    let scale = body.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
-    if !(0.1..=1.0).contains(&scale) {
-        return Err("bad_request: screenshot scale must be between 0.1 and 1.0".to_string());
-    }
-    let quality = body.get("quality").and_then(|v| v.as_u64()).unwrap_or(80);
-    if !(1..=100).contains(&quality) {
-        return Err("bad_request: screenshot quality must be 1..=100".to_string());
-    }
+    let options = gui::parse_screenshot_options(body)?;
     let mut work = frame.clone();
     if let Some(index) = body.get("monitor").and_then(|v| v.as_u64()) {
         let monitors = win_gui::list_monitors();
         let monitor = monitors.get(index as usize).ok_or_else(|| {
-            format!(
-                "bad_request: monitor {index} does not exist, {} monitors",
-                monitors.len()
-            )
+            format!("bad_request: monitor {index} does not exist, {} monitors", monitors.len())
         })?;
         work = gui::crop_rgba(&work, monitor.x, monitor.y, monitor.width, monitor.height)?;
     }
-    // Optional region crop in physical screen pixels, clamped to
-    // the captured frame. Applied after the monitor crop, in the
-    // same screen coordinate space, so a window rect from
-    // list_windows can be passed as-is.
     let region = gui::parse_region(body)?;
     if let Some((x, y, width, height)) = region {
         work = gui::crop_rgba(&work, x, y, width, height)?;
     }
-    let scaled = gui::scale_rgba(&work, scale);
-    let bytes = if format == "jpeg" {
-        gui::encode_jpeg(&scaled, quality as u8)?
-    } else {
-        gui::encode_png(&scaled)?
-    };
+    let encoded = gui::encode_screenshot(&work, &options)?;
     Ok(serde_json::json!({
-        "format": format,
-        "image_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
-        "image_bytes": bytes.len(),
-        "image_width": scaled.width,
-        "image_height": scaled.height,
-        "scale": scale,
+        "format": encoded.format,
+        "image_base64": if encoded.unchanged { String::new() } else { base64::engine::general_purpose::STANDARD.encode(&encoded.bytes) },
+        "image_bytes": encoded.bytes.len(),
+        "image_width": encoded.width,
+        "image_height": encoded.height,
+        "scale": encoded.scale,
+        "hash": encoded.hash,
+        "unchanged": encoded.unchanged,
         "capture_method": frame.method,
         "capture_fallback_reason": frame.fallback_reason,
         "screen": {"x": work.x, "y": work.y, "width": work.width, "height": work.height},
-        "region": if region.is_some() {
-            serde_json::json!({"x": work.x, "y": work.y, "width": work.width, "height": work.height})
-        } else {
-            serde_json::Value::Null
-        },
+        "region": if region.is_some() { serde_json::json!({"x": work.x, "y": work.y, "width": work.width, "height": work.height}) } else { serde_json::Value::Null },
         "cursor": {"x": cursor.0, "y": cursor.1},
         "monitors": win_gui::list_monitors(),
     }))
@@ -1026,6 +1136,20 @@ pub(crate) fn run_gui_tool(tool: &str, body: &serde_json::Value) -> Result<serde
         "screenshot" => {
             let frame = win_gui::capture()?;
             screenshot_value(&frame, win::cursor_pos(), body)
+        }
+        "wait_for_visual_change" => {
+            let baseline = body.get("baseline_hash").and_then(|v| v.as_str());
+            let timeout_ms = body.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10000);
+            let poll_ms = body.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(250);
+            let change = gui::wait_for_visual_change(baseline, timeout_ms, poll_ms, win_gui::capture)?;
+            let mut value = change.to_json();
+            if let Some(frame) = &change.frame {
+                let shot = screenshot_value(frame, win::cursor_pos(), body)?;
+                value["screenshot"] = shot;
+                value["image_base64"] = value["screenshot"]["image_base64"].clone();
+                value["format"] = value["screenshot"]["format"].clone();
+            }
+            Ok(value)
         }
         "list_monitors" => Ok(serde_json::json!({ "monitors": win_gui::list_monitors() })),
         "ui_tree" => {

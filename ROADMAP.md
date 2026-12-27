@@ -395,11 +395,48 @@ shortcut or folder behind.
 Exit criterion: a fresh setup by another Muse hits no silent
 failure and no repeated warning.
 
+## v0.12.0 P0 and quick wins (in progress)
+
+Platform, UX and supply chain slice:
+
+- [x] Truthful autostart: Run entry path and --watchdog flag plus
+      the StartupApproved switch Windows honors, states on, off,
+      disabled_by_windows, stale_path and no_watchdog_flag in the
+      dashboard; enabling rewrites both registry values
+- [x] Boot id helper (wall clock minus uptime) and a stop flag
+      scoped to one boot: a pre-reboot stop no longer silently
+      disables autostart forever, stale flags are cleared and
+      logged, stopped status reports not running at once
+- [x] Agent revives a dead watchdog while it runs; cold start
+      spawns the agent on the first failed poll; polling is 15 s
+      healthy and 2 s while down, revival in about 20 s
+- [x] Dashboard Copy setup prompt carrying the exact hostname,
+      Tailscale checklist re-probes every minute with no agent
+      restart, approval cards show full text, session pattern and
+      an exact auto-reject countdown
+- [x] Supply chain: actions pinned by verified commit SHA, no
+      third-party toolchain action, cargo audit gates build and
+      release, release workflow runs tests before building, build
+      provenance attestations on release exes, Windows version
+      resource linked best-effort
+- [x] docs/clients.md for every client variant, connector/
+      template and SKILL.md for the Muse side
+- [x] --doctor and --version
+- [x] Deny rules block equivalent tools (batch_edit, undo,
+      job/term shell, batch inner actions, health, MCP jobs);
+      self_update always cards in Approve and Auto; shell
+      commands persist redacted only; corrupt job journal
+      quarantines with ids preserved and degraded health
+
+Exit criterion: kill the agent or the watchdog on a real PC and
+health answers again in about 20 s; disable autostart in Task
+Manager and the dashboard says disabled_by_windows, not on.
+
 ## v1.0.0
 
 - [ ] Windows sandbox for shell in Approve and Auto (restricted
       token plus ACLs); Turbo stays bypass by explicit choice
-- [ ] apply_patch multi-file transaction, persistent jobs journal, hooks
+- [ ] apply_patch multi-file transaction, hooks
 - [x] MCP progress notifications and cancellation (v0.11.0, SSE)
 - [ ] Public tunnel or relay mode hardened after a separate security audit
 - [ ] Full docs

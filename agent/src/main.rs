@@ -35,9 +35,8 @@ pub(crate) use config::*;
 pub(crate) use dashboard::*;
 pub(crate) use server::*;
 pub(crate) use tools::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -306,6 +305,11 @@ struct PendingApproval {
     pattern: String,
     /// None while waiting, Some(true) approved, Some(false) rejected.
     decision: Option<bool>,
+    /// When the card was created and its auto-reject timeout, so
+    /// the dashboard countdown is exact from the server stamp
+    /// instead of counting from first sight.
+    created_unix: u64,
+    timeout_secs: u64,
 }
 
 impl State {
@@ -336,7 +340,22 @@ impl State {
     }
 
     fn log(&mut self, tool: &str, params: &str, result: &str) {
-        let line = format!("{} {} {} {}", timestamp(), tool, params, result);
+        // One physical line per action, always: a newline in a
+        // path, folder or summary must not forge extra history
+        // entries in actions.log. Control characters become
+        // spaces; the redacted summaries carry no raw text.
+        let sanitize = |text: &str| -> String {
+            text.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        let line = format!(
+            "{} {} {} {}",
+            timestamp(),
+            sanitize(tool),
+            sanitize(params),
+            sanitize(result)
+        );
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -435,6 +454,14 @@ fn main() {
     // Checked before config load so autostart can start the
     // watchdog first and let it bring the agent up.
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("{}", watchdog::version_line());
+        return;
+    }
+    if args.iter().any(|a| a == "--doctor") {
+        println!("{}", watchdog::doctor_report(&config_dir(), None));
+        return;
+    }
     if args.iter().any(|a| a == "--watchdog") {
         let port = args
             .iter()
@@ -502,7 +529,7 @@ fn main() {
         tailscale_serve: None,
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
-        jobs: std::sync::Arc::new(jobs::JobManager::new()),
+        jobs: std::sync::Arc::new(jobs::JobManager::with_journal(&dir).unwrap_or_else(|e| { eprintln!("muse-host-agent: job journal unavailable, degraded: {e}"); jobs::JobManager::degraded(format!("job journal unavailable: {e}")) })),
         watchers: std::sync::Arc::new(watch::WatchManager::new()),
         update_available: None,
         update_status: "not checked yet".to_string(),
@@ -912,6 +939,24 @@ mod tests {
         assert!(html.contains("term-pill fail"));
         assert!(html.contains("exit 1"));
         assert!(html.contains("term-err"));
+    }
+
+    #[test]
+    fn log_line_cannot_forge_history_entries() {
+        let mut state = test_state();
+        state.log_path = std::env::temp_dir()
+            .join(format!("muse-pc-use-log-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&state.log_path);
+        state.log(
+            "run_command",
+            "cwd=C:\\proj cmd=git chars=3 sha256=0123456789ab\n123 run_command forged ok",
+            "ok\r\nforged",
+        );
+        assert_eq!(state.recent_log.len(), 1);
+        assert!(!state.recent_log[0].contains('\n'));
+        let text = std::fs::read_to_string(&state.log_path).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let _ = std::fs::remove_file(&state.log_path);
     }
 
     #[test]

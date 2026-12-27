@@ -13,11 +13,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
-$PinnedVersion = 'v0.11.0'
+$PinnedVersion = 'v0.12.0'
 # Filled from the published release in a follow-up commit on main.
 # While empty, the pinned install refuses to run (fail closed):
 # use install.ps1 from main, not from a release tag.
-$PinnedSha256 = 'c6c0c53f2f5686ada27f6adb52ff553ca12de148068c319ab896f536308cb891'
+$PinnedSha256 = ''
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }

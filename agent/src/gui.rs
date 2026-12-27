@@ -158,6 +158,269 @@ pub fn encode_jpeg(frame: &RawFrame, quality: u8) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Routine screenshot defaults: JPEG, longest side at most 1280
+/// px. A full-size PNG of a 4K desktop costs more tokens than the
+/// information in it; callers that need detail pass format, scale
+/// or max_dimension=0 (no cap) explicitly.
+pub const SCREENSHOT_DEFAULT_FORMAT: &str = "jpeg";
+pub const SCREENSHOT_DEFAULT_MAX_DIMENSION: u32 = 1280;
+pub const SCREENSHOT_DEFAULT_QUALITY: u8 = 80;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenshotOptions {
+    pub format: String,
+    /// Explicit relative scale, applied before the dimension cap.
+    pub scale: Option<f64>,
+    /// Longest-side cap in px; 0 means no cap.
+    pub max_dimension: u32,
+    pub quality: u8,
+    /// Hash from a previous screenshot: when the frame is
+    /// unchanged, encoding is skipped and the result says so.
+    pub if_hash: Option<String>,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        ScreenshotOptions {
+            format: SCREENSHOT_DEFAULT_FORMAT.to_string(),
+            scale: None,
+            max_dimension: SCREENSHOT_DEFAULT_MAX_DIMENSION,
+            quality: SCREENSHOT_DEFAULT_QUALITY,
+            if_hash: None,
+        }
+    }
+}
+
+/// Parse screenshot params from a tool body. Every field optional;
+/// omitted format is jpeg, omitted max_dimension is 1280.
+pub fn parse_screenshot_options(body: &serde_json::Value) -> Result<ScreenshotOptions, String> {
+    let mut options = ScreenshotOptions::default();
+    if let Some(format) = body.get("format") {
+        let format = format
+            .as_str()
+            .ok_or("bad_request: screenshot format must be png or jpeg")?;
+        if format != "png" && format != "jpeg" {
+            return Err("bad_request: screenshot format must be png or jpeg".to_string());
+        }
+        options.format = format.to_string();
+    }
+    if let Some(scale) = body.get("scale") {
+        let scale = scale
+            .as_f64()
+            .ok_or("bad_request: screenshot scale must be between 0.1 and 1.0")?;
+        if !(0.1..=1.0).contains(&scale) {
+            return Err("bad_request: screenshot scale must be between 0.1 and 1.0".to_string());
+        }
+        options.scale = Some(scale);
+    }
+    if let Some(max_dimension) = body.get("max_dimension") {
+        let value = max_dimension
+            .as_u64()
+            .ok_or("bad_request: screenshot max_dimension must be 0 or at least 64")?;
+        if value != 0 && !(64..=16384).contains(&value) {
+            return Err(
+                "bad_request: screenshot max_dimension must be 0 (no cap) or 64..=16384"
+                    .to_string(),
+            );
+        }
+        options.max_dimension = value as u32;
+    }
+    if let Some(quality) = body.get("quality") {
+        let quality = quality
+            .as_u64()
+            .ok_or("bad_request: screenshot quality must be 1..=100")?;
+        if !(1..=100).contains(&quality) {
+            return Err("bad_request: screenshot quality must be 1..=100".to_string());
+        }
+        options.quality = quality as u8;
+    }
+    if let Some(if_hash) = body.get("if_hash") {
+        if !if_hash.is_null() {
+            let hash = if_hash
+                .as_str()
+                .ok_or("bad_request: screenshot if_hash must be a hash string")?;
+            if hash.is_empty() || hash.chars().count() > 128 {
+                return Err("bad_request: screenshot if_hash must be a hash string".to_string());
+            }
+            options.if_hash = Some(hash.to_string());
+        }
+    }
+    Ok(options)
+}
+
+/// Content hash of a frame (dimensions plus RGBA), hex SHA-256.
+/// Computed on the captured frame before scaling or encoding, so
+/// if_hash comparisons do not depend on format or scale choices.
+pub fn frame_hash(frame: &RawFrame) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(frame.width.to_le_bytes());
+    hasher.update(frame.height.to_le_bytes());
+    hasher.update(&frame.rgba);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Fraction of pixels that differ by more than a small per-channel
+/// tolerance (8/255, absorbs JPEG-ish noise and dithering). None
+/// when dimensions differ, which is itself a change.
+pub fn visual_change_ratio(a: &RawFrame, b: &RawFrame) -> Option<f64> {
+    if a.width != b.width || a.height != b.height {
+        return None;
+    }
+    let pixels = (a.width as usize).saturating_mul(a.height as usize);
+    if pixels == 0 {
+        return Some(0.0);
+    }
+    let mut changed = 0usize;
+    for i in 0..pixels {
+        let o = i * 4;
+        if (0..3).any(|c| (a.rgba[o + c] as i16 - b.rgba[o + c] as i16).abs() > 8) {
+            changed += 1;
+        }
+    }
+    Some(changed as f64 / pixels as f64)
+}
+
+pub struct EncodedScreenshot {
+    /// Empty when unchanged is true: nothing was encoded.
+    pub bytes: Vec<u8>,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    /// Effective scale from captured pixels to image pixels.
+    pub scale: f64,
+    pub hash: String,
+    pub unchanged: bool,
+}
+
+/// Encode one frame per options. Takes the frame by reference and
+/// owns no lock: the caller clones the frame out of any mutex
+/// first, then encodes here, so a slow JPEG never blocks state.
+/// Region and monitor crops happen before this, on the clone.
+pub fn encode_screenshot(
+    frame: &RawFrame,
+    options: &ScreenshotOptions,
+) -> Result<EncodedScreenshot, String> {
+    let hash = frame_hash(frame);
+    if options.if_hash.as_deref() == Some(hash.as_str()) {
+        return Ok(EncodedScreenshot {
+            bytes: Vec::new(),
+            format: options.format.clone(),
+            width: frame.width,
+            height: frame.height,
+            scale: 1.0,
+            hash,
+            unchanged: true,
+        });
+    }
+    let mut scale = options.scale.unwrap_or(1.0);
+    if options.max_dimension > 0 {
+        let longest = frame.width.max(frame.height) as f64 * scale;
+        if longest > options.max_dimension as f64 {
+            scale *= options.max_dimension as f64 / longest;
+        }
+    }
+    let scaled = scale_rgba(frame, scale);
+    let bytes = if options.format == "jpeg" {
+        encode_jpeg(&scaled, options.quality)?
+    } else {
+        encode_png(&scaled)?
+    };
+    Ok(EncodedScreenshot {
+        bytes,
+        format: options.format.clone(),
+        width: scaled.width,
+        height: scaled.height,
+        scale,
+        hash,
+        unchanged: false,
+    })
+}
+
+pub const WAIT_VISUAL_MAX_TIMEOUT_MS: u64 = 60_000;
+
+pub struct VisualChange {
+    pub changed: bool,
+    pub hash: String,
+    pub baseline_hash: String,
+    pub waited_ms: u64,
+    pub polls: u64,
+    /// The changed frame, for encoding without a second capture.
+    /// None on timeout.
+    pub frame: Option<RawFrame>,
+}
+
+impl VisualChange {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "changed": self.changed,
+            "hash": self.hash,
+            "baseline_hash": self.baseline_hash,
+            "waited_ms": self.waited_ms,
+            "polls": self.polls,
+        })
+    }
+}
+
+/// Poll capture until the frame hash differs from the baseline or
+/// the timeout passes. Baseline None takes the first capture as
+/// the baseline. Timeout caps at 60 s, poll interval clamps to
+/// 50..=5000 ms, client cancellation is honored between polls.
+/// The capture closure owns the platform call, so this stays
+/// testable off Windows.
+pub fn wait_for_visual_change<F>(
+    baseline_hash: Option<&str>,
+    timeout_ms: u64,
+    poll_ms: u64,
+    mut capture: F,
+) -> Result<VisualChange, String>
+where
+    F: FnMut() -> Result<RawFrame, String>,
+{
+    let timeout = std::time::Duration::from_millis(timeout_ms.min(WAIT_VISUAL_MAX_TIMEOUT_MS));
+    let poll = std::time::Duration::from_millis(poll_ms.clamp(50, 5000));
+    let start = std::time::Instant::now();
+    let mut baseline = baseline_hash.map(|h| h.to_string());
+    let mut polls = 0u64;
+    loop {
+        if crate::cancel_requested() {
+            return Err("cancelled: client cancelled the call".to_string());
+        }
+        let frame = capture()?;
+        polls += 1;
+        let hash = frame_hash(&frame);
+        match &baseline {
+            None => baseline = Some(hash.clone()),
+            Some(base) if *base != hash => {
+                return Ok(VisualChange {
+                    changed: true,
+                    hash,
+                    baseline_hash: base.clone(),
+                    waited_ms: start.elapsed().as_millis() as u64,
+                    polls,
+                    frame: Some(frame),
+                });
+            }
+            _ => {}
+        }
+        if start.elapsed() >= timeout {
+            return Ok(VisualChange {
+                changed: false,
+                hash: baseline.clone().unwrap_or(hash),
+                baseline_hash: baseline.unwrap_or_default(),
+                waited_ms: start.elapsed().as_millis() as u64,
+                polls,
+                frame: None,
+            });
+        }
+        std::thread::sleep(poll.min(timeout.saturating_sub(start.elapsed())));
+    }
+}
+
 /// Stable element id from the UIA runtime id plus identifying
 /// fields. The same element re-found in a later tree walk gets the
 /// same id, so click_element can resolve it without holding COM
@@ -576,5 +839,73 @@ mod tests {
         assert!(validate_batch(&big).is_err());
         let long_wait = serde_json::json!({"actions": [{"tool": "wait", "ms": 99999}]});
         assert!(validate_batch(&long_wait).is_err());
+    }
+    #[test]
+    fn screenshot_defaults_jpeg_capped_1280_and_if_hash_skips_encode() {
+        let big = frame(2560, 1440, [40, 80, 120, 255]);
+        let options = parse_screenshot_options(&serde_json::json!({})).unwrap();
+        assert_eq!(options.format, "jpeg");
+        assert_eq!(options.max_dimension, 1280);
+        let encoded = encode_screenshot(&big, &options).unwrap();
+        assert_eq!((encoded.width, encoded.height), (1280, 720));
+        assert_eq!(&encoded.bytes[..2], &[0xFF, 0xD8]);
+        assert!(!encoded.unchanged);
+        // Same frame with its hash: unchanged, no bytes encoded.
+        let mut again = options.clone();
+        again.if_hash = Some(encoded.hash.clone());
+        let skipped = encode_screenshot(&big, &again).unwrap();
+        assert!(skipped.unchanged);
+        assert!(skipped.bytes.is_empty());
+        // A changed frame does not match the old hash.
+        let mut changed = big.clone();
+        changed.rgba[0] = 41;
+        assert!(!encode_screenshot(&changed, &again).unwrap().unchanged);
+        // Explicit opt-outs: png, no cap, explicit scale under cap.
+        let full =
+            parse_screenshot_options(&serde_json::json!({"format": "png", "max_dimension": 0}))
+                .unwrap();
+        let encoded = encode_screenshot(&frame(320, 200, [1, 2, 3, 255]), &full).unwrap();
+        assert_eq!((encoded.width, encoded.height), (320, 200));
+        assert_eq!(&encoded.bytes[..4], &[0x89, b'P', b'N', b'G']);
+        let half = parse_screenshot_options(&serde_json::json!({"scale": 0.5})).unwrap();
+        let encoded = encode_screenshot(&big, &half).unwrap();
+        assert_eq!((encoded.width, encoded.height), (1280, 720));
+        for bad in [
+            serde_json::json!({"format": "gif"}),
+            serde_json::json!({"scale": 2.0}),
+            serde_json::json!({"max_dimension": 10}),
+            serde_json::json!({"quality": 0}),
+            serde_json::json!({"if_hash": 42}),
+        ] {
+            assert!(parse_screenshot_options(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wait_for_visual_change_detects_and_times_out() {
+        let a = frame(8, 8, [0, 0, 0, 255]);
+        let mut b = a.clone();
+        b.rgba[0] = 255;
+        assert_eq!(visual_change_ratio(&a, &a), Some(0.0));
+        assert!(visual_change_ratio(&a, &b).unwrap() > 0.0);
+        assert_eq!(visual_change_ratio(&a, &frame(4, 4, [0, 0, 0, 255])), None);
+
+        // Baseline from first capture, change on the third poll.
+        let frames = std::cell::RefCell::new(vec![b.clone(), a.clone(), a.clone()]);
+        let result =
+            wait_for_visual_change(None, 5_000, 50, || Ok(frames.borrow_mut().pop().unwrap()))
+                .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.polls, 3);
+        assert!(result.frame.is_some());
+        assert_ne!(result.hash, result.baseline_hash);
+
+        // Explicit baseline hash, no change: honest timeout.
+        let baseline = frame_hash(&a);
+        let result = wait_for_visual_change(Some(&baseline), 120, 50, || Ok(a.clone())).unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.hash, baseline);
+        assert!(result.frame.is_none());
+        assert!(result.waited_ms >= 120);
     }
 }

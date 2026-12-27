@@ -152,7 +152,8 @@ both the shell and the owner.
    card you open, and nowhere else. Never in chat.
 5. Choose the mode in the dashboard. Approve is the default and asks
    before every mutating call. Auto runs inside the allowlist and
-   still asks for deletes and dangerous shell commands. Turbo is
+   still asks for deletes, undo, self_update, term_start and
+   dangerous shell commands. Turbo is
    bypass permissions: no approvals, whole disk except the hard deny
    list, and it resets to Approve on agent or PC restart unless the
    user ticked persistent Turbo in the dashboard (off by default,
@@ -253,8 +254,11 @@ shows only the character count, never the sent text.
   600 second run_command ceiling, `job_start` with `cwd` and
   `command` returns a `job_id` immediately; poll `job_status`, page
   output with `job_output` by offset, stop with `job_cancel`. No
-  lifetime cap, at most 8 running at once, jobs die with the agent
-  and on the kill switch, so after an update they are gone.
+  lifetime cap, at most 8 running at once, the kill switch
+  cancels them all. Metadata journals to jobs.json with a
+  redacted command summary: after a restart, finished and
+  interrupted jobs list via job_list with ids still monotonic;
+  output itself is memory only and gone.
   `list_processes` takes an optional `filter` substring and `limit`;
   `kill_process` takes a `pid`, asks in Approve and Auto, and
   refuses system pids and the agent itself.
@@ -344,18 +348,18 @@ shows only the character count, never the sent text.
   self-heal within about a minute. If it does not, the user
   relaunches the agent once and Muse reads `watchdog.log` first.
 
-## Tool list (45 tools, checked against the registry)
+## Tool list (52 tools, checked against the registry)
 
 Read: health, screenshot, list_windows, list_monitors, ui_tree,
 find_element,
 clipboard_get, list_dir, read_file, stat, search_files, grep_files,
 command_output, update_check, term_read, term_status, job_status,
-job_output, list_processes, watch_poll. Mutating: click, move_mouse,
+job_list, job_output, list_processes, watch_poll, checkpoint_list, glob_files, history, wait_for_visual_change. Mutating: click, move_mouse,
 scroll, type_text, key, click_element, type_element, batch,
-clipboard_set, write_file, edit_file, create_dir, delete_file, undo_last,
+clipboard_set, write_file, edit_file, batch_edit, create_dir, delete_file, undo_last, undo_to,
 run_command, self_update, term_start, term_send, term_interrupt,
 term_stop, job_start, job_cancel, kill_process, watch_start,
-watch_stop. REST and MCP expose the same 45; a tool being listed
+watch_stop. REST and MCP expose the same 52; a tool being listed
 does not mean the current mode allows it.
 
 ## v0.8.0 notes: WGC capture
@@ -393,3 +397,32 @@ does not mean the current mode allows it.
   `disk_total_bytes` (system drive) and `agent_uptime_secs`.
   Null means the OS call failed; never invent a number. The
   dashboard header shows the same line and refreshes by polling.
+
+## v0.12 notes: truthful autostart, mutual revival, supply chain
+
+- Autostart state is truthful, not Run-key presence: dashboard
+  reads the Run path and --watchdog flag plus StartupApproved,
+  the switch Task Manager and Settings, Apps, Startup write.
+  States: on, off, disabled_by_windows, stale_path,
+  no_watchdog_flag. Health `autostart` is true only for on.
+  Enabling from the dashboard rewrites both registry values, so
+  it also clears a Task Manager disable.
+- Watchdog polling is 15 s healthy, 2 s while the agent is down;
+  cold start spawns on the first failed poll, revival lands in
+  about 20 s. The agent revives a dead watchdog while it runs
+  (status stale over a minute, no stop flag, no update pause).
+- Intentional stop is scoped to one boot via a boot id in
+  `watchdog-stop.flag`. A flag from before a reboot is stale,
+  cleared and logged; autostart wins after reboot. Same-boot
+  stop still stays stopped until a manual agent launch.
+- Dashboard Connection checklist re-probes Tailscale every
+  minute; never tell the user to restart the agent for a fresh
+  Tailscale login. Copy setup prompt carries the exact hostname
+  and never the pairing key. Approval cards show the full text
+  and an exact countdown from the server stamp (120 s default).
+- `--doctor` and `--version` are wired in main.rs dispatch to
+  watchdog.rs (`doctor_report`, `version_line`).
+- Supply chain: actions SHA-pinned, cargo audit gates build and
+  release, release runs tests first, provenance attestation
+  verifiable with `gh attestation verify`. Client variants:
+  docs/clients.md. Muse connector template: connector/.

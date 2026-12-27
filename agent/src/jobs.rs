@@ -4,15 +4,25 @@
 //! from the request: job_start returns at once, output is retained in
 //! memory with the same paging as command_output, job_status and
 //! job_output poll it, job_cancel kills the process tree. There is
-//! no lifetime cap; cancel is the stop. Jobs die with the agent and
-//! never survive a restart. Output is memory only, never persisted,
-//! and the persisted log carries the command line like run_command,
-//! never output content.
+//! no lifetime cap; cancel is the stop. Output is memory only,
+//! never persisted. With a journal directory the job metadata
+//! (id, pid, redacted command summary, cwd, state, exit code,
+//! output totals, never output content and never the full
+//! command, which can carry secrets) is persisted to jobs.json
+//! in the agent dir, with the next id mirrored to jobs-meta.json
+//! before every snapshot: ids stay monotonic across restarts,
+//! and a job that was running when the agent died comes back
+//! honestly marked interrupted, never as still running or
+//! silently gone. A corrupt journal is quarantined aside, the
+//! highest id in it is recovered by scanning the raw text, and
+//! the manager reports degraded in health and the dashboard
+//! instead of silently resetting ids. Without a journal
+//! (JobManager::new, tests) jobs die with the agent as before.
 
 use crate::files;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +37,8 @@ struct JobState {
     running: bool,
     exit_code: Option<i32>,
     cancelled: bool,
+    /// Loaded from the journal as running when the agent died.
+    interrupted: bool,
     duration: Option<Duration>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -40,12 +52,159 @@ struct Job {
     command: String,
     cwd: String,
     started: Instant,
+    started_unix: u64,
     state: Mutex<JobState>,
+}
+
+/// One journaled job. Metadata only: output content is never
+/// persisted, same rule as the action log.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct JournalEntry {
+    id: u64,
+    pid: u32,
+    command: String,
+    cwd: String,
+    started_unix: u64,
+    state: String,
+    exit_code: Option<i32>,
+    cancelled: bool,
+    duration_secs: Option<f64>,
+    stdout_total_bytes: u64,
+    stderr_total_bytes: u64,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn job_state_name(state: &JobState) -> &'static str {
+    if state.running {
+        "running"
+    } else if state.interrupted {
+        "interrupted"
+    } else if state.cancelled {
+        "cancelled"
+    } else {
+        "finished"
+    }
+}
+
+/// Shared journal handle: the manager writes full snapshots, a
+/// job waiter thread updates only its own entry on finish. One
+/// lock serializes both, and snapshots read live state, so the
+/// last write on disk always carries the newest known states.
+struct Journal {
+    path: PathBuf,
+    meta_path: PathBuf,
+    lock: Mutex<()>,
+}
+
+/// Highest `"id": N` value in raw journal text, for recovering
+/// next_id from a corrupt journal that no longer parses. Also
+/// reads `"next_id": N` from a corrupt meta file.
+fn scan_highest_id(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let mut highest: Option<u64> = None;
+    let mut rest = text;
+    while let Some(pos) = rest.find(&needle) {
+        rest = &rest[pos + needle.len()..];
+        let rest_trimmed = rest.trim_start();
+        let Some(after_colon) = rest_trimmed.strip_prefix(':') else {
+            continue;
+        };
+        let digits: String = after_colon
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(value) = digits.parse::<u64>() {
+            highest = Some(highest.map_or(value, |h: u64| h.max(value)));
+        }
+    }
+    highest
+}
+
+impl Journal {
+    fn write_entries(&self, entries: &[JournalEntry]) -> Result<(), String> {
+        let text =
+            serde_json::to_string(entries).map_err(|e| format!("job journal encode: {e}"))?;
+        let parent = self.path.parent().ok_or("job journal path has no parent")?;
+        let temp = parent.join(format!(".jobs-tmp-{}", std::process::id()));
+        std::fs::write(&temp, text).map_err(|e| format!("job journal write: {e}"))?;
+        std::fs::rename(&temp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("job journal write: {e}")
+        })
+    }
+
+    /// Mirror next_id to the meta file. Written before the
+    /// journal snapshot in persist(), so a crash between the two
+    /// still cannot reuse an id: the meta alone preserves it.
+    fn write_meta(&self, next_id: u64) -> Result<(), String> {
+        let parent = self
+            .meta_path
+            .parent()
+            .ok_or("job journal meta path has no parent")?;
+        let temp = parent.join(format!(".jobs-meta-tmp-{}", std::process::id()));
+        let text = serde_json::json!({"next_id": next_id}).to_string();
+        std::fs::write(&temp, text).map_err(|e| format!("job journal meta write: {e}"))?;
+        std::fs::rename(&temp, &self.meta_path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("job journal meta write: {e}")
+        })
+    }
+
+    /// Update one entry in place. An absent entry is left absent:
+    /// either the start snapshot has not landed yet (it reads live
+    /// state and will carry the finish) or the job was pruned.
+    /// Best effort: a failed finish write leaves the entry running,
+    /// which the next start honestly reports as interrupted.
+    fn persist_job(&self, job: &Job) {
+        let _guard = self.lock.lock().unwrap();
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(mut entries) = serde_json::from_str::<Vec<JournalEntry>>(&text) else {
+            return;
+        };
+        if let Some(slot) = entries.iter().position(|e| e.id == job.id) {
+            entries[slot] = journal_entry(job);
+            let _ = self.write_entries(&entries);
+        }
+    }
+}
+
+fn journal_entry(job: &Job) -> JournalEntry {
+    let state = job.state.lock().unwrap();
+    JournalEntry {
+        id: job.id,
+        pid: job.pid,
+        command: job.command.clone(),
+        cwd: job.cwd.clone(),
+        started_unix: job.started_unix,
+        state: job_state_name(&state).to_string(),
+        exit_code: state.exit_code,
+        cancelled: state.cancelled,
+        duration_secs: state.duration.map(|d| d.as_secs_f64()),
+        stdout_total_bytes: state.stdout_total,
+        stderr_total_bytes: state.stderr_total,
+    }
 }
 
 pub struct JobManager {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
     next_id: Mutex<u64>,
+    journal: Option<Arc<Journal>>,
+    /// Visible degraded state: a corrupt journal was quarantined
+    /// at startup, or the journal is unavailable entirely. Shown
+    /// in health and the dashboard, never silent.
+    degraded: Option<String>,
+    /// True when jobs cannot be journaled at all: job_start is
+    /// refused rather than running untracked with reused ids.
+    journal_blocked: bool,
 }
 
 impl JobManager {
@@ -53,7 +212,182 @@ impl JobManager {
         JobManager {
             jobs: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
+            journal: None,
+            degraded: None,
+            journal_blocked: false,
         }
+    }
+
+    /// Fallback when the journal cannot be opened at all: health
+    /// and the dashboard show degraded, and job_start is refused
+    /// instead of silently resetting ids to 1 in memory.
+    pub fn degraded(reason: String) -> Self {
+        JobManager {
+            jobs: Mutex::new(HashMap::new()),
+            next_id: Mutex::new(1),
+            journal: None,
+            degraded: Some(reason),
+            journal_blocked: true,
+        }
+    }
+
+    pub fn degraded_reason(&self) -> Option<String> {
+        self.degraded.clone()
+    }
+
+    pub fn next_id_value(&self) -> u64 {
+        *self.next_id.lock().unwrap()
+    }
+
+    /// Manager with a persisted journal at agent_dir/jobs.json.
+    /// Existing entries load back: finished and cancelled jobs keep
+    /// their state, a job journaled as running becomes interrupted
+    /// (the agent died under it; its process may or may not still
+    /// exist, the journal does not claim either), and next_id
+    /// continues past the highest journaled id and the meta
+    /// mirror. A corrupt journal or meta file is quarantined
+    /// aside with its ids recovered by scanning the raw text, and
+    /// the manager starts degraded (visible in health and the
+    /// dashboard) with next_id preserved: never a silent reset
+    /// that would reuse ids, and never a dead agent over it.
+    /// Loaded commands are re-redacted, so a journal written by
+    /// an older version with full commands is rewritten clean.
+    pub fn with_journal(agent_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(agent_dir).map_err(|e| format!("job journal dir: {e}"))?;
+        let journal_path = agent_dir.join("jobs.json");
+        let meta_path = agent_dir.join("jobs-meta.json");
+        let mut jobs: HashMap<u64, Arc<Job>> = HashMap::new();
+        let mut next_id = 1u64;
+        let mut degraded: Option<String> = None;
+        // Meta mirror first: it preserves next_id even when the
+        // journal snapshot itself is empty or was pruned.
+        match std::fs::read_to_string(&meta_path) {
+            Ok(text) => {
+                match serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("next_id").and_then(|n| n.as_u64()))
+                {
+                    Some(stored) => next_id = next_id.max(stored),
+                    None => {
+                        if let Some(scanned) = scan_highest_id(&text, "next_id") {
+                            next_id = next_id.max(scanned);
+                        }
+                        degraded = Some(
+                            "job journal meta corrupt, next_id recovered by scan".to_string(),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                degraded = Some(format!("job journal meta unreadable: {e}"));
+            }
+        }
+        match std::fs::read_to_string(&journal_path) {
+            Ok(text) => match serde_json::from_str::<Vec<JournalEntry>>(&text) {
+                Ok(entries) => {
+                    for entry in entries {
+                        next_id = next_id.max(entry.id.saturating_add(1));
+                        let interrupted = entry.state == "running";
+                        jobs.insert(
+                            entry.id,
+                            Arc::new(Job {
+                                id: entry.id,
+                                pid: entry.pid,
+                                command: crate::redacted_command(&entry.command),
+                                cwd: entry.cwd,
+                                started: Instant::now(),
+                                started_unix: entry.started_unix,
+                                state: Mutex::new(JobState {
+                                    running: false,
+                                    exit_code: if interrupted {
+                                        None
+                                    } else {
+                                        entry.exit_code
+                                    },
+                                    cancelled: entry.cancelled,
+                                    interrupted,
+                                    duration: entry
+                                        .duration_secs
+                                        .map(Duration::from_secs_f64),
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    stdout_total: entry.stdout_total_bytes,
+                                    stderr_total: entry.stderr_total_bytes,
+                                }),
+                            }),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(scanned) = scan_highest_id(&text, "id") {
+                        next_id = next_id.max(scanned.saturating_add(1));
+                    }
+                    // Quarantine the corrupt file instead of
+                    // overwriting it: the evidence stays on disk
+                    // and the fresh journal starts clean.
+                    let quarantine = agent_dir.join(format!(
+                        "jobs-corrupt-{}.json",
+                        now_unix()
+                    ));
+                    let quarantined = std::fs::rename(&journal_path, &quarantine).is_ok();
+                    degraded = Some(format!(
+                        "job journal corrupt ({e}), {} next_id preserved at {next_id}",
+                        if quarantined {
+                            format!("quarantined to {}", quarantine.display())
+                        } else {
+                            "quarantine failed,".to_string()
+                        }
+                    ));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                degraded = Some(format!("job journal unreadable: {e}"));
+            }
+        }
+        // Retention cap applies to the loaded history too.
+        while jobs.len() > MAX_RETAINED_JOBS {
+            let Some(oldest) = jobs.keys().min().copied() else {
+                break;
+            };
+            jobs.remove(&oldest);
+        }
+        let manager = JobManager {
+            jobs: Mutex::new(jobs),
+            next_id: Mutex::new(next_id),
+            journal: Some(Arc::new(Journal {
+                path: journal_path,
+                meta_path,
+                lock: Mutex::new(()),
+            })),
+            degraded,
+            journal_blocked: false,
+        };
+        // Persist the interrupted transitions, pruning, redaction
+        // and recovered next_id at once, so a second crash does
+        // not resurrect running entries or lose the recovery.
+        manager.persist()?;
+        Ok(manager)
+    }
+
+    /// Snapshot every job to the journal, atomically. No-op without
+    /// a journal. Reads live state under the journal lock, so the
+    /// last write always reflects the newest known states.
+    fn persist(&self) -> Result<(), String> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let _guard = journal.lock.lock().unwrap();
+        journal.write_meta(self.next_id_value())?;
+        let mut jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
+        jobs.sort_by_key(|j| j.id);
+        let entries: Vec<JournalEntry> = jobs.iter().map(|job| journal_entry(job)).collect();
+        journal.write_entries(&entries)
+    }
+
+    fn journal_handle(&self) -> Option<Arc<Journal>> {
+        self.journal.clone()
     }
 
     /// Start a job. The caller has already allowlist-checked cwd and
@@ -67,6 +401,12 @@ impl JobManager {
         sink: Option<files::OutputSink>,
         on_finish: Option<Arc<dyn Fn(Option<i32>) + Send + Sync>>,
     ) -> Result<serde_json::Value, String> {
+        if self.journal_blocked {
+            return Err(format!(
+                "job journal unavailable, refusing to start untracked jobs: {}",
+                self.degraded.as_deref().unwrap_or("unknown")
+            ));
+        }
         {
             let jobs = self.jobs.lock().unwrap();
             let running = jobs
@@ -108,13 +448,18 @@ impl JobManager {
         let job = Arc::new(Job {
             id,
             pid,
-            command: command.to_string(),
+            // Redacted from birth: the full command lives only
+            // in the spawned process and the local dashboard
+            // Terminal, never in the journal or job status.
+            command: crate::redacted_command(command),
             cwd: cwd.to_string_lossy().to_string(),
             started: Instant::now(),
+            started_unix: now_unix(),
             state: Mutex::new(JobState {
                 running: true,
                 exit_code: None,
                 cancelled: false,
+                interrupted: false,
                 duration: None,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -122,6 +467,26 @@ impl JobManager {
                 stderr_total: 0,
             }),
         });
+        // Insert before the waiter can finish, so every journal
+        // snapshot from here on includes this job.
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            jobs.insert(id, job.clone());
+            // Drop oldest finished jobs past the retention cap.
+            while jobs.len() > MAX_RETAINED_JOBS {
+                let oldest_finished = jobs
+                    .values()
+                    .filter(|j| !j.state.lock().unwrap().running)
+                    .min_by_key(|j| j.id)
+                    .map(|j| j.id);
+                match oldest_finished {
+                    Some(old) => {
+                        jobs.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
         if let Some(pipe) = child.stdout.take() {
             drain(pipe, false, job.clone(), sink.clone());
         }
@@ -129,7 +494,11 @@ impl JobManager {
             drain(pipe, true, job.clone(), sink);
         }
         {
+            // The waiter needs the manager to journal the finish;
+            // a weak self-reference is not available, so the finish
+            // persist goes through a shared journal handle instead.
             let job = job.clone();
+            let journal = self.journal_handle();
             std::thread::spawn(move || {
                 let status = child.wait().ok();
                 let exit_code = status.and_then(|s| s.code());
@@ -139,26 +508,21 @@ impl JobManager {
                     state.exit_code = exit_code;
                     state.duration = Some(job.started.elapsed());
                 }
+                if let Some(journal) = journal {
+                    journal.persist_job(&job);
+                }
                 if let Some(on_finish) = on_finish {
                     on_finish(exit_code);
                 }
             });
         }
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.insert(id, job);
-        // Drop oldest finished jobs past the retention cap.
-        while jobs.len() > MAX_RETAINED_JOBS {
-            let oldest_finished = jobs
-                .values()
-                .filter(|j| !j.state.lock().unwrap().running)
-                .min_by_key(|j| j.id)
-                .map(|j| j.id);
-            match oldest_finished {
-                Some(old) => {
-                    jobs.remove(&old);
-                }
-                None => break,
-            }
+        // Journal the start before answering: an id the caller
+        // holds must survive an agent crash. If the journal write
+        // fails, kill the job rather than run it untracked.
+        if let Err(e) = self.persist() {
+            kill_tree(pid);
+            self.jobs.lock().unwrap().remove(&id);
+            return Err(e);
         }
         Ok(serde_json::json!({
             "job_id": id,
@@ -168,12 +532,23 @@ impl JobManager {
     }
 
     fn get(&self, id: u64) -> Result<Arc<Job>, String> {
-        self.jobs
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| format!("bad_request: no job {id} (jobs die with the agent)"))
+        self.jobs.lock().unwrap().get(&id).cloned().ok_or_else(|| {
+            format!("bad_request: no job {id} (unknown id or pruned from the journal)")
+        })
+    }
+
+    /// Every known job, newest first, including interrupted and
+    /// finished jobs loaded from the journal.
+    pub fn list(&self) -> serde_json::Value {
+        let mut jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.id));
+        serde_json::json!({
+            "jobs": jobs.iter().map(|job| status_json(job)).collect::<Vec<_>>(),
+            "count": jobs.len(),
+            "degraded": self.degraded.is_some(),
+            "degraded_reason": self.degraded,
+            "next_id": self.next_id_value(),
+        })
     }
 
     pub fn status(&self, id: u64) -> Result<serde_json::Value, String> {
@@ -202,6 +577,14 @@ impl JobManager {
             obj.insert("running".to_string(), serde_json::json!(state.running));
             obj.insert("exit_code".to_string(), serde_json::json!(state.exit_code));
             obj.insert("cancelled".to_string(), serde_json::json!(state.cancelled));
+            obj.insert(
+                "interrupted".to_string(),
+                serde_json::json!(state.interrupted),
+            );
+            obj.insert(
+                "state".to_string(),
+                serde_json::json!(job_state_name(&state)),
+            );
         }
         Ok(page)
     }
@@ -219,6 +602,7 @@ impl JobManager {
             state.cancelled = true;
         }
         kill_tree(job.pid);
+        let _ = self.persist();
         Ok(serde_json::json!({
             "job_id": job.id,
             "pid": job.pid,
@@ -241,6 +625,7 @@ impl JobManager {
                 kill_tree(job.pid);
             }
         }
+        let _ = self.persist();
     }
 }
 
@@ -253,8 +638,11 @@ fn status_json(job: &Job) -> serde_json::Value {
         "command": job.command,
         "cwd": job.cwd,
         "running": state.running,
+        "state": job_state_name(&state),
+        "started_unix": job.started_unix,
         "exit_code": state.exit_code,
         "cancelled": state.cancelled,
+        "interrupted": state.interrupted,
         "timed_out": false,
         "duration_secs": duration.as_secs_f64(),
         "stdout_total_bytes": state.stdout_total,
@@ -347,7 +735,8 @@ pub fn list_processes(filter: &str, limit: usize) -> Result<serde_json::Value, S
         });
     }
     processes.sort_by(|a, b| {
-        let mem = |p: &serde_json::Value| p.get("memory_bytes").and_then(|m| m.as_u64()).unwrap_or(0);
+        let mem =
+            |p: &serde_json::Value| p.get("memory_bytes").and_then(|m| m.as_u64()).unwrap_or(0);
         mem(b).cmp(&mem(a))
     });
     let total = processes.len();
@@ -458,7 +847,9 @@ mod tests {
 
     #[test]
     fn job_lifecycle_output_paging() {
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manager = JobManager::new();
         let cwd = std::env::current_dir().unwrap();
         #[cfg(windows)]
@@ -475,7 +866,11 @@ mod tests {
         assert_eq!(page["stdout"].as_str(), Some("hello"));
         assert!(page["next_output_offset"].as_u64().is_some());
         let rest = manager
-            .output(id, page["next_output_offset"].as_u64().unwrap() as usize, None)
+            .output(
+                id,
+                page["next_output_offset"].as_u64().unwrap() as usize,
+                None,
+            )
             .unwrap();
         assert!(rest["stdout"].as_str().unwrap().contains("second"));
         assert!(manager.status(9999).is_err());
@@ -483,7 +878,9 @@ mod tests {
 
     #[test]
     fn job_cancel_kills_tree() {
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manager = JobManager::new();
         let cwd = std::env::current_dir().unwrap();
         #[cfg(windows)]
@@ -501,7 +898,9 @@ mod tests {
 
     #[test]
     fn process_list_shape_and_filter() {
-        let _guard = crate::SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let all = list_processes("", 5).unwrap();
         assert!(all["total"].as_u64().unwrap() > 0);
         let first = &all["processes"][0];
@@ -510,6 +909,157 @@ mod tests {
         assert!(first["memory_bytes"].is_u64());
         let none = list_processes("no-such-process-xyzzy", 5).unwrap();
         assert_eq!(none["total"].as_u64(), Some(0));
+    }
+
+    fn journal_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap()
+                    .join("target")
+                    .join("test-fixtures")
+            });
+        let dir = base.join(format!("muse-pc-use-jobs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn journal_restart_marks_running_interrupted_and_ids_stay_monotonic() {
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = journal_dir("restart");
+        let cwd = std::env::current_dir().unwrap();
+        #[cfg(windows)]
+        let (quick, slow) = ("Write-Output done-job", "Start-Sleep -Seconds 60");
+        #[cfg(not(windows))]
+        let (quick, slow) = ("echo done-job", "sleep 60");
+        let (done_id, running_id) = {
+            let manager = JobManager::with_journal(&dir).unwrap();
+            let done = manager.start(quick, &cwd, None, None).unwrap();
+            let done_id = done["job_id"].as_u64().unwrap();
+            assert_eq!(wait_done(&manager, done_id)["state"], "finished");
+            let running = manager.start(slow, &cwd, None, None).unwrap();
+            let running_id = running["job_id"].as_u64().unwrap();
+            assert!(running_id > done_id);
+            // Simulate the agent dying: drop without cancelling.
+            // The slow job keeps running as an orphan; cancel it
+            // through the reloaded manager is not possible (it is
+            // interrupted, not ours), so kill the pid directly.
+            let pid = running["pid"].as_u64().unwrap() as u32;
+            kill_tree(pid);
+            (done_id, running_id)
+        };
+        // Give the waiter a moment; even if it journaled the kill
+        // as finished, the reload assertions below use a hand-made
+        // running entry for determinism.
+        std::thread::sleep(Duration::from_millis(200));
+        let journal_text = std::fs::read_to_string(dir.join("jobs.json")).unwrap();
+        assert!(
+            !journal_text.contains("done-job"),
+            "neither output nor the full command may persist: {journal_text}"
+        );
+        assert!(journal_text.contains("chars="), "{journal_text}");
+        assert!(journal_text.contains("sha256="), "{journal_text}");
+        let mut entries: Vec<serde_json::Value> = serde_json::from_str(&journal_text).unwrap();
+        for entry in entries.iter_mut() {
+            if entry["id"].as_u64() == Some(running_id) {
+                entry["state"] = serde_json::json!("running");
+                entry["exit_code"] = serde_json::Value::Null;
+            }
+        }
+        std::fs::write(
+            dir.join("jobs.json"),
+            serde_json::to_string(&entries).unwrap(),
+        )
+        .unwrap();
+
+        let manager = JobManager::with_journal(&dir).unwrap();
+        let interrupted = manager.status(running_id).unwrap();
+        assert_eq!(interrupted["state"], "interrupted");
+        assert_eq!(interrupted["interrupted"], true);
+        assert_eq!(interrupted["running"], false);
+        assert!(interrupted["exit_code"].is_null());
+        let done = manager.status(done_id).unwrap();
+        assert_eq!(done["state"], "finished");
+        assert_eq!(done["exit_code"].as_i64(), Some(0));
+        assert_eq!(manager.list()["count"], 2);
+        // Output of a journaled job is gone with the process, and
+        // the totals say what it had produced.
+        let page = manager.output(done_id, 0, None).unwrap();
+        assert_eq!(page["state"], "finished");
+        // Next id continues past the journal, never reuses.
+        let next = manager.start(quick, &cwd, None, None).unwrap();
+        assert_eq!(next["job_id"].as_u64(), Some(running_id + 1));
+        wait_done(&manager, running_id + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_corrupt_quarantines_and_preserves_ids() {
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = journal_dir("corrupt");
+        // Truncated mid-entry: ids 7 and 41 are recoverable by
+        // scanning the raw text even though JSON parsing fails.
+        std::fs::write(
+            dir.join("jobs.json"),
+            "[{\"id\": 7, \"command\": \"echo secret-token\"}, {\"id\":41, \"comm",
+        )
+        .unwrap();
+        let manager = JobManager::with_journal(&dir).unwrap();
+        let reason = manager.degraded_reason().expect("degraded must be visible");
+        assert!(reason.contains("corrupt"), "{reason}");
+        assert_eq!(manager.next_id_value(), 42);
+        assert_eq!(manager.list()["degraded"], true);
+        // The corrupt file is quarantined, not overwritten, and
+        // the fresh journal carries no command text.
+        let quarantined: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("jobs-corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        let journal_text = std::fs::read_to_string(dir.join("jobs.json")).unwrap();
+        assert!(!journal_text.contains("secret-token"), "{journal_text}");
+        // The next job continues at 42, never reuses an id, and
+        // its secret-bearing command stays out of the journal
+        // and the status payload.
+        let cwd = std::env::current_dir().unwrap();
+        #[cfg(windows)]
+        let command = "Write-Output secret-token";
+        #[cfg(not(windows))]
+        let command = "echo secret-token";
+        let started = manager.start(command, &cwd, None, None).unwrap();
+        assert_eq!(started["job_id"].as_u64(), Some(42));
+        let status = wait_done(&manager, 42);
+        assert!(
+            !status["command"].as_str().unwrap().contains("secret-token"),
+            "{status}"
+        );
+        let journal_text = std::fs::read_to_string(dir.join("jobs.json")).unwrap();
+        assert!(!journal_text.contains("secret-token"), "{journal_text}");
+        drop(manager);
+        // Reload: journal is clean again, degraded clears, and
+        // next_id survived through the meta mirror and entries.
+        let manager = JobManager::with_journal(&dir).unwrap();
+        assert!(manager.degraded_reason().is_none());
+        assert_eq!(manager.next_id_value(), 43);
+        assert_eq!(manager.status(42).unwrap()["state"], "finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn degraded_manager_refuses_untracked_jobs() {
+        let manager = JobManager::degraded("journal gone".to_string());
+        assert_eq!(manager.degraded_reason().as_deref(), Some("journal gone"));
+        let cwd = std::env::current_dir().unwrap();
+        let err = manager.start("echo hi", &cwd, None, None).unwrap_err();
+        assert!(err.contains("refusing"), "{err}");
     }
 
     #[test]

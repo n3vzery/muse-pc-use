@@ -1,4 +1,847 @@
 use crate::*;
+use serde::{Deserialize, Serialize};
+
+/// Where a request entered the agent. This is decided by the
+/// dispatch path in code, never by request headers: the relay
+/// client passes Relay explicitly, so a relayed request with a
+/// spoofed local Host or Origin header still cannot reach the
+/// dashboard. The loopback listener serves both the local
+/// dashboard and proxied remote API traffic (Tailscale Serve,
+/// Cloudflare Tunnel), so listener requests are classified by
+/// classify_listener_request, which can only demote a request
+/// to RemoteApi, never promote relay traffic to local.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TransportOrigin {
+    /// Direct request to the loopback listener with a local Host
+    /// and no proxy forwarding headers. Only this origin may
+    /// reach the dashboard routes.
+    LocalDashboard,
+    /// Proxied remote API traffic on the loopback listener.
+    RemoteApi,
+    /// Request dispatched by the self-host relay client.
+    Relay,
+}
+
+impl TransportOrigin {
+    pub(crate) fn may_reach_dashboard(self) -> bool {
+        self == TransportOrigin::LocalDashboard
+    }
+
+    /// Non-local origins may reach the API surface only.
+    pub(crate) fn may_reach_path(self, path: &str) -> bool {
+        self.may_reach_dashboard() || path.starts_with("/v1/") || path == "/mcp"
+    }
+}
+
+/// Headers a proxy adds when forwarding. Their presence on the
+/// loopback listener means the request came through Tailscale
+/// Serve, cloudflared or another proxy, so it is remote API
+/// traffic even if the forwarded Host looks local.
+const PROXY_HEADERS: &[&str] = &[
+    "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "forwarded",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+];
+
+/// Classify a request that arrived on the loopback listener.
+/// Fail closed for the dashboard: a missing or non-local Host,
+/// or any proxy forwarding header, demotes to RemoteApi. The
+/// API routes stay reachable either way and still need the
+/// pairing key, so demotion never breaks a remote client.
+pub(crate) fn classify_listener_request(request: &HttpRequest, port: u16) -> TransportOrigin {
+    if PROXY_HEADERS
+        .iter()
+        .any(|name| header_value(request, name).is_some())
+    {
+        return TransportOrigin::RemoteApi;
+    }
+    let local_hosts = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "[::1]".to_string(),
+    ];
+    match header_value(request, "host") {
+        Some(host) if local_hosts.iter().any(|h| h == &host.trim().to_lowercase()) => {
+            TransportOrigin::LocalDashboard
+        }
+        _ => TransportOrigin::RemoteApi,
+    }
+}
+
+/// Headers allowed to cross the relay into the agent. Everything
+/// else is stripped, in particular Host, Origin, Cookie and all
+/// forwarding headers, which a relay client could otherwise
+/// spoof to look like the local dashboard. Applied by the relay
+/// when queueing and again by the agent relay client before
+/// dispatch, so a compromised or buggy relay cannot widen it.
+const FORWARDED_HEADER_ALLOWLIST: &[&str] = &[
+    "accept",
+    "authorization",
+    "content-type",
+    "mcp-method",
+    "mcp-protocol-version",
+];
+
+pub(crate) fn sanitize_forwarded_headers(
+    headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            FORWARDED_HEADER_ALLOWLIST
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Session approvals expire 30 minutes after the user grants
+/// them and are bound to one working directory (shell and file
+/// tools) or one element (click_element). They live in memory
+/// only and die with the agent, the kill switch and Observe.
+pub(crate) const SESSION_APPROVAL_TTL_SECS: u64 = 30 * 60;
+
+/// Everything the local approval card needs to show the full,
+/// untruncated call. PendingApproval (main.rs) currently carries
+/// only summary, preview and pattern, so execute_tool puts
+/// full_text into preview (dashboard-only, never logged) and
+/// pattern_display into pattern. Integration note for whoever
+/// owns main.rs and dashboard.rs: add a card: ApprovalCardData
+/// field to PendingApproval and render full_text in a pre block,
+/// pattern_display next to the session button, and hide or
+/// disable the session button when session_eligible is false.
+/// Until then the existing preview and pattern rendering already
+/// shows the full text and the session scope.
+// Fields beyond full_text and pattern_display are read by the
+// dashboard integration described above, not yet by this file.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovalCardData {
+    pub(crate) tool: String,
+    pub(crate) summary: String,
+    pub(crate) full_text: String,
+    pub(crate) cwd: String,
+    pub(crate) pattern_display: String,
+    pub(crate) session_eligible: bool,
+    pub(crate) session_pattern: Option<String>,
+    pub(crate) destructive: bool,
+}
+
+/// The approval gate decision for one call, pure for tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ApprovalGate {
+    Allowed,
+    NeedsCard,
+    /// A deny rule matched. Hard block: no card is offered and
+    /// neither an allow rule, a session approval, Auto nor Turbo
+    /// can override it. The user edits the rule in the dashboard
+    /// if the block is wrong.
+    HardDeny,
+}
+
+/// GUI input that needs a card in Auto mode. Integration note:
+/// is_destructive in tools.rs classifies shell and file calls
+/// only, so GUI input used to run unapproved in Auto, including
+/// typing into a terminal or pasting the clipboard. This hook
+/// is the enforcement point because execute_tool is the single
+/// path for REST, MCP and relay; if tools.rs later grows its
+/// own GUI classification, replace this body and keep the gate
+/// order in approval_gate (allow rules and session approvals
+/// may cover GUI input, never a destructive call). Mouse move
+/// and scroll stay free in Auto: they cannot enter text or
+/// activate anything by themselves.
+pub(crate) fn gui_auto_needs_approval(tool: &str, body: &serde_json::Value) -> bool {
+    match tool {
+        // term_start opens a shell: in Auto it asks like the
+        // input that will follow it, unless an allow rule covers
+        // term_start itself. batch_edit stays free in Auto like
+        // edit_file (same allowlist and checkpoints, SECURITY.md);
+        // undo asks as destructive.
+        "click" | "type_text" | "key" | "click_element" | "type_element" | "clipboard_set"
+        | "term_start" => true,
+        "batch" => body
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|actions| {
+                actions.iter().any(|action| {
+                    let inner = action.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    gui_auto_needs_approval(inner, action)
+                })
+            })
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+/// Working directory a call is bound to for session approvals
+/// and the card: the explicit cwd for shell tools, the parent
+/// folder for file tools, empty for GUI tools.
+pub(crate) fn call_cwd(tool: &str, body: &serde_json::Value) -> String {
+    match tool {
+        "run_command" | "job_start" | "term_start" => body
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "write_file" | "edit_file" | "create_dir" | "delete_file" => {
+            let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match path.rfind(['\\', '/']) {
+                Some(idx) if idx > 0 => path[..idx].to_string(),
+                _ => String::new(),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Windows paths compare case-insensitively and either slash
+/// works, so normalize before binding a session approval.
+fn normalize_cwd(cwd: &str) -> String {
+    let mut normalized = cwd.trim().replace('/', "\\").to_lowercase();
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Interpreters and shell wrappers never get a session approval:
+/// approving "python *" or "powershell *" once would approve
+/// arbitrary code for the whole session window.
+const SESSION_INTERPRETERS: &[&str] = &[
+    "bash",
+    "bun",
+    "bunx",
+    "cmd",
+    "command",
+    "cscript",
+    "deno",
+    "env",
+    "fish",
+    "iex",
+    "invoke-expression",
+    "lua",
+    "mshta",
+    "node",
+    "npx",
+    "osascript",
+    "perl",
+    "php",
+    "powershell",
+    "pwsh",
+    "py",
+    "python",
+    "python3",
+    "regsvr32",
+    "ruby",
+    "runas",
+    "rundll32",
+    "sh",
+    "start",
+    "sudo",
+    "wscript",
+    "wsl",
+    "xargs",
+    "zsh",
+];
+
+/// Flags that turn an otherwise session-approvable command into
+/// a destructive one. Checked when the pattern is created and
+/// again on every session-covered call, so approving
+/// "git push *" can never cover "git push --force".
+fn session_dangerous_token(first: &str, second: &str, token: &str) -> bool {
+    let token = token.to_lowercase();
+    if token == "--force"
+        || token.starts_with("--force-with-lease")
+        || token == "--hard"
+        || token == "--mirror"
+        || token == "--delete"
+        || token == "--prune"
+        || token == "--no-preserve-root"
+        || token == "--discard-changes"
+    {
+        return true;
+    }
+    if first != "git" {
+        return false;
+    }
+    // Combined short flags count: git clean -fd, git push -fv and
+    // git checkout -f are the same force as a bare -f.
+    let short_flags = token
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-') && !rest.is_empty());
+    if let Some(flags) = short_flags {
+        if flags.contains('f')
+            && matches!(second, "push" | "clean" | "checkout" | "switch" | "branch")
+        {
+            return true;
+        }
+        if second == "clean" && flags.chars().any(|c| matches!(c, 'd' | 'x' | 'X')) {
+            return true;
+        }
+        if second == "branch" && flags.contains('D') {
+            return true;
+        }
+    }
+    if second == "branch" && token == "-d" {
+        return true;
+    }
+    if second == "commit" && token == "--amend" {
+        return true;
+    }
+    if second == "stash" && matches!(token.as_str(), "drop" | "clear" | "pop") {
+        return true;
+    }
+    if token == "--" && matches!(second, "checkout" | "restore" | "reset" | "clean") {
+        return true;
+    }
+    // git checkout . / git restore . discard worktree changes
+    // without any flag; a pathspec glob does the same wider.
+    if matches!(second, "checkout" | "restore")
+        && (token == "." || token.starts_with("./") || token.starts_with(".\\") || token == "*")
+    {
+        return true;
+    }
+    // Force and delete refspecs: git push origin +main:main
+    // rewrites the remote branch, git push origin :main deletes it.
+    if second == "push" && (token.starts_with('+') || token.starts_with(':')) {
+        return true;
+    }
+    false
+}
+
+/// Session pattern for a shell command, or None when the call
+/// must not be session-approved. The pattern keeps at least two
+/// tokens ("git status *", never "git *"), the second token may
+/// not be a flag (no "git -c ..." config injection), shell
+/// chaining and redirection disqualify the call, and
+/// interpreters are excluded outright.
+fn session_shell_pattern(subject: &str) -> Option<String> {
+    if subject
+        .chars()
+        .any(|c| matches!(c, ';' | '&' | '|' | '>' | '<' | '`' | '\n' | '\r'))
+        || subject.contains("$(")
+        || subject.contains("${")
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = subject.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let first_raw = tokens[0].trim_matches(|c| matches!(c, '"' | '\''));
+    let first = first_raw
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(first_raw)
+        .to_lowercase();
+    let first = first
+        .strip_suffix(".exe")
+        .or_else(|| first.strip_suffix(".bat"))
+        .or_else(|| first.strip_suffix(".cmd"))
+        .or_else(|| first.strip_suffix(".ps1"))
+        .unwrap_or(&first)
+        .to_string();
+    if first.is_empty()
+        || first.starts_with('-')
+        || first.contains('=')
+        || first.starts_with("python")
+        || SESSION_INTERPRETERS.contains(&first.as_str())
+    {
+        return None;
+    }
+    let second = tokens[1].trim_matches(|c| matches!(c, '"' | '\''));
+    if second.is_empty() || second.starts_with('-') {
+        return None;
+    }
+    // Subcommands whose plain form already discards work or
+    // rewrites state never get a session pattern, whatever flags
+    // the first approved call carried: git clean, git restore,
+    // git reset. git checkout stays session-eligible for branch
+    // switches, with pathspec and force forms rejected by
+    // session_dangerous_token on every covered call.
+    if first == "git" && matches!(second.to_lowercase().as_str(), "clean" | "restore" | "reset") {
+        return None;
+    }
+    if tokens[..2]
+        .iter()
+        .any(|t| t.contains(['*', '?', '[', ']']))
+    {
+        return None;
+    }
+    if tokens[2..]
+        .iter()
+        .any(|t| session_dangerous_token(&first, second, t))
+    {
+        return None;
+    }
+    if tokens.len() == 2 {
+        Some(subject.trim().to_string())
+    } else {
+        Some(format!("{} {} *", tokens[0], tokens[1]))
+    }
+}
+
+/// What a session approval for this call would cover, or None
+/// when session approval is not offered: term_send and the
+/// other terminal tools, batch, text entry, key combos,
+/// clipboard writes, process kills, self update and every
+/// destructive call always ask per call.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionGrantTemplate {
+    pub(crate) pattern: String,
+    pub(crate) cwd: String,
+}
+
+pub(crate) fn session_grant_template(
+    tool: &str,
+    body: &serde_json::Value,
+) -> Option<SessionGrantTemplate> {
+    if is_destructive(tool, body) {
+        return None;
+    }
+    let subject = approval_subject(tool, body);
+    let cwd = call_cwd(tool, body);
+    let pattern = match tool {
+        "run_command" | "job_start" => session_shell_pattern(&subject)?,
+        "write_file" | "edit_file" => {
+            if cwd.is_empty() {
+                return None;
+            }
+            format!("{cwd}\\*")
+        }
+        "create_dir" => {
+            if subject.trim().is_empty() {
+                return None;
+            }
+            subject.trim().to_string()
+        }
+        "click" | "move_mouse" | "scroll" => gui_session_subject(tool, body),
+        "click_element" => {
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return None;
+            }
+            id.to_string()
+        }
+        _ => return None,
+    };
+    Some(SessionGrantTemplate { pattern, cwd })
+}
+
+/// Coordinate-bound session subject for raw GUI input: approving
+/// one click never approves a click anywhere else, with another
+/// button, or a double click. Scroll binds its deltas too.
+fn gui_session_subject(tool: &str, body: &serde_json::Value) -> String {
+    let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+    let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+    match tool {
+        "click" => format!(
+            "click x={x} y={y} button={} double={}",
+            body.get("button").and_then(|v| v.as_str()).unwrap_or("left"),
+            body.get("double").and_then(|v| v.as_bool()).unwrap_or(false)
+        ),
+        "scroll" => format!(
+            "scroll x={x} y={y} delta_y={} delta_x={}",
+            body.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(0),
+            body.get("delta_x").and_then(|v| v.as_i64()).unwrap_or(0)
+        ),
+        _ => format!("{tool} x={x} y={y}"),
+    }
+}
+
+/// Subject a session pattern matches against. click_element is
+/// bound to the element id, everything else uses the approval
+/// subject (command text or path).
+fn session_subject(tool: &str, body: &serde_json::Value) -> String {
+    if tool == "click_element" {
+        body.get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else if matches!(tool, "click" | "move_mouse" | "scroll") {
+        gui_session_subject(tool, body)
+    } else {
+        approval_subject(tool, body)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionGrant {
+    pattern: String,
+    cwd: String,
+    expires_unix: u64,
+}
+
+/// Session approvals are stored in State.session_approvals as
+/// (tool, encoded grant) because that field lives in main.rs;
+/// the encoding carries pattern, cwd binding and expiry.
+pub(crate) fn encode_session_grant(template: &SessionGrantTemplate, expires_unix: u64) -> String {
+    let grant = SessionGrant {
+        pattern: template.pattern.clone(),
+        cwd: template.cwd.clone(),
+        expires_unix,
+    };
+    format!(
+        "v2:{}",
+        serde_json::to_string(&grant).unwrap_or_default()
+    )
+}
+
+fn decode_session_grant(encoded: &str) -> Option<SessionGrant> {
+    serde_json::from_str(encoded.strip_prefix("v2:")?).ok()
+}
+
+pub(crate) fn session_grant_expired(encoded: &str, now_unix: u64) -> bool {
+    match decode_session_grant(encoded) {
+        Some(grant) => now_unix >= grant.expires_unix,
+        // Unparseable or legacy entries fail closed.
+        None => true,
+    }
+}
+
+/// True when a stored session approval covers this exact call:
+/// same tool, not expired, same cwd, pattern matches, and the
+/// call itself is still session-eligible, so a dangerous flag
+/// or an interpreter can never ride an earlier grant.
+pub(crate) fn session_grant_matches(
+    tool: &str,
+    body: &serde_json::Value,
+    encoded: &str,
+    now_unix: u64,
+) -> bool {
+    let Some(grant) = decode_session_grant(encoded) else {
+        return false;
+    };
+    if now_unix >= grant.expires_unix {
+        return false;
+    }
+    if session_grant_template(tool, body).is_none() {
+        return false;
+    }
+    if normalize_cwd(&grant.cwd) != normalize_cwd(&call_cwd(tool, body)) {
+        return false;
+    }
+    files::glob_match(&grant.pattern, &session_subject(tool, body))
+}
+
+/// Tool and subject pairs a deny rule is matched against for
+/// one call. A deny rule names one tool, but equivalent tools
+/// reach the same effect or data, so the hard block follows the
+/// effect, not the spelling: batch_edit is edit and write per
+/// edited path, undo is write and delete, job_start and
+/// term_send are run_command, a batch is its inner actions,
+/// click_element is click, type_element is type_text, the path
+/// readers are read_file, job_list is job_status and job_output,
+/// wait_for_visual_change is screenshot, job_cancel is
+/// kill_process. Subjects are exact where the call names them
+/// (command text, path); where the equivalent target is not in
+/// the call (undo target, a shell term_start will open) the
+/// subject is "*", so a blanket deny blocks and a narrow one
+/// does not overreach. Undo targets are also checked by path in
+/// execute_tool, where the checkpoint store is reachable.
+/// Allow rules deliberately do not expand this way: widening a
+/// deny is fail-closed, widening an allow would grant more.
+fn deny_equivalents(tool: &str, body: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |out: &mut Vec<(String, String)>, tool: &str, subject: String| {
+        let pair = (tool.to_string(), subject);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+    deny_equivalents_into(tool, body, 0, &mut out, &mut push);
+    out
+}
+
+fn deny_equivalents_into(
+    tool: &str,
+    body: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+    push: &mut dyn FnMut(&mut Vec<(String, String)>, &str, String),
+) {
+    let subject = approval_subject(tool, body);
+    push(out, tool, subject.clone());
+    match tool {
+        "batch_edit" => {
+            if let Some(edits) = body.get("edits").and_then(|v| v.as_array()) {
+                for edit in edits {
+                    let path = edit
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    for equivalent in ["batch_edit", "edit_file", "write_file"] {
+                        push(out, equivalent, path.clone());
+                    }
+                }
+            }
+        }
+        "write_file" | "edit_file" => {
+            for equivalent in ["write_file", "edit_file", "batch_edit"] {
+                push(out, equivalent, subject.clone());
+            }
+        }
+        "undo_last" | "undo_to" => {
+            for equivalent in [
+                "undo_last",
+                "undo_to",
+                "write_file",
+                "edit_file",
+                "batch_edit",
+                "delete_file",
+            ] {
+                push(out, equivalent, "*".to_string());
+            }
+        }
+        "run_command" | "job_start" | "term_send" => {
+            for equivalent in ["run_command", "job_start", "term_send"] {
+                push(out, equivalent, subject.clone());
+            }
+        }
+        "term_start" => {
+            // Opening a shell runs nothing yet and every later
+            // term_send is gated on its own text, so only a
+            // blanket shell deny blocks the start itself.
+            for equivalent in ["run_command", "job_start", "term_send"] {
+                push(out, equivalent, "*".to_string());
+            }
+        }
+        "batch" => {
+            if depth < 4 {
+                if let Some(actions) = body.get("actions").and_then(|v| v.as_array()) {
+                    for action in actions {
+                        let inner = action.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                        if !inner.is_empty() && inner != "wait" {
+                            deny_equivalents_into(inner, action, depth + 1, out, push);
+                        }
+                    }
+                }
+            }
+        }
+        "click" | "click_element" => {
+            push(out, "click", "*".to_string());
+            push(out, "click_element", "*".to_string());
+        }
+        "type_text" | "type_element" => {
+            push(out, "type_text", "*".to_string());
+            push(out, "type_element", "*".to_string());
+        }
+        "read_file" | "list_dir" | "stat" | "search_files" | "grep_files" | "glob_files"
+        | "watch_start" => {
+            for equivalent in [
+                "read_file",
+                "list_dir",
+                "stat",
+                "search_files",
+                "grep_files",
+                "glob_files",
+            ] {
+                push(out, equivalent, subject.clone());
+            }
+            // Folder-root readers reach everything under the root,
+            // so a deny over the contents blocks the root call too.
+            if matches!(
+                tool,
+                "list_dir" | "search_files" | "grep_files" | "glob_files" | "watch_start"
+            ) && !subject.is_empty()
+            {
+                let under = format!("{}\\*", subject.trim_end_matches(['\\', '/']));
+                for equivalent in ["read_file", "list_dir", "grep_files", "glob_files"] {
+                    push(out, equivalent, under.clone());
+                }
+            }
+        }
+        "job_list" | "job_status" | "job_output" => {
+            for equivalent in ["job_list", "job_status", "job_output"] {
+                push(out, equivalent, "*".to_string());
+            }
+        }
+        "job_cancel" => {
+            push(out, "kill_process", "*".to_string());
+        }
+        "screenshot" | "wait_for_visual_change" => {
+            push(out, "screenshot", "*".to_string());
+            push(out, "wait_for_visual_change", "*".to_string());
+        }
+        _ => {}
+    }
+}
+
+/// True when any deny rule hard-blocks this call, equivalents
+/// included. Shared by approval_gate and the undo target check.
+pub(crate) fn deny_rule_blocks(
+    tool: &str,
+    body: &serde_json::Value,
+    rules: &[ApprovalRule],
+) -> bool {
+    let equivalents = deny_equivalents(tool, body);
+    rules.iter().any(|rule| {
+        rule.decision == "deny"
+            && equivalents
+                .iter()
+                .any(|(tool, subject)| rule_matches(rule, tool, subject))
+    })
+}
+
+/// The one approval decision, shared by REST, MCP and relay.
+/// Order matters: deny rules hard-block first (equivalents
+/// included), destructive calls and self_update always get a
+/// card in Approve and Auto (allow rules and session approvals
+/// cannot skip it), then allow rules and session approvals, then
+/// the mode default. Turbo skips cards by the user's explicit
+/// choice but never a deny rule.
+pub(crate) fn approval_gate(
+    mode: &str,
+    is_read: bool,
+    tool: &str,
+    body: &serde_json::Value,
+    rules: &[ApprovalRule],
+    session_approvals: &[(String, String)],
+    now_unix: u64,
+) -> ApprovalGate {
+    if deny_rule_blocks(tool, body, rules) {
+        return ApprovalGate::HardDeny;
+    }
+    if is_read || mode == "turbo" {
+        return ApprovalGate::Allowed;
+    }
+    if is_destructive(tool, body) || tool == "self_update" {
+        return ApprovalGate::NeedsCard;
+    }
+    let subject = approval_subject(tool, body);
+    let allowed = rules
+        .iter()
+        .any(|r| r.decision == "allow" && rule_matches(r, tool, &subject))
+        || session_approvals
+            .iter()
+            .any(|(t, grant)| t == tool && session_grant_matches(tool, body, grant, now_unix));
+    if allowed {
+        return ApprovalGate::Allowed;
+    }
+    match mode {
+        "approve" => ApprovalGate::NeedsCard,
+        "auto" if gui_auto_needs_approval(tool, body) => ApprovalGate::NeedsCard,
+        _ => ApprovalGate::Allowed,
+    }
+}
+
+/// Full local card text for one call. The params are shown in
+/// full, typed and clipboard text included, because the user
+/// cannot approve what the card hides; this text is dashboard
+/// only and must never enter the persisted log, which keeps the
+/// redacted summary.
+pub(crate) fn approval_card_data(
+    tool: &str,
+    body: &serde_json::Value,
+    summary: &str,
+    mode: &str,
+) -> ApprovalCardData {
+    let template = session_grant_template(tool, body);
+    let cwd = call_cwd(tool, body);
+    let destructive = is_destructive(tool, body);
+    let pattern_display = match &template {
+        Some(template) if template.cwd.is_empty() => {
+            format!("{} ({} min)", template.pattern, SESSION_APPROVAL_TTL_SECS / 60)
+        }
+        Some(template) => format!(
+            "{} (cwd: {}, {} min)",
+            template.pattern,
+            template.cwd,
+            SESSION_APPROVAL_TTL_SECS / 60
+        ),
+        None => "session approval not available for this call".to_string(),
+    };
+    let params = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".to_string());
+    let params = if params.chars().count() > 60_000 {
+        let kept: String = params.chars().take(60_000).collect();
+        format!(
+            "{kept}\n[truncated on the card: {} chars total]",
+            params.chars().count()
+        )
+    } else {
+        params
+    };
+    let session_line = match &template {
+        Some(template) => format!(
+            "session approval: pattern {} bound to cwd {} for {} minutes",
+            template.pattern,
+            if template.cwd.is_empty() {
+                "(none)"
+            } else {
+                &template.cwd
+            },
+            SESSION_APPROVAL_TTL_SECS / 60
+        ),
+        None => "session approval: not available for this call".to_string(),
+    };
+    let full_text = format!(
+        "tool: {tool}\nmode: {mode}\ncwd: {}\nsubject: {}\ndestructive: {}\n{session_line}\nparams (full, local card only):\n{params}",
+        if cwd.is_empty() { "(none)" } else { &cwd },
+        session_subject(tool, body),
+        if destructive {
+            "yes, allow rules and session approvals cannot skip this card"
+        } else {
+            "no"
+        },
+    );
+    ApprovalCardData {
+        tool: tool.to_string(),
+        summary: summary.to_string(),
+        full_text,
+        cwd,
+        pattern_display,
+        session_eligible: template.is_some(),
+        session_pattern: template.map(|t| t.pattern),
+        destructive,
+    }
+}
+
+/// Session templates for cards currently waiting, keyed by
+/// approval id. The dashboard decision handler consumes the
+/// template when the user picks "for this session"; the pattern
+/// text on the card is display only and is never parsed back.
+static SESSION_TEMPLATES: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<u64, (String, SessionGrantTemplate)>>,
+> = std::sync::OnceLock::new();
+
+fn session_templates(
+) -> &'static Mutex<std::collections::HashMap<u64, (String, SessionGrantTemplate)>> {
+    SESSION_TEMPLATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_session_template(id: u64, tool: &str, template: Option<SessionGrantTemplate>) {
+    let mut templates = session_templates().lock().unwrap();
+    if templates.len() > 128 {
+        templates.clear();
+    }
+    if let Some(template) = template {
+        templates.insert(id, (tool.to_string(), template));
+    }
+}
+
+fn take_session_template(id: u64) -> Option<(String, SessionGrantTemplate)> {
+    session_templates().lock().unwrap().remove(&id)
+}
+
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 pub(crate) fn check_dashboard_write(
     state: &State,
@@ -44,11 +887,17 @@ pub(crate) fn url_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// One application/x-www-form-urlencoded field, URL-decoded
+/// exactly once here so every dashboard caller (relay URL,
+/// token and id included) gets the value the browser sent:
+/// https%3A%2F%2Frelay.example%2Fpath%3Fx%3D1 is a URL with a
+/// query, not a literal string with percent signs. Callers must
+/// not decode again, or a literal %20 in a value becomes a space.
 pub(crate) fn form_value(form: &str, name: &str) -> Option<String> {
     form.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        if k == name {
-            Some(v.to_string())
+        if url_decode(k) == name {
+            Some(url_decode(v))
         } else {
             None
         }
@@ -105,29 +954,6 @@ pub(crate) fn touch_watch(state_mutex: &std::sync::Arc<Mutex<State>>) {
     }
 }
 
-/// True when the request arrived through the tunnel (or any proxy):
-/// non-local Host, or Cloudflare forwarding headers. Such requests may
-/// only reach /v1/*, the dashboard stays localhost-only even though
-/// cloudflared proxies to the same port.
-pub(crate) fn via_tunnel(request: &HttpRequest, port: u16) -> bool {
-    if header_value(request, "cf-connecting-ip").is_some()
-        || header_value(request, "cf-ray").is_some()
-        || header_value(request, "x-forwarded-for").is_some()
-    {
-        return true;
-    }
-    match header_value(request, "host") {
-        Some(host) => {
-            let host = host.to_lowercase();
-            host != format!("127.0.0.1:{port}")
-                && host != format!("localhost:{port}")
-                && host != "127.0.0.1"
-                && host != "localhost"
-        }
-        None => false,
-    }
-}
-
 /// After a successful self_update the watchdog owns the restart:
 /// this process exits so the new agent can bind the port.
 pub(crate) fn schedule_exit_if_updated(tool: &str) {
@@ -147,6 +973,18 @@ pub(crate) struct ToolFailure {
     message: String,
 }
 
+fn autostart_state() -> String {
+    #[cfg(windows)]
+    { win::autostart_status().state.to_string() }
+    #[cfg(not(windows))]
+    { "unsupported".to_string() }
+}
+fn boot_id_value() -> String {
+    #[cfg(windows)]
+    { win::boot_id() }
+    #[cfg(not(windows))]
+    { "unknown".to_string() }
+}
 pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
     #[cfg(windows)]
     let pc = win::computer_name();
@@ -166,16 +1004,58 @@ pub(crate) fn health_value(state: &mut State) -> serde_json::Value {
         "elevated": is_elevated(),
         "elevated_opt_in": state.config.elevated_opt_in,
         "autostart": autostart_enabled(),
+        "autostart_state": autostart_state(),
+        "boot_id": boot_id_value(),
         "watchdog": {
             "running": watchdog_status.running(watchdog_now),
             "pid": watchdog_status.pid,
             "restart_count": watchdog_status.restart_count,
             "last_restart": watchdog_status.last_restart,
+            "version": watchdog_status.version,
         },
         "tunnel_enabled": state.config.tunnel_enabled,
         "tunnel_url": state.tunnel_url,
         "resources": resources::snapshot(state.started_at.elapsed().as_secs()),
         "checkpoints": files::checkpoint_count(&state.agent_dir),
+        "degraded": state.jobs.degraded_reason().is_some(),
+        "jobs": {
+            "degraded": state.jobs.degraded_reason().is_some(),
+            "degraded_reason": state.jobs.degraded_reason(),
+            "next_id": state.jobs.next_id_value(),
+        },
+    })
+}
+
+/// Path-specific deny check for undo: the restore targets live
+/// in the checkpoint store, not the call body, so a deny on
+/// write, edit or delete over the target path blocks the undo.
+/// Checked before the card and again after it, since a new
+/// checkpoint can land while the card waits.
+fn undo_target_denied(state: &State, tool: &str, body: &serde_json::Value) -> bool {
+    if !matches!(tool, "undo_last" | "undo_to") {
+        return false;
+    }
+    let targets: Vec<String> = if tool == "undo_last" {
+        files::checkpoint_peek_path(&state.agent_dir)
+            .into_iter()
+            .collect()
+    } else {
+        files::checkpoint_peek_paths_to(
+            &state.agent_dir,
+            body.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+        )
+        .unwrap_or_default()
+    };
+    targets.iter().any(|target| {
+        ["write_file", "edit_file", "batch_edit", "delete_file"]
+            .iter()
+            .any(|equivalent| {
+                deny_rule_blocks(
+                    equivalent,
+                    &serde_json::json!({"path": target}),
+                    &state.config.approval_rules,
+                )
+            })
     })
 }
 
@@ -206,14 +1086,39 @@ pub(crate) fn execute_tool_cancellable(
     let Some(is_read) = tool_is_read(tool) else {
         return Err(fail(404, "unknown_tool", format!("unknown tool: {tool}")));
     };
-    if tool == "health" {
-        let mut state = state_mutex.lock().unwrap();
-        return Ok(health_value(&mut state));
-    }
     let summary = params_summary(tool, body);
-    let mode = {
+    let (mode, gate) = {
         let mut state = state_mutex.lock().unwrap();
         let mode = state.effective_mode();
+        let now = now_unix();
+        state
+            .session_approvals
+            .retain(|(_, grant)| !session_grant_expired(grant, now));
+        let gate = approval_gate(
+            &mode,
+            is_read,
+            tool,
+            body,
+            &state.config.approval_rules,
+            &state.session_approvals,
+            now,
+        );
+        let undo_target_denied = undo_target_denied(&state, tool, body);
+        if gate == ApprovalGate::HardDeny || undo_target_denied {
+            state.log(tool, &summary, "denied by approval rule");
+            return Err(fail(
+                403,
+                "denied_by_rule",
+                "a deny approval rule blocks this call, edit the rule in the dashboard"
+                    .to_string(),
+            ));
+        }
+        if tool == "health" {
+            // Health goes through the same gate as every tool:
+            // a deny rule on health hard-blocks it here, on
+            // REST /v1/health and on the MCP health resource.
+            return Ok(health_value(&mut state));
+        }
         if mode == "observe" && !is_read {
             state.log(tool, "-", "denied observe mode");
             return Err(fail(
@@ -222,43 +1127,9 @@ pub(crate) fn execute_tool_cancellable(
                 "Observe mode is read only, switch mode in the dashboard".to_string(),
             ));
         }
-        mode
+        (mode, gate)
     };
-    let subject = approval_subject(tool, body);
-    let pattern = approval_pattern(tool, body);
-    let needs_approval = {
-        let state = state_mutex.lock().unwrap();
-        if is_read || mode == "turbo" {
-            false
-        } else {
-            // Deny rules win over allow rules and session approvals.
-            let denied = state
-                .config
-                .approval_rules
-                .iter()
-                .any(|r| r.decision == "deny" && rule_matches(r, tool, &subject));
-            let allowed = state
-                .config
-                .approval_rules
-                .iter()
-                .any(|r| r.decision == "allow" && rule_matches(r, tool, &subject))
-                || state
-                    .session_approvals
-                    .iter()
-                    .any(|(t, p)| t == tool && files::glob_match(p, &subject));
-            if denied {
-                true
-            } else if allowed {
-                false
-            } else {
-                match mode.as_str() {
-                    "approve" => true,
-                    "auto" => is_destructive(tool, body),
-                    _ => false,
-                }
-            }
-        }
-    };
+    let needs_approval = gate == ApprovalGate::NeedsCard;
     if needs_approval {
         if tool == "batch" {
             if let Err(message) = gui::validate_batch(body) {
@@ -270,10 +1141,26 @@ pub(crate) fn execute_tool_cancellable(
                 return Err(fail(status, code, text));
             }
         }
-        // edit_file shows a diff preview on the card only, validated
-        // now so the user never approves a broken edit; it never
-        // enters the log.
-        let preview = if tool == "edit_file" {
+        // The card shows the full call text (approval_card_data),
+        // dashboard only and never logged. edit_file adds a diff
+        // preview, validated now so the user never approves a
+        // broken edit.
+        let card = approval_card_data(tool, body, &summary, &mode);
+        let diff_preview = if tool == "batch_edit" {
+            let (allowlist, agent_dir) = { let state = state_mutex.lock().unwrap(); (state.config.allowlist.clone(), state.agent_dir.clone()) };
+            let mut edits = Vec::new(); let mut err = None;
+            if let Some(items) = body.get("edits").and_then(|v| v.as_array()) {
+                for item in items {
+                    let raw = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    match files::check_path(&allowlist, &agent_dir, raw, false, mode == "turbo") {
+                        Ok(path) => edits.push(files::BatchEdit { path, old: item.get("old").and_then(|v| v.as_str()).unwrap_or("").to_string(), new: item.get("new").and_then(|v| v.as_str()).unwrap_or("").to_string(), replace_all: item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false) }),
+                        Err(e) => { err = Some(e); break; }
+                    }
+                }
+            }
+            match err { Some(e) => { let (status, code, text) = tool_error(&e); state_mutex.lock().unwrap().log(tool, &summary, "invalid batch edit"); return Err(fail(status, code, text)); }
+                None => match files::batch_edit_preview(&edits) { Ok(preview) => Some(preview), Err(message) => { let (status, code, text) = tool_error(&message); state_mutex.lock().unwrap().log(tool, &summary, "invalid batch edit"); return Err(fail(status, code, text)); } } }
+        } else if tool == "edit_file" {
             let (allowlist, agent_dir) = {
                 let state = state_mutex.lock().unwrap();
                 (state.config.allowlist.clone(), state.agent_dir.clone())
@@ -282,7 +1169,7 @@ pub(crate) fn execute_tool_cancellable(
             let old = body.get("old").and_then(|v| v.as_str()).unwrap_or("");
             let new = body.get("new").and_then(|v| v.as_str()).unwrap_or("");
             match files::check_path(&allowlist, &agent_dir, raw_path, false, mode == "turbo")
-                .and_then(|path| files::edit_preview(&path, old, new))
+                .and_then(|path| files::edit_preview_opts(&path, old, new, body.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false)))
             {
                 Ok(preview) => Some(preview),
                 Err(message) => {
@@ -297,6 +1184,14 @@ pub(crate) fn execute_tool_cancellable(
         } else {
             None
         };
+        let preview = Some(match diff_preview {
+            Some(diff) => format!("{}\ndiff preview:\n{diff}", card.full_text),
+            None => card.full_text.clone(),
+        });
+        let timeout_secs: u64 = std::env::var("MUSE_PC_USE_APPROVAL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(APPROVAL_TIMEOUT_SECS_DEFAULT);
         let id = {
             let mut state = state_mutex.lock().unwrap();
             let id = state.next_approval_id;
@@ -306,16 +1201,15 @@ pub(crate) fn execute_tool_cancellable(
                 tool: tool.to_string(),
                 summary: summary.clone(),
                 preview,
-                pattern: pattern.clone(),
+                pattern: card.pattern_display.clone(),
                 decision: None,
+                created_unix: now_unix(),
+                timeout_secs,
             });
             state.log(tool, &summary, "waiting approval");
             id
         };
-        let timeout_secs: u64 = std::env::var("MUSE_PC_USE_APPROVAL_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(120);
+        register_session_template(id, tool, session_grant_template(tool, body));
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let decision = loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -337,6 +1231,10 @@ pub(crate) fn execute_tool_cancellable(
                 break None;
             }
         };
+        // The session decision handler consumes the template when
+        // it grants one; drop any leftover on reject, timeout or
+        // cancel so a stale card can never mint a grant later.
+        let _ = take_session_template(id);
         let mut state = state_mutex.lock().unwrap();
         match decision {
             Some(true) => state.log(tool, &summary, "approved"),
@@ -358,9 +1256,36 @@ pub(crate) fn execute_tool_cancellable(
             }
         }
         drop(state);
-        // The mode can change while the card waits; a kill switch to
-        // Observe must not let an approved mutating call through.
-        let mode_now = state_mutex.lock().unwrap().effective_mode();
+        // The mode and rules can change while the card waits; a
+        // kill switch to Observe or a new deny rule must not let
+        // an approved mutating call through.
+        let (mode_now, denied_now) = {
+            let mut state = state_mutex.lock().unwrap();
+            let mode_now = state.effective_mode();
+            let denied_now = approval_gate(
+                &mode_now,
+                is_read,
+                tool,
+                body,
+                &state.config.approval_rules,
+                &[],
+                now_unix(),
+            ) == ApprovalGate::HardDeny
+                || undo_target_denied(&state, tool, body);
+            (mode_now, denied_now)
+        };
+        if denied_now {
+            state_mutex
+                .lock()
+                .unwrap()
+                .log(tool, &summary, "denied by approval rule after approval");
+            return Err(fail(
+                403,
+                "denied_by_rule",
+                "a deny approval rule blocks this call, edit the rule in the dashboard"
+                    .to_string(),
+            ));
+        }
         if mode_now == "observe" && !is_read {
             state_mutex
                 .lock()
@@ -389,26 +1314,21 @@ pub(crate) fn execute_tool_cancellable(
     if tool == "screenshot" {
         touch_watch(state_mutex);
         // Answer from the frame buffer when it is fresh.
-        let fresh = {
+        let fresh_frame = {
             let state = state_mutex.lock().unwrap();
             state.frame_buffer.as_ref().and_then(|frame| {
                 if frame.captured_at.elapsed() < Duration::from_millis(500) {
-                    #[cfg(windows)]
-                    let value =
-                        screenshot_value(&frame.raw, frame.cursor, body)
-                            .ok()
-                            .map(|mut v| {
-                                v["from_buffer"] = serde_json::json!(true);
-                                v
-                            });
-                    #[cfg(not(windows))]
-                    let value: Option<serde_json::Value> = None;
-                    value
-                } else {
-                    None
-                }
+                    Some((frame.raw.clone(), frame.cursor))
+                } else { None }
             })
         };
+        let fresh = fresh_frame.and_then(|(raw, cursor)| {
+            #[cfg(windows)]
+            let value = screenshot_value(&raw, cursor, body).ok().map(|mut v| { v["from_buffer"] = serde_json::json!(true); v });
+            #[cfg(not(windows))]
+            let value: Option<serde_json::Value> = None;
+            value
+        });
         if let Some(value) = fresh {
             state_mutex.lock().unwrap().log(tool, &summary, "ok buffer");
             return Ok(value);
@@ -583,6 +1503,21 @@ pub(crate) fn handle_mcp(
                     .to_string(),
             );
         }
+        "resources/list" => return respond(200, mcp::rpc_result(id, serde_json::json!({"resources": mcp::resource_definitions()})).to_string()),
+        "resources/templates/list" => return respond(200, mcp::rpc_result(id, serde_json::json!({"resourceTemplates": mcp::resource_templates()})).to_string()),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let request = match mcp::parse_resource_uri(uri) { Ok(r) => r, Err(e) => return respond(200, mcp::rpc_error(id, -32602, &e).to_string()) };
+            let result = match request {
+                mcp::ResourceRequest::Health => execute_tool(state_mutex, "health", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
+                mcp::ResourceRequest::History => execute_tool(state_mutex, "history", &serde_json::json!({"limit": 50})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
+                mcp::ResourceRequest::Checkpoints => execute_tool(state_mutex, "checkpoint_list", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
+                mcp::ResourceRequest::Jobs => execute_tool(state_mutex, "job_list", &serde_json::json!({})).map(|v| mcp::text_resource(uri, "application/json", v.to_string())),
+                mcp::ResourceRequest::Screenshot => execute_tool(state_mutex, "screenshot", &serde_json::json!({})).map(|v| mcp::blob_resource(uri, "image/jpeg", v.get("image_base64").and_then(|x| x.as_str()).unwrap_or("").to_string())),
+                mcp::ResourceRequest::File(path) => execute_tool(state_mutex, "read_file", &serde_json::json!({"path": path})).map(|v| mcp::text_resource(uri, "text/plain", v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string())),
+            };
+            return respond(200, match result { Ok(v) => mcp::rpc_result(id, v).to_string(), Err(f) => mcp::rpc_error(id, -32000, &format!("{}: {}", f.code, f.message)).to_string() });
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if tool_is_read(name).is_none() {
@@ -603,11 +1538,11 @@ pub(crate) fn handle_mcp(
             }
             match execute_tool(state_mutex, name, &arguments) {
                 Ok(value) => {
+                    schedule_exit_if_updated(name);
                     return respond(
                         200,
                         mcp::rpc_result(id, mcp::tool_result_content(name, value)).to_string(),
                     );
-                    schedule_exit_if_updated(name);
                 }
                 Err(failure) => {
                     return respond(
@@ -633,32 +1568,46 @@ pub(crate) fn handle_mcp(
     }
 }
 
+/// Listener entry point: classify the transport from the
+/// listener context, then dispatch. Relay traffic must use
+/// handle_with_origin with TransportOrigin::Relay instead, so
+/// its origin comes from code, not from forwarded headers.
 pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpRequest) -> HttpResponse {
+    let port = state_mutex.lock().unwrap().port;
+    let origin = classify_listener_request(request, port);
+    handle_with_origin(state_mutex, request, origin)
+}
+
+pub(crate) fn handle_with_origin(
+    state_mutex: &std::sync::Arc<Mutex<State>>,
+    request: &HttpRequest,
+    origin: TransportOrigin,
+) -> HttpResponse {
     let method = request.method.as_str();
     let path = request.url.split('?').next().unwrap_or("").to_string();
     let body_text = if method == "POST" { request.body.clone() } else { String::new() };
 
-    // Tunnel requests may only reach the API, never the dashboard.
-    {
-        let port = state_mutex.lock().unwrap().port;
-        if via_tunnel(request, port) && !path.starts_with("/v1/") && path != "/mcp" {
-            return json_response(
-                404,
-                error_json("not_found", "no such route", false),
-            );
-        }
+    // Dashboard routes exist only on the local transport,
+    // whatever Host or Origin headers the request carries.
+    // Remote API and relay traffic may reach /v1/* and /mcp.
+    if !origin.may_reach_path(&path) {
+        return json_response(
+            404,
+            error_json("not_found", "no such route", false),
+        );
     }
 
     if path == "/mcp" {
         return handle_mcp(state_mutex, request, &body_text);
     }
 
-    // Dashboard, local browser only by bind address and the guard above.
-    if method == "GET" && path == "/" {
+    // Dashboard, local transport only (guard above), plus CSRF
+    // and same-origin checks on writes.
+    if method == "GET" && path == "/" && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
         return HttpResponse::html(dashboard_html(&mut state));
     }
-    if method == "POST" && path.starts_with("/dashboard/") {
+    if method == "POST" && path.starts_with("/dashboard/") && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
         if let Err((status, body)) = check_dashboard_write(&state, request, &body_text) {
             return json_response(status, body);
@@ -777,18 +1726,45 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
                 let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
                 let decision = form_value(&body_text, "decision").unwrap_or_default();
                 if let Some(id) = id {
-                    if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
-                        let tool = pending.tool.clone();
-                        match decision.as_str() {
-                            "once" => pending.decision = Some(true),
-                            "session" => {
-                                pending.decision = Some(true);
-                                let pattern = pending.pattern.clone();
-                                state.session_approvals.push((tool.clone(), pattern));
+                    let tool = state
+                        .pending
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.tool.clone());
+                    if let Some(tool) = tool {
+                        // A session grant comes from the template
+                        // registered when the card was created,
+                        // never from card text. Calls with no
+                        // template (interpreters, term_send,
+                        // destructive, batch, text entry) approve
+                        // once even if the session button is hit.
+                        let template = take_session_template(id)
+                            .filter(|(template_tool, _)| template_tool == &tool)
+                            .map(|(_, template)| template);
+                        let mut log_decision = decision.clone();
+                        if decision == "session" {
+                            match template {
+                                Some(template) => {
+                                    let grant = encode_session_grant(
+                                        &template,
+                                        now_unix() + SESSION_APPROVAL_TTL_SECS,
+                                    );
+                                    state.session_approvals.push((tool.clone(), grant));
+                                }
+                                None => {
+                                    log_decision = "session-unavailable-once".to_string();
+                                }
                             }
-                            _ => pending.decision = Some(false),
                         }
-                        state.log("dashboard", &format!("approval {tool} {decision}"), "ok");
+                        if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
+                            pending.decision =
+                                Some(matches!(decision.as_str(), "once" | "session"));
+                        }
+                        state.log(
+                            "dashboard",
+                            &format!("approval {tool} {log_decision}"),
+                            "ok",
+                        );
                     }
                 }
             }
@@ -812,9 +1788,7 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
                 }
             }
             "/dashboard/approval-rules" => {
-                let text = form_value(&body_text, "rules")
-                    .map(|v| url_decode(&v))
-                    .unwrap_or_default();
+                let text = form_value(&body_text, "rules").unwrap_or_default();
                 let mut rules = Vec::new();
                 for line in text.lines() {
                     let line = line.trim();
@@ -845,7 +1819,6 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
             }
             "/dashboard/allowlist-add" => {
                 if let Some(folder) = form_value(&body_text, "folder") {
-                    let folder = url_decode(&folder);
                     if !folder.trim().is_empty() && !state.config.allowlist.contains(&folder) {
                         state.config.allowlist.push(folder.clone());
                         let path = state.config_path.clone();
@@ -857,7 +1830,6 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
             }
             "/dashboard/allowlist-remove" => {
                 if let Some(folder) = form_value(&body_text, "folder") {
-                    let folder = url_decode(&folder);
                     state.config.allowlist.retain(|f| f != &folder);
                     let path = state.config_path.clone();
                     let config = state.config.clone();
@@ -893,6 +1865,7 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
                     state.config.relay_id = id.trim().to_string();
                 }
                 if let Some(token) = form_value(&body_text, "relay_token") {
+                    let token = token.trim().to_string();
                     if !token.is_empty() {
                         state.config.relay_token = token;
                     }
@@ -1008,8 +1981,14 @@ pub(crate) fn handle(state_mutex: &std::sync::Arc<Mutex<State>>, request: &HttpR
         }
 
         if method == "GET" && path == "/v1/health" {
-            let body = health_value(&mut state);
-            return json_response(200, body.to_string());
+            drop(state);
+            return match execute_tool(state_mutex, "health", &serde_json::json!({})) {
+                Ok(body) => json_response(200, body.to_string()),
+                Err(failure) => json_response(
+                    failure.status,
+                    error_json(failure.code, failure.message, failure.status >= 500),
+                ),
+            };
         }
 
         if method == "POST" {
@@ -1146,11 +2125,13 @@ async fn axum_handler(
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect();
     let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES as usize).await.unwrap_or_default();
     let request = HttpRequest { method, url, headers, body: String::from_utf8_lossy(&bytes).into_owned() };
-    if let Some(resp) = mcp_streaming(&state, &request).await {
+    let port = state.lock().unwrap().port;
+    let origin = classify_listener_request(&request, port);
+    if let Some(resp) = mcp_streaming(&state, &request, origin).await {
         return resp;
     }
     let state2 = state.clone();
-    let resp = tokio::task::spawn_blocking(move || handle(&state2, &request)).await
+    let resp = tokio::task::spawn_blocking(move || handle_with_origin(&state2, &request, origin)).await
         .unwrap_or_else(|_| json_response(500, error_json("internal", "handler panicked", true)));
     let mut builder = axum::http::Response::builder().status(resp.status);
     for (k, v) in &resp.headers { builder = builder.header(k, v); }
@@ -1163,8 +2144,10 @@ async fn axum_handler(
 async fn mcp_streaming(
     state: &std::sync::Arc<Mutex<State>>,
     request: &HttpRequest,
+    origin: TransportOrigin,
 ) -> Option<axum::response::Response> {
     use axum::response::IntoResponse;
+    if !origin.may_reach_path("/mcp") { return None; }
     if request.url.split('?').next() != Some("/mcp") || request.method != "POST" { return None; }
     if !header_value(request, "accept").unwrap_or("").contains("text/event-stream") { return None; }
     let message: serde_json::Value = serde_json::from_str(&request.body).ok()?;
@@ -1250,4 +2233,712 @@ pub(crate) fn request_cancel(id: &serde_json::Value) -> bool {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
     } else { false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(mode: &str, rules: Vec<ApprovalRule>) -> std::sync::Arc<Mutex<State>> {
+        let config = Config {
+            port: DEFAULT_PORT,
+            mode: mode.to_string(),
+            elevated_opt_in: false,
+            turbo_until: None,
+            turbo_persistent: false,
+            key_hash: sha256_hex("test-key"),
+            allowlist: Vec::new(),
+            autostart_asked: false,
+            autostart_default_done: false,
+            shortcut_version: String::new(),
+            tunnel_enabled: false,
+            crypto: CryptoConfig::default(),
+            approval_rules: rules,
+            relay_url: String::new(),
+            relay_token: String::new(),
+            relay_id: String::new(),
+        };
+        std::sync::Arc::new(Mutex::new(State {
+            config,
+            port: DEFAULT_PORT,
+            config_path: PathBuf::from("config.json"),
+            log_path: std::env::temp_dir().join("muse-pc-use-server-test.log"),
+            agent_dir: PathBuf::from("."),
+            csrf_token: "test-csrf".to_string(),
+            pairing_key: None,
+            auth_failures: 0,
+            auth_locked_until: None,
+            recent_log: Vec::new(),
+            pending: Vec::new(),
+            frame_buffer: None,
+            watch_until: None,
+            watch_running: false,
+            session_approvals: Vec::new(),
+            next_approval_id: 1,
+            tunnel_url: None,
+            tunnel_status: "off".to_string(),
+            tunnel_child: std::sync::Arc::new(Mutex::new(None)),
+            tailscale_dns: None,
+            tailscale_state: "not detected".to_string(),
+            tailscale_serve: None,
+            terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
+            term_session: std::sync::Arc::new(term::SessionManager::new()),
+            jobs: std::sync::Arc::new(jobs::JobManager::new()),
+            watchers: std::sync::Arc::new(watch::WatchManager::new()),
+            update_available: None,
+            update_status: "not checked yet".to_string(),
+            started_at: Instant::now(),
+        }))
+    }
+
+    fn rule(decision: &str, tool: &str, pattern: &str) -> ApprovalRule {
+        ApprovalRule {
+            decision: decision.to_string(),
+            tool: tool.to_string(),
+            pattern: pattern.to_string(),
+        }
+    }
+
+    fn request(method: &str, url: &str, headers: Vec<(&str, &str)>, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.to_string(),
+            url: url.to_string(),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn relay_host_spoof_cannot_reach_dashboard() {
+        let state = test_state("approve", Vec::new());
+        // A relayed request spoofing every local-looking header
+        // still cannot read the dashboard (which carries the
+        // CSRF token) or write to it.
+        let spoof = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+            ("cookie", "session=spoof"),
+        ];
+        for origin in [TransportOrigin::Relay, TransportOrigin::RemoteApi] {
+            let get = handle_with_origin(&state, &request("GET", "/", spoof.clone(), ""), origin);
+            assert_eq!(get.status, 404, "{origin:?} dashboard read");
+            assert!(!get.body.contains("test-csrf"));
+            let post = handle_with_origin(
+                &state,
+                &request(
+                    "POST",
+                    "/dashboard/mode",
+                    spoof.clone(),
+                    "mode=turbo&csrf=test-csrf",
+                ),
+                origin,
+            );
+            assert_eq!(post.status, 404, "{origin:?} dashboard write");
+        }
+        assert_eq!(state.lock().unwrap().config.mode, "approve");
+        // The same request on the local transport works, and the
+        // listener classifier demotes proxied or hostless traffic.
+        let local = request("GET", "/", spoof.clone(), "");
+        assert_eq!(
+            classify_listener_request(&local, DEFAULT_PORT),
+            TransportOrigin::LocalDashboard
+        );
+        assert_eq!(handle(&state, &local).status, 200);
+        let proxied = request(
+            "GET",
+            "/",
+            vec![("host", "127.0.0.1:8765"), ("x-forwarded-for", "203.0.113.9")],
+            "",
+        );
+        assert_eq!(
+            classify_listener_request(&proxied, DEFAULT_PORT),
+            TransportOrigin::RemoteApi
+        );
+        assert_eq!(handle(&state, &proxied).status, 404);
+        let hostless = request("GET", "/", Vec::new(), "");
+        assert_eq!(
+            classify_listener_request(&hostless, DEFAULT_PORT),
+            TransportOrigin::RemoteApi
+        );
+    }
+
+    #[test]
+    fn forwarded_header_allowlist_strips_spoofable() {
+        let headers: Vec<(String, String)> = [
+            ("Host", "127.0.0.1:8765"),
+            ("Origin", "http://127.0.0.1:8765"),
+            ("Cookie", "session=spoof"),
+            ("X-Relay-Token", "relay-secret"),
+            ("CF-Connecting-IP", "127.0.0.1"),
+            ("X-Forwarded-Host", "localhost"),
+            ("Authorization", "Bearer pairing"),
+            ("Content-Type", "application/json"),
+            ("Mcp-Method", "tools/call"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let kept: Vec<String> = sanitize_forwarded_headers(&headers)
+            .into_iter()
+            .map(|(k, _)| k.to_lowercase())
+            .collect();
+        assert_eq!(kept, ["authorization", "content-type", "mcp-method"]);
+    }
+
+    #[test]
+    fn deny_rule_hard_blocks_every_mode() {
+        let rules = vec![
+            rule("allow", "run_command", "git *"),
+            rule("deny", "run_command", "git *"),
+        ];
+        let body = serde_json::json!({"command": "git status", "cwd": "C:\\proj"});
+        for mode in ["approve", "auto", "turbo", "observe"] {
+            assert_eq!(
+                approval_gate(mode, false, "run_command", &body, &rules, &[], 100),
+                ApprovalGate::HardDeny,
+                "{mode}"
+            );
+        }
+        // Even a read tool and even with a session grant.
+        let read_rules = vec![rule("deny", "read_file", "C:\\proj\\*")];
+        let read_body = serde_json::json!({"path": "C:\\proj\\a.txt"});
+        assert_eq!(
+            approval_gate("turbo", true, "read_file", &read_body, &read_rules, &[], 100),
+            ApprovalGate::HardDeny
+        );
+        // End to end: Turbo does not run a denied command.
+        let state = test_state("turbo", rules);
+        let err = execute_tool(&state, "run_command", &body).unwrap_err();
+        assert_eq!((err.status, err.code), (403, "denied_by_rule"));
+    }
+
+    #[test]
+    fn allow_cannot_override_destructive() {
+        let rules = vec![
+            rule("allow", "run_command", "*"),
+            rule("allow", "delete_file", "*"),
+        ];
+        let destructive = serde_json::json!({"command": "rm -rf build", "cwd": "C:\\proj"});
+        for mode in ["approve", "auto"] {
+            assert_eq!(
+                approval_gate(mode, false, "run_command", &destructive, &rules, &[], 100),
+                ApprovalGate::NeedsCard,
+                "{mode}"
+            );
+            assert_eq!(
+                approval_gate(
+                    mode,
+                    false,
+                    "delete_file",
+                    &serde_json::json!({"path": "C:\\proj\\a.txt"}),
+                    &rules,
+                    &[],
+                    100
+                ),
+                ApprovalGate::NeedsCard,
+                "{mode}"
+            );
+        }
+        // The same allow rule still covers a safe command.
+        let safe = serde_json::json!({"command": "git status", "cwd": "C:\\proj"});
+        assert_eq!(
+            approval_gate("approve", false, "run_command", &safe, &rules, &[], 100),
+            ApprovalGate::Allowed
+        );
+    }
+
+    #[test]
+    fn session_pattern_abuse_is_rejected() {
+        let push = serde_json::json!({"command": "git push origin main", "cwd": "C:\\proj"});
+        let template = session_grant_template("run_command", &push).unwrap();
+        assert_eq!(template.pattern, "git push *");
+        let grant = encode_session_grant(&template, 2_000);
+        let covered = serde_json::json!({"command": "git push origin dev", "cwd": "c:/proj/"});
+        assert!(session_grant_matches("run_command", &covered, &grant, 1_000));
+        for abuse in [
+            "git push --force origin main",
+            "git push --force-with-lease origin main",
+            "git push -f origin main",
+            "git -c core.sshCommand=evil status",
+        ] {
+            let body = serde_json::json!({"command": abuse, "cwd": "C:\\proj"});
+            assert!(
+                !session_grant_matches("run_command", &body, &grant, 1_000),
+                "{abuse}"
+            );
+        }
+        // Cwd binding and expiry both fail closed.
+        let other_cwd = serde_json::json!({"command": "git push origin dev", "cwd": "C:\\other"});
+        assert!(!session_grant_matches("run_command", &other_cwd, &grant, 1_000));
+        assert!(!session_grant_matches("run_command", &covered, &grant, 2_000));
+        // Minimum two tokens, no flag as second token, no chaining.
+        for command in [
+            "git",
+            "git -c core.sshCommand=evil status",
+            "git status; rm -rf build",
+            "git status && cargo build",
+            "git push --force",
+        ] {
+            let body = serde_json::json!({"command": command, "cwd": "C:\\proj"});
+            assert!(
+                session_grant_template("run_command", &body).is_none(),
+                "{command}"
+            );
+        }
+        // Two-token commands grant the exact command only.
+        let status = serde_json::json!({"command": "git status", "cwd": "C:\\proj"});
+        let template = session_grant_template("run_command", &status).unwrap();
+        assert_eq!(template.pattern, "git status");
+        let grant = encode_session_grant(&template, 2_000);
+        assert!(session_grant_matches("run_command", &status, &grant, 1_000));
+        let longer = serde_json::json!({"command": "git status --short", "cwd": "C:\\proj"});
+        assert!(!session_grant_matches("run_command", &longer, &grant, 1_000));
+    }
+
+    #[test]
+    fn interpreter_and_term_send_get_no_session() {
+        for (tool, body) in [
+            ("run_command", serde_json::json!({"command": "python script.py", "cwd": "C:\\proj"})),
+            ("run_command", serde_json::json!({"command": "C:\\Python312\\python.exe script.py", "cwd": "C:\\proj"})),
+            ("run_command", serde_json::json!({"command": "powershell -Command Get-Date", "cwd": "C:\\proj"})),
+            ("run_command", serde_json::json!({"command": "node app.js", "cwd": "C:\\proj"})),
+            ("job_start", serde_json::json!({"command": "pwsh -File build.ps1", "cwd": "C:\\proj"})),
+            ("term_send", serde_json::json!({"text": "git status\n"})),
+            ("term_start", serde_json::json!({"cwd": "C:\\proj"})),
+            ("batch", serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}]})),
+            ("type_text", serde_json::json!({"text": "hello"})),
+            ("clipboard_set", serde_json::json!({"text": "hello"})),
+            ("key", serde_json::json!({"combo": "ctrl+s"})),
+        ] {
+            assert!(
+                session_grant_template(tool, &body).is_none(),
+                "{tool} {body}"
+            );
+            let card = approval_card_data(tool, &body, "summary", "approve");
+            assert!(!card.session_eligible, "{tool}");
+        }
+    }
+
+    #[test]
+    fn gui_auto_policy_and_full_card_text() {
+        let empty: Vec<ApprovalRule> = Vec::new();
+        for (tool, body) in [
+            ("click", serde_json::json!({"x": 1, "y": 2})),
+            ("type_text", serde_json::json!({"text": "rm -rf build\n"})),
+            ("key", serde_json::json!({"combo": "win+r"})),
+            ("clipboard_set", serde_json::json!({"text": "secret"})),
+            (
+                "batch",
+                serde_json::json!({"actions": [{"tool": "type_text", "text": "hi"}]}),
+            ),
+        ] {
+            assert_eq!(
+                approval_gate("auto", false, tool, &body, &empty, &[], 100),
+                ApprovalGate::NeedsCard,
+                "{tool}"
+            );
+        }
+        for (tool, body) in [
+            ("move_mouse", serde_json::json!({"x": 1, "y": 2})),
+            ("scroll", serde_json::json!({"x": 1, "y": 2, "delta_y": -3})),
+        ] {
+            assert_eq!(
+                approval_gate("auto", false, tool, &body, &empty, &[], 100),
+                ApprovalGate::Allowed,
+                "{tool}"
+            );
+        }
+        // An allow rule may cover GUI input (not destructive).
+        let rules = vec![rule("allow", "click", "*")];
+        assert_eq!(
+            approval_gate(
+                "auto",
+                false,
+                "click",
+                &serde_json::json!({"x": 1, "y": 2}),
+                &rules,
+                &[],
+                100
+            ),
+            ApprovalGate::Allowed
+        );
+        // The card carries the full typed text, not a char count.
+        let body = serde_json::json!({"text": "the full typed sentence"});
+        let card = approval_card_data("type_text", &body, "chars=23", "auto");
+        assert!(card.full_text.contains("the full typed sentence"));
+        assert!(!card.session_eligible);
+    }
+
+    #[test]
+    fn deny_rules_block_equivalent_tools() {
+        // batch_edit is edit and write per path, and the reverse.
+        let batch_edit = serde_json::json!({"edits": [
+            {"path": "C:\\proj\\a.txt", "old": "x", "new": "y"},
+            {"path": "C:\\other\\b.txt", "old": "x", "new": "y"}
+        ]});
+        for denied_tool in ["edit_file", "write_file", "batch_edit"] {
+            let rules = vec![rule("deny", denied_tool, "C:\\proj\\*")];
+            for mode in ["approve", "auto", "turbo"] {
+                assert_eq!(
+                    approval_gate(mode, false, "batch_edit", &batch_edit, &rules, &[], 100),
+                    ApprovalGate::HardDeny,
+                    "{denied_tool} {mode}"
+                );
+            }
+        }
+        let rules = vec![rule("deny", "batch_edit", "C:\\proj\\*")];
+        assert_eq!(
+            approval_gate(
+                "turbo",
+                false,
+                "write_file",
+                &serde_json::json!({"path": "C:\\proj\\a.txt", "text": "x"}),
+                &rules,
+                &[],
+                100
+            ),
+            ApprovalGate::HardDeny
+        );
+        // Undo is write and delete (blanket form at the gate,
+        // path-specific form in execute_tool).
+        for denied_tool in ["write_file", "edit_file", "delete_file"] {
+            let rules = vec![rule("deny", denied_tool, "*")];
+            for undo in ["undo_last", "undo_to"] {
+                assert_eq!(
+                    approval_gate(
+                        "turbo",
+                        false,
+                        undo,
+                        &serde_json::json!({"id": "x"}),
+                        &rules,
+                        &[],
+                        100
+                    ),
+                    ApprovalGate::HardDeny,
+                    "{denied_tool} {undo}"
+                );
+            }
+        }
+        // job_start and term_send are run_command; term_start is
+        // blocked by a blanket shell deny.
+        let rules = vec![rule("deny", "run_command", "git *")];
+        for (tool, body) in [
+            ("job_start", serde_json::json!({"command": "git push", "cwd": "C:\\proj"})),
+            ("term_send", serde_json::json!({"text": "git push"})),
+        ] {
+            assert_eq!(
+                approval_gate("turbo", false, tool, &body, &rules, &[], 100),
+                ApprovalGate::HardDeny,
+                "{tool}"
+            );
+        }
+        let blanket = vec![rule("deny", "run_command", "*")];
+        assert_eq!(
+            approval_gate(
+                "turbo",
+                false,
+                "term_start",
+                &serde_json::json!({"cwd": "C:\\proj"}),
+                &blanket,
+                &[],
+                100
+            ),
+            ApprovalGate::HardDeny
+        );
+        // A batch is its inner actions.
+        let batch = serde_json::json!({"actions": [
+            {"tool": "move_mouse", "x": 1, "y": 2},
+            {"tool": "type_text", "text": "hello"}
+        ]});
+        let rules = vec![rule("deny", "type_text", "*")];
+        assert_eq!(
+            approval_gate("turbo", false, "batch", &batch, &rules, &[], 100),
+            ApprovalGate::HardDeny
+        );
+        let click_batch = serde_json::json!({"actions": [{"tool": "click_element", "id": "e1"}]});
+        let rules = vec![rule("deny", "click", "*")];
+        assert_eq!(
+            approval_gate("turbo", false, "batch", &click_batch, &rules, &[], 100),
+            ApprovalGate::HardDeny
+        );
+        // Health, job reads, path readers and screenshot twins.
+        let cases: Vec<(&str, &str, serde_json::Value, bool)> = vec![
+            ("health", "*", serde_json::json!({}), true),
+            ("job_status", "*", serde_json::json!({}), true),
+            (
+                "read_file",
+                "C:\\proj\\*",
+                serde_json::json!({"path": "C:\\proj", "pattern": "secret"}),
+                true,
+            ),
+            ("screenshot", "*", serde_json::json!({}), true),
+        ];
+        let tools = ["health", "job_list", "grep_files", "wait_for_visual_change"];
+        for ((denied_tool, pattern, body, is_read), tool) in cases.into_iter().zip(tools) {
+            let rules = vec![rule("deny", denied_tool, pattern)];
+            assert_eq!(
+                approval_gate("turbo", is_read, tool, &body, &rules, &[], 100),
+                ApprovalGate::HardDeny,
+                "{denied_tool} blocks {tool}"
+            );
+        }
+        // Allow rules do not expand to equivalents.
+        let rules = vec![rule("allow", "batch_edit", "*")];
+        assert_eq!(
+            approval_gate(
+                "approve",
+                false,
+                "write_file",
+                &serde_json::json!({"path": "C:\\proj\\a.txt", "text": "x"}),
+                &rules,
+                &[],
+                100
+            ),
+            ApprovalGate::NeedsCard
+        );
+    }
+
+    #[test]
+    fn self_update_always_cards_and_auto_gates() {
+        let allow = vec![
+            rule("allow", "self_update", "*"),
+            rule("allow", "term_start", "*"),
+            rule("allow", "undo_last", "*"),
+        ];
+        for mode in ["approve", "auto"] {
+            assert_eq!(
+                approval_gate(
+                    mode,
+                    false,
+                    "self_update",
+                    &serde_json::json!({}),
+                    &allow,
+                    &[],
+                    100
+                ),
+                ApprovalGate::NeedsCard,
+                "{mode}"
+            );
+        }
+        // Turbo stays the user's explicit bypass, deny aside.
+        assert_eq!(
+            approval_gate(
+                "turbo",
+                false,
+                "self_update",
+                &serde_json::json!({}),
+                &allow,
+                &[],
+                100
+            ),
+            ApprovalGate::Allowed
+        );
+        assert!(is_destructive(
+            "self_update",
+            &serde_json::json!({"allow_downgrade": true})
+        ));
+        assert!(!is_destructive("self_update", &serde_json::json!({})));
+        // term_start asks in Auto unless an allow rule covers it;
+        // undo asks as destructive even with an allow rule;
+        // batch_edit runs in Auto like edit_file.
+        let empty: Vec<ApprovalRule> = Vec::new();
+        assert_eq!(
+            approval_gate(
+                "auto",
+                false,
+                "term_start",
+                &serde_json::json!({"cwd": "C:\\proj"}),
+                &empty,
+                &[],
+                100
+            ),
+            ApprovalGate::NeedsCard
+        );
+        assert_eq!(
+            approval_gate(
+                "auto",
+                false,
+                "term_start",
+                &serde_json::json!({"cwd": "C:\\proj"}),
+                &allow,
+                &[],
+                100
+            ),
+            ApprovalGate::Allowed
+        );
+        assert_eq!(
+            approval_gate("auto", false, "undo_last", &serde_json::json!({}), &allow, &[], 100),
+            ApprovalGate::NeedsCard
+        );
+        assert_eq!(
+            approval_gate(
+                "auto",
+                false,
+                "batch_edit",
+                &serde_json::json!({"edits": [{"path": "C:\\proj\\a.txt", "old": "x", "new": "y"}]}),
+                &empty,
+                &[],
+                100
+            ),
+            ApprovalGate::Allowed
+        );
+    }
+
+    #[test]
+    fn session_dangerous_git_forms_get_no_grant() {
+        for command in [
+            "git clean -fd",
+            "git clean -n",
+            "git checkout .",
+            "git checkout ./src",
+            "git restore .",
+            "git restore src/main.rs",
+            "git reset --soft HEAD~1",
+            "git push origin +main:main",
+            "git push origin :main",
+            "git push -fv origin main",
+            "git branch -D feature",
+        ] {
+            let body = serde_json::json!({"command": command, "cwd": "C:\\proj"});
+            assert!(
+                session_grant_template("run_command", &body).is_none(),
+                "{command}"
+            );
+        }
+        // A branch-switch grant cannot be ridden into a discard,
+        // and a push grant cannot be ridden into a force refspec.
+        let switch = serde_json::json!({"command": "git checkout feature", "cwd": "C:\\proj"});
+        let grant = encode_session_grant(
+            &session_grant_template("run_command", &switch).unwrap(),
+            2_000,
+        );
+        assert!(session_grant_matches("run_command", &switch, &grant, 1_000));
+        for abuse in ["git checkout .", "git checkout -f feature"] {
+            let body = serde_json::json!({"command": abuse, "cwd": "C:\\proj"});
+            assert!(!session_grant_matches("run_command", &body, &grant, 1_000), "{abuse}");
+        }
+        let push = serde_json::json!({"command": "git push origin main", "cwd": "C:\\proj"});
+        let grant = encode_session_grant(
+            &session_grant_template("run_command", &push).unwrap(),
+            2_000,
+        );
+        for abuse in ["git push origin +main:main", "git push origin :main"] {
+            let body = serde_json::json!({"command": abuse, "cwd": "C:\\proj"});
+            assert!(!session_grant_matches("run_command", &body, &grant, 1_000), "{abuse}");
+        }
+    }
+
+    #[test]
+    fn click_session_is_coordinate_bound() {
+        let click = serde_json::json!({"x": 10, "y": 20, "button": "left", "double": false});
+        let template = session_grant_template("click", &click).unwrap();
+        assert!(template.pattern.contains("x=10"), "{}", template.pattern);
+        let grant = encode_session_grant(&template, 2_000);
+        assert!(session_grant_matches("click", &click, &grant, 1_000));
+        for other in [
+            serde_json::json!({"x": 11, "y": 20, "button": "left", "double": false}),
+            serde_json::json!({"x": 10, "y": 20, "button": "right", "double": false}),
+            serde_json::json!({"x": 10, "y": 20, "button": "left", "double": true}),
+        ] {
+            assert!(!session_grant_matches("click", &other, &grant, 1_000), "{other}");
+        }
+    }
+
+    #[test]
+    fn relay_form_values_are_url_decoded_once() {
+        assert_eq!(
+            form_value("relay_url=https%3A%2F%2Frelay.example%2Fbase%3Fx%3D1%26y%3D2", "relay_url")
+                .as_deref(),
+            Some("https://relay.example/base?x=1&y=2")
+        );
+        // A literal %20 in the value survives: decode happens once.
+        assert_eq!(form_value("folder=C%3A%5Ca%2520b", "folder").as_deref(), Some("C:\\a%20b"));
+        let state = test_state("approve", Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.config_path = std::env::temp_dir()
+                .join(format!("muse-pc-use-relay-test-{}.json", std::process::id()));
+        }
+        let form = "csrf=test-csrf&relay_url=https%3A%2F%2Frelay.example%2Fbase%3Fx%3D1%26y%3D2\
+                    &relay_id=pc%201&relay_token=a%2Bb%26c%3Dd%25e";
+        let response = handle_with_origin(
+            &state,
+            &request(
+                "POST",
+                "/dashboard/relay",
+                vec![("host", "127.0.0.1:8765")],
+                form,
+            ),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(response.status, 303);
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.config.relay_url, "https://relay.example/base?x=1&y=2");
+        assert_eq!(guard.config.relay_id, "pc 1");
+        assert_eq!(guard.config.relay_token, "a+b&c=d%e");
+        let _ = std::fs::remove_file(&guard.config_path);
+    }
+
+    #[test]
+    fn health_and_mcp_jobs_go_through_the_gate() {
+        let rules = vec![rule("deny", "health", "*"), rule("deny", "job_status", "*")];
+        let state = test_state("turbo", rules);
+        let err = execute_tool(&state, "health", &serde_json::json!({})).unwrap_err();
+        assert_eq!((err.status, err.code), (403, "denied_by_rule"));
+        let err = execute_tool(&state, "job_list", &serde_json::json!({})).unwrap_err();
+        assert_eq!((err.status, err.code), (403, "denied_by_rule"));
+        // REST /v1/health is gated too, not a side door.
+        let response = handle_with_origin(
+            &state,
+            &request(
+                "GET",
+                "/v1/health",
+                vec![("authorization", "Bearer test-key")],
+                "",
+            ),
+            TransportOrigin::RemoteApi,
+        );
+        assert_eq!(response.status, 403);
+        // MCP jobs resource reads through execute_tool/job_list.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+            "params": {"uri": "muse://agent/jobs"}
+        })
+        .to_string();
+        let response = handle_with_origin(
+            &state,
+            &request(
+                "POST",
+                "/mcp",
+                vec![("authorization", "Bearer test-key")],
+                &body,
+            ),
+            TransportOrigin::RemoteApi,
+        );
+        assert!(
+            response.body.contains("denied_by_rule"),
+            "{}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn shell_command_summary_is_redacted() {
+        let body = serde_json::json!({
+            "command": "git push https://user:secret-token@host/repo.git",
+            "cwd": "C:\\proj"
+        });
+        let summary = params_summary("run_command", &body);
+        assert!(!summary.contains("secret-token"), "{summary}");
+        assert!(summary.contains("cmd=git chars="), "{summary}");
+        assert!(summary.contains("sha256="), "{summary}");
+        let assignment = redacted_command("TOKEN=secret-value curl example.com");
+        assert!(!assignment.contains("secret-value"), "{assignment}");
+        assert!(assignment.starts_with("<redacted>"), "{assignment}");
+        // Redaction is idempotent for journal entries loaded back.
+        assert_eq!(redacted_command(&summary[summary.find("git").unwrap()..]), summary[summary.find("git").unwrap()..]);
+    }
 }

@@ -494,40 +494,281 @@ fn read_for_edit(path: &Path) -> Result<String, String> {
 /// the Approve card. The preview is dashboard-only; it must never be
 /// written to the persisted log (file contents stay out of the log).
 pub fn edit_preview(path: &Path, old: &str, new: &str) -> Result<String, String> {
+    edit_preview_opts(path, old, new, false)
+}
+
+/// edit_preview with replace_all: every occurrence is replaced, so
+/// at least one must exist instead of exactly one.
+pub fn edit_preview_opts(
+    path: &Path,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<String, String> {
     if old.is_empty() {
         return Err("bad_request: edit_file needs a non-empty old string".to_string());
     }
     let content = read_for_edit(path)?;
     let count = content.matches(old).count();
-    if count != 1 {
+    if replace_all {
+        if count == 0 {
+            return Err(
+                "bad_request: old string occurs 0 times, edit_file needs at least 1".to_string(),
+            );
+        }
+    } else if count != 1 {
         return Err(format!(
-            "bad_request: old string occurs {count} times, edit_file needs exactly 1"
+            "bad_request: old string occurs {count} times, edit_file needs exactly 1 (or replace_all=true)"
         ));
     }
+    Ok(edit_diff_preview(&content, old, new, count))
+}
+
+fn edit_diff_preview(content: &str, old: &str, new: &str, count: usize) -> String {
     let start = content.find(old).unwrap_or(0);
     let first_line = content[..start].matches('\n').count() + 1;
-    let mut preview = format!("@@ line {first_line} @@\n");
+    let mut preview = if count > 1 {
+        format!("@@ line {first_line}, {count} occurrences @@\n")
+    } else {
+        format!("@@ line {first_line} @@\n")
+    };
     for line in old.lines().take(20) {
         preview.push_str(&format!("- {}\n", truncate_chars(line, 200)));
     }
     for line in new.lines().take(20) {
         preview.push_str(&format!("+ {}\n", truncate_chars(line, 200)));
     }
-    Ok(truncate_chars(&preview, 4000))
+    truncate_chars(&preview, 4000)
 }
 
 /// Exact string replace, exactly one occurrence, atomic write.
 pub fn edit_file(path: &Path, old: &str, new: &str) -> Result<serde_json::Value, String> {
+    edit_file_opts(path, old, new, false)
+}
+
+/// edit_file with replace_all. Result "replaced" is the real count.
+pub fn edit_file_opts(
+    path: &Path,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<serde_json::Value, String> {
     // Reuse preview validation so Approve and execution agree.
-    edit_preview(path, old, new)?;
+    edit_preview_opts(path, old, new, replace_all)?;
     let content = read_for_edit(path)?;
-    let updated = content.replacen(old, new, 1);
+    let count = content.matches(old).count();
+    let updated = if replace_all {
+        content.replace(old, new)
+    } else {
+        content.replacen(old, new, 1)
+    };
     write_file(path, &updated)?;
     Ok(serde_json::json!({
         "ok": true,
-        "replaced": 1,
+        "replaced": count,
         "size": updated.len(),
     }))
+}
+
+/// One edit inside a batch_edit call. The caller must already have
+/// run every path through check_path (allowlist and hard deny),
+/// exactly like edit_file.
+#[derive(Clone, Debug)]
+pub struct BatchEdit {
+    pub path: PathBuf,
+    pub old: String,
+    pub new: String,
+    pub replace_all: bool,
+}
+
+pub const BATCH_EDIT_MAX: usize = 50;
+
+struct PlannedFile {
+    path: PathBuf,
+    original: String,
+    updated: String,
+    replaced: usize,
+}
+
+/// Simulate a whole batch in memory: edits apply in order, several
+/// edits may touch one file, and any invalid edit fails the batch
+/// before a single byte is written.
+fn plan_batch_edit(edits: &[BatchEdit]) -> Result<Vec<PlannedFile>, String> {
+    if edits.is_empty() {
+        return Err("bad_request: batch_edit needs at least one edit".to_string());
+    }
+    if edits.len() > BATCH_EDIT_MAX {
+        return Err(format!(
+            "bad_request: batch_edit is capped at {BATCH_EDIT_MAX} edits"
+        ));
+    }
+    let mut planned: Vec<PlannedFile> = Vec::new();
+    for (i, edit) in edits.iter().enumerate() {
+        if edit.old.is_empty() {
+            return Err(format!(
+                "bad_request: batch_edit edit {i} needs a non-empty old string"
+            ));
+        }
+        let slot = match planned.iter().position(|f| f.path == edit.path) {
+            Some(slot) => slot,
+            None => {
+                let original =
+                    read_for_edit(&edit.path).map_err(|e| format!("batch_edit edit {i}: {e}"))?;
+                planned.push(PlannedFile {
+                    path: edit.path.clone(),
+                    updated: original.clone(),
+                    original,
+                    replaced: 0,
+                });
+                planned.len() - 1
+            }
+        };
+        let file = &mut planned[slot];
+        let count = file.updated.matches(&edit.old).count();
+        if edit.replace_all {
+            if count == 0 {
+                return Err(format!(
+                    "bad_request: batch_edit edit {i} old string occurs 0 times in {}",
+                    edit.path.display()
+                ));
+            }
+            file.updated = file.updated.replace(&edit.old, &edit.new);
+        } else {
+            if count != 1 {
+                return Err(format!(
+                    "bad_request: batch_edit edit {i} old string occurs {count} times in {}, needs exactly 1 (or replace_all=true)",
+                    edit.path.display()
+                ));
+            }
+            file.updated = file.updated.replacen(&edit.old, &edit.new, 1);
+        }
+        if file.updated.len() > WRITE_CAP_BYTES {
+            return Err(format!(
+                "bad_request: batch_edit edit {i} grows {} over the {WRITE_CAP_BYTES} byte cap",
+                edit.path.display()
+            ));
+        }
+        file.replaced += count;
+    }
+    Ok(planned)
+}
+
+/// Unique paths a batch touches, in first-use order. The caller
+/// checkpoints these (or uses batch_edit_checkpointed) and shows
+/// batch_edit_preview on the Approve card.
+pub fn batch_edit_paths(edits: &[BatchEdit]) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for edit in edits {
+        if !paths.contains(&edit.path) {
+            paths.push(edit.path.clone());
+        }
+    }
+    paths
+}
+
+/// One diff for the whole batch, for the Approve card. Dashboard
+/// only, never persisted to the log, same rule as edit_preview.
+pub fn batch_edit_preview(edits: &[BatchEdit]) -> Result<String, String> {
+    // Validate against the simulated contents, not the disk state,
+    // so chained edits on one file preview what will really run.
+    plan_batch_edit(edits)?;
+    let mut preview = String::new();
+    let mut simulated: Vec<(PathBuf, String)> = Vec::new();
+    for edit in edits {
+        let content = match simulated.iter().position(|(p, _)| *p == edit.path) {
+            Some(slot) => simulated[slot].1.clone(),
+            None => {
+                let content = read_for_edit(&edit.path)?;
+                simulated.push((edit.path.clone(), content.clone()));
+                content
+            }
+        };
+        let count = content.matches(&edit.old).count();
+        preview.push_str(&format!("--- {}\n", edit.path.display()));
+        preview.push_str(&edit_diff_preview(&content, &edit.old, &edit.new, count));
+        let next = if edit.replace_all {
+            content.replace(&edit.old, &edit.new)
+        } else {
+            content.replacen(&edit.old, &edit.new, 1)
+        };
+        if let Some(slot) = simulated.iter().position(|(p, _)| *p == edit.path) {
+            simulated[slot].1 = next;
+        }
+    }
+    Ok(truncate_chars(&preview, 16_000))
+}
+
+/// Apply a batch transaction-style: simulate everything first, then
+/// write each touched file once (atomic per file). A write failure
+/// rolls already-written files back to their original bytes and
+/// reports whether rollback fully succeeded. This is not a true
+/// multi-file transaction (a crash mid-write can still split it),
+/// which is why batch_edit_checkpointed exists.
+pub fn batch_edit(edits: &[BatchEdit]) -> Result<serde_json::Value, String> {
+    let planned = plan_batch_edit(edits)?;
+    let mut written: Vec<&PlannedFile> = Vec::new();
+    for file in &planned {
+        if let Err(e) = write_file(&file.path, &file.updated) {
+            let mut rollback_failed = Vec::new();
+            for done in written.iter().rev() {
+                if write_file(&done.path, &done.original).is_err() {
+                    rollback_failed.push(done.path.display().to_string());
+                }
+            }
+            return Err(if rollback_failed.is_empty() {
+                format!(
+                    "batch_edit failed writing {}: {e}; {} file(s) rolled back",
+                    file.path.display(),
+                    written.len()
+                )
+            } else {
+                format!(
+                    "batch_edit failed writing {}: {e}; rollback failed for: {}",
+                    file.path.display(),
+                    rollback_failed.join(", ")
+                )
+            });
+        }
+        written.push(file);
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "edits": edits.len(),
+        "replaced": planned.iter().map(|f| f.replaced).sum::<usize>(),
+        "files": planned.iter().map(|f| serde_json::json!({
+            "path": f.path.to_string_lossy(),
+            "replaced": f.replaced,
+            "size": f.updated.len(),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// batch_edit plus one checkpoint per touched file, taken after
+/// validation and before the first write, so undo can walk the
+/// batch back. Checkpointing is best effort like write_file; the
+/// result says how many of the files were checkpointed.
+pub fn batch_edit_checkpointed(
+    agent_dir: &Path,
+    edits: &[BatchEdit],
+) -> Result<serde_json::Value, String> {
+    plan_batch_edit(edits)?;
+    let paths = batch_edit_paths(edits);
+    let checkpointed = paths
+        .iter()
+        .filter(|path| checkpoint_before(agent_dir, path, "batch_edit"))
+        .count();
+    let mut result = batch_edit(edits)?;
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert(
+            "checkpointed_files".to_string(),
+            serde_json::json!(checkpointed),
+        );
+        obj.insert(
+            "checkpointed".to_string(),
+            serde_json::json!(checkpointed == paths.len()),
+        );
+    }
+    Ok(result)
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -588,6 +829,368 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
         }
     }
     found
+}
+
+pub const GLOB_DEFAULT_RESULTS: usize = 200;
+pub const GLOB_MAX_RESULTS: usize = 500;
+pub const GLOB_SCAN_CAP: usize = 20_000;
+
+/// Validate and split a glob pattern into path segments. Patterns
+/// are relative to the search root; absolute paths and `..` are
+/// refused so a pattern can never widen the checked root.
+fn glob_segments(pattern: &str) -> Result<Vec<String>, String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err("bad_request: empty glob pattern".to_string());
+    }
+    if pattern.chars().count() > 512 {
+        return Err("bad_request: glob pattern is too long".to_string());
+    }
+    let normalized = pattern.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized
+            .as_bytes()
+            .get(1)
+            .map(|b| *b == b':')
+            .unwrap_or(false)
+    {
+        return Err("bad_request: glob pattern must be relative to the root".to_string());
+    }
+    let mut segments = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err("bad_request: glob pattern must not contain ..".to_string());
+        }
+        // Reject an unclosed character class early, as a caller error.
+        let mut chars = segment.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '[' {
+                let mut closed = false;
+                if matches!(chars.peek(), Some('!') | Some('^')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                }
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err("bad_request: glob pattern has an unclosed [ class".to_string());
+                }
+            }
+        }
+        segments.push(segment.to_lowercase());
+    }
+    if segments.is_empty() {
+        return Err("bad_request: empty glob pattern".to_string());
+    }
+    Ok(segments)
+}
+
+/// One path segment against one pattern segment: `*`, `?` and
+/// `[...]` classes with ranges and `!` negation. Case-insensitive,
+/// both sides arrive lowercased. Iterative DP, no exponential
+/// backtracking on hostile patterns.
+fn glob_segment_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    // Tokenize the pattern once: Star, Any, Char, Class.
+    #[derive(Clone)]
+    enum Tok {
+        Star,
+        Any,
+        Char(char),
+        Class(bool, Vec<(char, char)>),
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                toks.push(Tok::Star);
+                i += 1;
+            }
+            '?' => {
+                toks.push(Tok::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = j < p.len() && (p[j] == '!' || p[j] == '^');
+                if negated {
+                    j += 1;
+                }
+                let mut ranges = Vec::new();
+                if j < p.len() && p[j] == ']' {
+                    ranges.push((']', ']'));
+                    j += 1;
+                }
+                while j < p.len() && p[j] != ']' {
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        ranges.push((p[j], p[j + 2]));
+                        j += 3;
+                    } else {
+                        ranges.push((p[j], p[j]));
+                        j += 1;
+                    }
+                }
+                if j >= p.len() {
+                    toks.push(Tok::Char('['));
+                    i += 1;
+                } else {
+                    toks.push(Tok::Class(negated, ranges));
+                    i = j + 1;
+                }
+            }
+            c => {
+                toks.push(Tok::Char(c));
+                i += 1;
+            }
+        }
+    }
+    // dp[ti] = pattern prefix matches text[..ti].
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for tok in &toks {
+        let mut next = vec![false; t.len() + 1];
+        match tok {
+            Tok::Star => {
+                let mut seen = false;
+                for (ti, cell) in next.iter_mut().enumerate() {
+                    seen = seen || dp[ti];
+                    *cell = seen;
+                }
+            }
+            Tok::Any => {
+                next[1..].copy_from_slice(&dp[..t.len()]);
+            }
+            Tok::Char(c) => {
+                for ti in 1..=t.len() {
+                    next[ti] = dp[ti - 1] && t[ti - 1] == *c;
+                }
+            }
+            Tok::Class(negated, ranges) => {
+                for ti in 1..=t.len() {
+                    let inside = ranges
+                        .iter()
+                        .any(|(lo, hi)| *lo <= t[ti - 1] && t[ti - 1] <= *hi);
+                    next[ti] = dp[ti - 1] && (inside != *negated);
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+/// Match relative path segments against pattern segments. `**`
+/// spans zero or more segments. A single-segment pattern matches
+/// the file name at any depth, so "*.rs" finds Rust files in the
+/// whole tree; anything with a slash anchors at the root.
+fn glob_path_match(pattern: &[String], path: &[String]) -> bool {
+    if pattern.len() == 1 && pattern[0] != "**" {
+        return path
+            .last()
+            .map(|name| glob_segment_match(&pattern[0], name))
+            .unwrap_or(false);
+    }
+    fn go(pattern: &[String], path: &[String]) -> bool {
+        if pattern.is_empty() {
+            return path.is_empty();
+        }
+        if pattern[0] == "**" {
+            return (0..=path.len()).any(|skip| go(&pattern[1..], &path[skip..]));
+        }
+        !path.is_empty()
+            && glob_segment_match(&pattern[0], &path[0])
+            && go(&pattern[1..], &path[1..])
+    }
+    go(pattern, path)
+}
+
+/// Glob search under a checked root: `*`, `?`, `[...]` per segment
+/// and `**` across segments, case-insensitive. Deny directories are
+/// never descended into, symlinks are not followed, and every match
+/// passes the same check_path gate as a direct read, so hard deny
+/// and allowlist hold per entry. Results sort by path.
+#[allow(clippy::too_many_arguments)]
+pub fn glob_files(
+    root: &Path,
+    pattern: &str,
+    max_results: usize,
+    allowlist: &[String],
+    agent_dir: &Path,
+    bypass: bool,
+) -> Result<serde_json::Value, String> {
+    let segments = glob_segments(pattern)?;
+    let max_results = max_results.clamp(1, GLOB_MAX_RESULTS);
+    let mut entries: Vec<DirEntry> = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
+    'walk: while let Some((dir, rel)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if scanned >= GLOB_SCAN_CAP {
+                truncated = true;
+                break 'walk;
+            }
+            scanned += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = file_type.is_dir();
+            if is_dir && DENY_DIRS.contains(&name.to_lowercase().as_str()) {
+                continue;
+            }
+            let mut child_rel = rel.clone();
+            child_rel.push(name.to_lowercase());
+            if glob_path_match(&segments, &child_rel) {
+                let path_text = entry.path().to_string_lossy().to_string();
+                match check_path(allowlist, agent_dir, &path_text, false, bypass) {
+                    Ok(path) => entries.push(DirEntry {
+                        name: name.clone(),
+                        path: path.to_string_lossy().to_string(),
+                        is_dir,
+                        size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                        depth: child_rel.len(),
+                    }),
+                    Err(_) => skipped += 1,
+                }
+                if entries.len() >= max_results {
+                    truncated = true;
+                    break 'walk;
+                }
+            }
+            if is_dir {
+                stack.push((entry.path(), child_rel));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(serde_json::json!({
+        "entries": entries,
+        "truncated": truncated,
+        "scanned": scanned,
+        "skipped": skipped,
+    }))
+}
+
+pub const HISTORY_MAX_LIMIT: usize = 200;
+const HISTORY_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// Parse persisted action-log lines ("<unix> <tool> <summary>
+/// <result>") into history entries, newest first. The summary is
+/// the already-redacted log text: typed text, clipboard and edit
+/// contents were logged by length only, and shell commands by
+/// first token, length and hash. Entries written before command
+/// redaction existed are re-redacted here on read, so history
+/// never re-exposes a full old command. `tool` filters exactly.
+fn history_detail(tool: &str, rest: &str) -> String {
+    if !matches!(tool, "run_command" | "job_start") {
+        return rest.to_string();
+    }
+    let Some(cmd_pos) = rest.find("cmd=") else {
+        return rest.to_string();
+    };
+    let (prefix, after) = rest.split_at(cmd_pos + 4);
+    let parts: Vec<&str> = after.split_whitespace().collect();
+    let already_redacted = parts.len() >= 3
+        && parts[1].starts_with("chars=")
+        && parts[2].starts_with("sha256=");
+    if already_redacted {
+        return rest.to_string();
+    }
+    // The trailing result word is not part of the command.
+    let command = match after.rsplit_once(' ') {
+        Some((head, last))
+            if matches!(
+                last,
+                "ok" | "error" | "approved" | "rejected" | "timeout"
+            ) =>
+        {
+            head
+        }
+        _ => after,
+    };
+    format!("{prefix}{}", crate::redacted_command(command))
+}
+pub fn history_from_lines(lines: &[String], limit: usize, tool: Option<&str>) -> serde_json::Value {
+    let limit = limit.clamp(1, HISTORY_MAX_LIMIT);
+    let mut entries = Vec::new();
+    for line in lines.iter().rev() {
+        if entries.len() >= limit {
+            break;
+        }
+        let mut parts = line.splitn(3, ' ');
+        let (Some(time), Some(name), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(time_unix) = time.parse::<u64>() else {
+            continue;
+        };
+        if tool.map(|t| t != name).unwrap_or(false) {
+            continue;
+        }
+        entries.push(serde_json::json!({
+            "time_unix": time_unix,
+            "tool": name,
+            "detail": history_detail(name, rest),
+        }));
+    }
+    serde_json::json!({
+        "entries": entries,
+        "count": entries.len(),
+    })
+}
+
+/// History from the persisted actions.log in the agent directory,
+/// reading only a bounded tail so a long-lived log stays cheap.
+/// A missing log is an empty history, not an error.
+pub fn history(
+    agent_dir: &Path,
+    limit: usize,
+    tool: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let path = agent_dir.join("actions.log");
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({"entries": [], "count": 0}));
+        }
+        Err(e) => return Err(format!("history read failed: {e}")),
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = size.saturating_sub(HISTORY_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("history read failed: {e}"))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("history read failed: {e}"))?;
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    if start > 0 && !lines.is_empty() {
+        // The tail window can start mid-line; that partial line
+        // would parse as garbage, drop it.
+        lines.remove(0);
+    }
+    Ok(history_from_lines(&lines, limit, tool))
 }
 
 /// Content search under a checked root. Literal substring, capped
@@ -1042,13 +1645,51 @@ pub fn checkpoint_peek_path(agent_dir: &Path) -> Option<String> {
         .map(|(_, meta)| meta.path.clone())
 }
 
-/// Restore the newest checkpoint and consume it. The caller must
-/// have checked the peeked path against allowlist and hard deny.
-pub fn undo_last(agent_dir: &Path) -> Result<serde_json::Value, String> {
+/// All checkpoints, newest first, with the id undo_to takes. The
+/// id is the checkpoint file stem: sortable, opaque to callers.
+pub fn checkpoint_list(agent_dir: &Path) -> serde_json::Value {
     let entries = checkpoint_entries(agent_dir);
-    let Some((stem, meta)) = entries.last() else {
-        return Err("bad_request: no checkpoint to undo".to_string());
+    let total_bytes: u64 = entries.iter().map(|(_, m)| m.size).sum();
+    let checkpoints: Vec<serde_json::Value> = entries
+        .iter()
+        .rev()
+        .map(|(stem, meta)| {
+            serde_json::json!({
+                "id": stem,
+                "path": meta.path,
+                "tool": meta.tool,
+                "time_unix": meta.time_unix,
+                "existed_before": meta.existed,
+                "size": meta.size,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "checkpoints": checkpoints,
+        "count": entries.len(),
+        "total_bytes": total_bytes,
+    })
+}
+
+/// Restore targets undo_to(id) would touch, newest first: the
+/// named checkpoint plus every newer one, since undoing to a point
+/// walks back through all later mutations. The caller runs each
+/// through check_path before undo_to touches anything, so a
+/// tampered checkpoint cannot point into a denied path.
+pub fn checkpoint_peek_paths_to(agent_dir: &Path, id: &str) -> Result<Vec<String>, String> {
+    let entries = checkpoint_entries(agent_dir);
+    let Some(pos) = entries.iter().position(|(stem, _)| stem == id) else {
+        return Err(format!("bad_request: no checkpoint {id}"));
     };
+    Ok(entries[pos..]
+        .iter()
+        .rev()
+        .map(|(_, meta)| meta.path.clone())
+        .collect())
+}
+
+/// Restore one checkpoint and consume it. Caller checked the path.
+fn restore_checkpoint(agent_dir: &Path, stem: &str, meta: &CheckpointMeta) -> Result<(), String> {
     let dir = checkpoints_dir(agent_dir);
     let target = PathBuf::from(&meta.path);
     if meta.existed {
@@ -1068,13 +1709,70 @@ pub fn undo_last(agent_dir: &Path) -> Result<serde_json::Value, String> {
     }
     let _ = std::fs::remove_file(dir.join(format!("{stem}.json")));
     let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
+    Ok(())
+}
+
+/// Restore the newest checkpoint and consume it. The caller must
+/// have checked the peeked path against allowlist and hard deny.
+pub fn undo_last(agent_dir: &Path) -> Result<serde_json::Value, String> {
+    let entries = checkpoint_entries(agent_dir);
+    let Some((stem, meta)) = entries.last() else {
+        return Err("bad_request: no checkpoint to undo".to_string());
+    };
+    restore_checkpoint(agent_dir, stem, meta)?;
     Ok(serde_json::json!({
         "ok": true,
+        "id": stem,
         "restored_path": meta.path,
         "tool": meta.tool,
         "existed_before": meta.existed,
         "size": meta.size,
         "checkpoints_left": entries.len() - 1,
+    }))
+}
+
+/// Undo back to a checkpoint from checkpoint_list: restores the
+/// named checkpoint and every newer one, newest first, consuming
+/// them all, so the tree returns to the state before that
+/// checkpoint was taken. Older checkpoints stay. The caller must
+/// have checked every path from checkpoint_peek_paths_to against
+/// allowlist and hard deny first. Snapshot data is verified before
+/// the first restore, so a missing .bin fails before any mutation;
+/// a failure mid-walk reports how many were already restored.
+pub fn undo_to(agent_dir: &Path, id: &str) -> Result<serde_json::Value, String> {
+    let entries = checkpoint_entries(agent_dir);
+    let Some(pos) = entries.iter().position(|(stem, _)| stem == id) else {
+        return Err(format!("bad_request: no checkpoint {id}"));
+    };
+    let dir = checkpoints_dir(agent_dir);
+    for (stem, meta) in &entries[pos..] {
+        if meta.existed && !dir.join(format!("{stem}.bin")).is_file() {
+            return Err(format!(
+                "checkpoint data missing for {stem}, nothing restored"
+            ));
+        }
+    }
+    let mut restored = Vec::new();
+    for (stem, meta) in entries[pos..].iter().rev() {
+        if let Err(e) = restore_checkpoint(agent_dir, stem, meta) {
+            return Err(format!(
+                "undo_to failed at checkpoint {stem} after restoring {}: {e}",
+                restored.len()
+            ));
+        }
+        restored.push(serde_json::json!({
+            "id": stem,
+            "restored_path": meta.path,
+            "tool": meta.tool,
+            "existed_before": meta.existed,
+            "size": meta.size,
+        }));
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "undone_to": id,
+        "restored": restored,
+        "checkpoints_left": pos,
     }))
 }
 
@@ -1431,6 +2129,214 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn edit_replace_all_counts_and_still_needs_a_hit() {
+        let root = temp_root("replace-all");
+        let file = root.join("code.txt");
+        std::fs::write(&file, "alpha beta alpha alpha\n").unwrap();
+        let preview = edit_preview_opts(&file, "alpha", "x", true).unwrap();
+        assert!(preview.contains("3 occurrences"), "got: {preview}");
+        let result = edit_file_opts(&file, "alpha", "x", true).unwrap();
+        assert_eq!(result["replaced"], 3);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x beta x x\n");
+        let err = edit_file_opts(&file, "alpha", "y", true).unwrap_err();
+        assert!(err.contains("occurs 0 times"), "got: {err}");
+        // Default path still refuses ambiguity.
+        std::fs::write(&file, "a a\n").unwrap();
+        assert!(edit_file(&file, "a", "b").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_edit_chains_one_file_and_rolls_back_on_bad_edit() {
+        let root = temp_root("batch-edit");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "one two\n").unwrap();
+        std::fs::write(&b, "red red\n").unwrap();
+        let edits = vec![
+            BatchEdit {
+                path: a.clone(),
+                old: "one".into(),
+                new: "1".into(),
+                replace_all: false,
+            },
+            // Chained: sees the simulated result of the first edit.
+            BatchEdit {
+                path: a.clone(),
+                old: "1 two".into(),
+                new: "1 2".into(),
+                replace_all: false,
+            },
+            BatchEdit {
+                path: b.clone(),
+                old: "red".into(),
+                new: "blue".into(),
+                replace_all: true,
+            },
+        ];
+        let preview = batch_edit_preview(&edits).unwrap();
+        assert!(
+            preview.contains("a.txt") && preview.contains("b.txt"),
+            "{preview}"
+        );
+        assert_eq!(batch_edit_paths(&edits), vec![a.clone(), b.clone()]);
+        let result = batch_edit(&edits).unwrap();
+        assert_eq!(result["replaced"], 4);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "1 2\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "blue blue\n");
+        // A bad edit anywhere fails the batch before any write.
+        let bad = vec![
+            BatchEdit {
+                path: a.clone(),
+                old: "1".into(),
+                new: "x".into(),
+                replace_all: false,
+            },
+            BatchEdit {
+                path: b.clone(),
+                old: "missing".into(),
+                new: "y".into(),
+                replace_all: false,
+            },
+        ];
+        assert!(batch_edit(&bad).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "1 2\n");
+        assert!(batch_edit(&[]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_edit_checkpointed_undoes_via_checkpoints() {
+        let root = temp_root("batch-ckpt");
+        let agent_dir = root.join("agent-config");
+        let a = root.join("a.txt");
+        std::fs::write(&a, "before\n").unwrap();
+        let edits = vec![BatchEdit {
+            path: a.clone(),
+            old: "before".into(),
+            new: "after".into(),
+            replace_all: false,
+        }];
+        let result = batch_edit_checkpointed(&agent_dir, &edits).unwrap();
+        assert_eq!(result["checkpointed"], true);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "after\n");
+        undo_last(&agent_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "before\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkpoint_list_and_undo_to_walks_back() {
+        let root = temp_root("undo-to");
+        let agent_dir = root.join("agent-config");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "a1").unwrap();
+        std::fs::write(&b, "b1").unwrap();
+        assert!(checkpoint_before(&agent_dir, &a, "write_file"));
+        std::fs::write(&a, "a2").unwrap();
+        assert!(checkpoint_before(&agent_dir, &b, "write_file"));
+        std::fs::write(&b, "b2").unwrap();
+        assert!(checkpoint_before(&agent_dir, &a, "edit_file"));
+        std::fs::write(&a, "a3").unwrap();
+
+        let list = checkpoint_list(&agent_dir);
+        assert_eq!(list["count"], 3);
+        let items = list["checkpoints"].as_array().unwrap();
+        // Newest first; undo to the oldest restores everything.
+        let oldest = items[2]["id"].as_str().unwrap().to_string();
+        let targets = checkpoint_peek_paths_to(&agent_dir, &oldest).unwrap();
+        assert_eq!(targets.len(), 3);
+        let result = undo_to(&agent_dir, &oldest).unwrap();
+        assert_eq!(result["restored"].as_array().unwrap().len(), 3);
+        assert_eq!(result["checkpoints_left"], 0);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b1");
+        assert!(undo_to(&agent_dir, &oldest).is_err());
+        assert!(undo_to(&agent_dir, "../escape").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn glob_files_patterns_and_deny() {
+        let root = temp_root("glob");
+        std::fs::create_dir_all(root.join("src").join("deep")).unwrap();
+        std::fs::write(root.join("src").join("main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("src").join("deep").join("lib.rs"), "").unwrap();
+        std::fs::write(root.join("src").join("notes.md"), "").unwrap();
+        std::fs::write(root.join("top.rs"), "").unwrap();
+        std::fs::write(root.join("server.pem"), "key").unwrap();
+        std::fs::write(root.join(".ssh").join("hidden.rs"), "").unwrap();
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // Bare pattern matches the name at any depth, deny dir skipped.
+        let all_rs = glob_files(&root, "*.rs", 100, &allowlist, &agent_dir, false).unwrap();
+        assert_eq!(
+            names(&all_rs),
+            vec!["lib.rs", "main.rs", "top.rs"],
+            "{all_rs}"
+        );
+        // Anchored segment does not descend.
+        let anchored = glob_files(&root, "src/*.rs", 100, &allowlist, &agent_dir, false).unwrap();
+        assert_eq!(names(&anchored), vec!["main.rs"]);
+        // ** spans segments, classes and ? work.
+        let deep = glob_files(&root, "src/**/*.rs", 100, &allowlist, &agent_dir, false).unwrap();
+        assert_eq!(names(&deep), vec!["lib.rs", "main.rs"]);
+        let class =
+            glob_files(&root, "src/*.[rm][sd]", 100, &allowlist, &agent_dir, false).unwrap();
+        assert_eq!(names(&class), vec!["main.rs", "notes.md"]);
+        // Denied file matched by pattern is skipped, never returned.
+        let pem = glob_files(&root, "*.pem", 100, &allowlist, &agent_dir, true).unwrap();
+        assert_eq!(names(&pem).len(), 0);
+        assert_eq!(pem["skipped"], 1);
+        // Escapes and malformed patterns are caller errors.
+        for bad in ["../*.rs", "/etc/*", "C:\\Windows\\*", "*.rs[", ""] {
+            let err = glob_files(&root, bad, 10, &allowlist, &agent_dir, false).unwrap_err();
+            assert!(err.starts_with("bad_request: "), "{bad} got: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_parses_filters_and_bounds() {
+        let root = temp_root("history");
+        let agent_dir = root.join("agent-config");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        // Missing log is empty history.
+        assert_eq!(history(&agent_dir, 10, None).unwrap()["count"], 0);
+        std::fs::write(
+            agent_dir.join("actions.log"),
+            "100 screenshot format=png scale=1 ok\n\
+             101 type_text chars=6 ok\n\
+             garbage line here\n\
+             102 screenshot format=jpeg scale=0.5 ok\n\
+             103 run_command cwd=C:\\proj cmd=git push https://user:secret-token@host/r.git ok\n",
+        )
+        .unwrap();
+        let all = history(&agent_dir, 10, None).unwrap();
+        assert_eq!(all["count"], 4);
+        assert_eq!(all["entries"][0]["time_unix"], 103);
+        let detail = all["entries"][0]["detail"].as_str().unwrap();
+        assert!(!detail.contains("secret-token"), "{detail}");
+        assert!(detail.contains("cmd=git chars="), "{detail}");
+        assert_eq!(all["entries"][0]["tool"], "run_command");
+        assert_eq!(all["entries"][1]["tool"], "screenshot");
+        let shots = history(&agent_dir, 10, Some("screenshot")).unwrap();
+        assert_eq!(shots["count"], 2);
+        let one = history(&agent_dir, 1, None).unwrap();
+        assert_eq!(one["count"], 1);
+        assert_eq!(one["entries"][0]["time_unix"], 103);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Prefer PowerShell 7 (pwsh) when installed: its JSON and error
@@ -1441,13 +2347,15 @@ pub fn shell_program() -> &'static str {
 }
 
 pub fn pick_shell(pwsh_available: bool) -> &'static str {
-    if pwsh_available { "pwsh.exe" } else { "powershell.exe" }
+    if pwsh_available {
+        "pwsh.exe"
+    } else {
+        "powershell.exe"
+    }
 }
 
 fn pwsh_on_path() -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join("pwsh.exe").is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pwsh.exe").is_file()))
         .unwrap_or(false)
 }

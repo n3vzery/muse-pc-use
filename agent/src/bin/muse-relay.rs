@@ -1,12 +1,24 @@
 //! muse-relay: self-host relay for muse-pc-use. The agent dials
 //! out and long-polls; clients call /a/<agent-id>/v1/... or
-//! /a/<agent-id>/mcp. Relay token (X-Relay-Token) gates both
-//! sides; the pairing key still travels end to end in
-//! Authorization and is checked by the agent, so this relay
-//! alone cannot call tools. It does see request metadata and,
-//! when TLS terminates here or at a reverse proxy in front,
-//! the traffic itself. No blind E2E encryption yet: run it
-//! behind TLS you control. See docs/RELAY.md and SECURITY.md.
+//! /a/<agent-id>/mcp. Dashboard routes are never queued.
+//!
+//! Split relay tokens, all at least 16 characters:
+//! - RELAY_CLIENT_TOKEN gates clients, or RELAY_CLIENT_TOKENS
+//!   ("pc1=token,pc2=token") binds a client token to one agent.
+//! - RELAY_AGENT_TOKENS ("pc1=token,pc2=token") binds each agent
+//!   token to one agent id: a token for pc2 cannot poll pc1's
+//!   queue or answer pc1's requests.
+//! - RELAY_TOKEN is the legacy single token for both sides and
+//!   every agent. It still works as a migration fallback and is
+//!   only used for a side that has no split token configured;
+//!   remove it once both split sides are set. See docs/RELAY.md.
+//!
+//! The pairing key still travels end to end in Authorization
+//! and is checked by the agent, so this relay alone cannot call
+//! tools. It does see request metadata and, when TLS terminates
+//! here or at a reverse proxy in front, the traffic itself. No
+//! blind E2E encryption yet: run it behind TLS you control.
+//! See docs/RELAY.md and SECURITY.md.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,11 +42,147 @@ struct JobResponse {
 #[derive(Default)]
 struct Relay {
     queues: HashMap<String, VecDeque<Job>>,
-    waiting: HashMap<String, tokio::sync::oneshot::Sender<JobResponse>>,
+    /// request_id -> (owning agent id, client waiter). The owner
+    /// binding stops one agent answering another agent's call.
+    waiting: HashMap<String, (String, tokio::sync::oneshot::Sender<JobResponse>)>,
     next_id: u64,
 }
 
 type Shared = Arc<Mutex<Relay>>;
+
+/// Relay credentials. A side with split tokens configured never
+/// falls back to the legacy token for that side.
+#[derive(Clone, Default)]
+struct RelayAuth {
+    legacy: Option<String>,
+    client: Option<String>,
+    client_by_agent: HashMap<String, String>,
+    agent_by_id: HashMap<String, String>,
+}
+
+fn valid_agent_id(agent_id: &str) -> bool {
+    !agent_id.is_empty()
+        && agent_id.len() <= 64
+        && agent_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn parse_token_map(spec: &str, var_name: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (agent_id, token) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("{var_name}: entry {entry:?} is not agent-id=token"))?;
+        let agent_id = agent_id.trim();
+        let token = token.trim();
+        if !valid_agent_id(agent_id) {
+            return Err(format!("{var_name}: bad agent id {agent_id:?}"));
+        }
+        if token.len() < 16 {
+            return Err(format!(
+                "{var_name}: token for {agent_id} is under 16 characters"
+            ));
+        }
+        map.insert(agent_id.to_string(), token.to_string());
+    }
+    Ok(map)
+}
+
+fn single_token(var_name: &str) -> Result<Option<String>, String> {
+    match std::env::var(var_name) {
+        Ok(token) if !token.is_empty() => {
+            if token.len() < 16 {
+                return Err(format!("{var_name} is under 16 characters"));
+            }
+            Ok(Some(token))
+        }
+        _ => Ok(None),
+    }
+}
+
+impl RelayAuth {
+    fn from_env() -> Result<Self, String> {
+        let auth = RelayAuth {
+            legacy: single_token("RELAY_TOKEN")?,
+            client: single_token("RELAY_CLIENT_TOKEN")?,
+            client_by_agent: parse_token_map(
+                &std::env::var("RELAY_CLIENT_TOKENS").unwrap_or_default(),
+                "RELAY_CLIENT_TOKENS",
+            )?,
+            agent_by_id: parse_token_map(
+                &std::env::var("RELAY_AGENT_TOKENS").unwrap_or_default(),
+                "RELAY_AGENT_TOKENS",
+            )?,
+        };
+        if auth.legacy.is_none()
+            && auth.client.is_none()
+            && auth.client_by_agent.is_empty()
+            && auth.agent_by_id.is_empty()
+        {
+            return Err(
+                "set RELAY_CLIENT_TOKEN and RELAY_AGENT_TOKENS (or legacy RELAY_TOKEN)"
+                    .to_string(),
+            );
+        }
+        if auth.legacy.is_none() && (auth.client.is_none() && auth.client_by_agent.is_empty()) {
+            return Err("no client token: set RELAY_CLIENT_TOKEN or RELAY_CLIENT_TOKENS".into());
+        }
+        if auth.legacy.is_none() && auth.agent_by_id.is_empty() {
+            return Err("no agent tokens: set RELAY_AGENT_TOKENS".into());
+        }
+        Ok(auth)
+    }
+
+    #[cfg(test)]
+    fn legacy(token: &str) -> Self {
+        RelayAuth {
+            legacy: Some(token.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn uses_legacy(&self) -> bool {
+        self.legacy.is_some()
+            && ((self.client.is_none() && self.client_by_agent.is_empty())
+                || self.agent_by_id.is_empty())
+    }
+
+    fn client_authorized(&self, headers: &axum::http::HeaderMap, agent_id: &str) -> bool {
+        let presented = headers.get("x-relay-token").and_then(|v| v.to_str().ok());
+        if !self.client_by_agent.is_empty() {
+            return match self.client_by_agent.get(agent_id) {
+                Some(expected) => token_ok(expected, presented),
+                None => false,
+            };
+        }
+        if let Some(expected) = &self.client {
+            return token_ok(expected, presented);
+        }
+        match &self.legacy {
+            Some(expected) => token_ok(expected, presented),
+            None => false,
+        }
+    }
+
+    fn agent_authorized(&self, headers: &axum::http::HeaderMap, agent_id: &str) -> bool {
+        let presented = headers.get("x-relay-token").and_then(|v| v.to_str().ok());
+        if !self.agent_by_id.is_empty() {
+            return match self.agent_by_id.get(agent_id) {
+                Some(expected) => token_ok(expected, presented),
+                None => false,
+            };
+        }
+        match &self.legacy {
+            Some(expected) => token_ok(expected, presented),
+            None => false,
+        }
+    }
+}
 
 fn token_ok(expected: &str, presented: Option<&str>) -> bool {
     let presented = presented.unwrap_or("");
@@ -48,32 +196,58 @@ fn token_ok(expected: &str, presented: Option<&str>) -> bool {
     diff == 0
 }
 
-fn authorized(headers: &axum::http::HeaderMap, expected: &str) -> bool {
-    token_ok(
-        expected,
-        headers.get("x-relay-token").and_then(|v| v.to_str().ok()),
-    )
+/// Headers allowed to cross the relay into the agent, mirrored
+/// in the agent (server.rs sanitize_forwarded_headers). Host,
+/// Origin, Cookie and forwarding headers are stripped so a
+/// client cannot spoof the local dashboard transport.
+const FORWARDED_HEADER_ALLOWLIST: &[&str] = &[
+    "accept",
+    "authorization",
+    "content-type",
+    "mcp-method",
+    "mcp-protocol-version",
+];
+
+fn sanitize_forwarded_headers(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            FORWARDED_HEADER_ALLOWLIST
+                .iter()
+                .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+        })
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// Only the API surface may be queued for an agent. The
+/// dashboard (empty path, dashboard/...) is rejected here and
+/// again in the agent by transport origin.
+fn relay_path_allowed(path: &str) -> bool {
+    if path.contains('\\') || path.split('/').any(|segment| segment == "..") {
+        return false;
+    }
+    path == "mcp" || path.starts_with("v1/")
 }
 
 async fn client_call(
-    axum::extract::State((relay, token)): axum::extract::State<(Shared, String)>,
+    axum::extract::State((relay, auth)): axum::extract::State<(Shared, RelayAuth)>,
     axum::extract::Path((agent_id, path)): axum::extract::Path<(String, String)>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if !authorized(req.headers(), &token) {
+    if !valid_agent_id(&agent_id) {
+        return (axum::http::StatusCode::BAD_REQUEST, "bad agent id").into_response();
+    }
+    if !auth.client_authorized(req.headers(), &agent_id) {
         return (axum::http::StatusCode::UNAUTHORIZED, "bad relay token").into_response();
     }
-    if agent_id.is_empty() || agent_id.len() > 64 || !agent_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return (axum::http::StatusCode::BAD_REQUEST, "bad agent id").into_response();
+    if !relay_path_allowed(&path) {
+        return (axum::http::StatusCode::NOT_FOUND, "no such route").into_response();
     }
     let method = req.method().to_string();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-    let headers: Vec<(String, String)> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    let headers = sanitize_forwarded_headers(req.headers());
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -82,7 +256,9 @@ async fn client_call(
         let mut relay = relay.lock().unwrap();
         relay.next_id += 1;
         let request_id = relay.next_id.to_string();
-        relay.waiting.insert(request_id.clone(), tx);
+        relay
+            .waiting
+            .insert(request_id.clone(), (agent_id.clone(), tx));
         relay.queues.entry(agent_id).or_default().push_back(Job {
             request_id: request_id.clone(),
             method,
@@ -96,7 +272,11 @@ async fn client_call(
         Ok(Ok(resp)) => {
             let mut builder = axum::http::Response::builder().status(resp.status);
             for (k, v) in &resp.headers {
-                builder = builder.header(k, v);
+                // Only content type crosses back; an agent must
+                // not set cookies or redirects on the client.
+                if k.eq_ignore_ascii_case("content-type") {
+                    builder = builder.header(k, v);
+                }
             }
             builder.body(axum::body::Body::from(resp.body)).unwrap().into_response()
         }
@@ -107,21 +287,26 @@ async fn client_call(
     }
 }
 
-async fn agent_poll(
-    axum::extract::State((relay, token)): axum::extract::State<(Shared, String)>,
-    headers: axum::http::HeaderMap,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if !authorized(&headers, &token) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "bad relay token").into_response();
-    }
-    let agent_id = headers
+fn agent_id_header(headers: &axum::http::HeaderMap) -> String {
+    headers
         .get("x-agent-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .to_string();
-    if agent_id.is_empty() {
-        return (axum::http::StatusCode::BAD_REQUEST, "missing X-Agent-Id").into_response();
+        .to_string()
+}
+
+async fn agent_poll(
+    axum::extract::State((relay, auth)): axum::extract::State<(Shared, RelayAuth)>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let agent_id = agent_id_header(&headers);
+    if !valid_agent_id(&agent_id) {
+        return (axum::http::StatusCode::BAD_REQUEST, "missing or bad X-Agent-Id")
+            .into_response();
+    }
+    if !auth.agent_authorized(&headers, &agent_id) {
+        return (axum::http::StatusCode::UNAUTHORIZED, "bad relay token").into_response();
     }
     for _ in 0..60 {
         {
@@ -138,25 +323,45 @@ async fn agent_poll(
 }
 
 async fn agent_respond(
-    axum::extract::State((relay, token)): axum::extract::State<(Shared, String)>,
+    axum::extract::State((relay, auth)): axum::extract::State<(Shared, RelayAuth)>,
     axum::extract::Path(request_id): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
     axum::Json(resp): axum::Json<JobResponse>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if !authorized(&headers, &token) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "bad relay token").into_response();
+    let agent_id = agent_id_header(&headers);
+    // Migration fallback: an old agent does not send X-Agent-Id
+    // on respond. Accept that only while the legacy token is the
+    // agent credential; split per-agent tokens always bind.
+    let legacy_unbound = agent_id.is_empty()
+        && auth.agent_by_id.is_empty()
+        && auth.agent_authorized(&headers, "");
+    if !legacy_unbound {
+        if !valid_agent_id(&agent_id) {
+            return (axum::http::StatusCode::BAD_REQUEST, "missing or bad X-Agent-Id")
+                .into_response();
+        }
+        if !auth.agent_authorized(&headers, &agent_id) {
+            return (axum::http::StatusCode::UNAUTHORIZED, "bad relay token").into_response();
+        }
     }
-    if let Some(tx) = relay.lock().unwrap().waiting.remove(&request_id) {
-        let _ = tx.send(resp);
-        axum::http::StatusCode::NO_CONTENT.into_response()
-    } else {
-        (axum::http::StatusCode::NOT_FOUND, "unknown request").into_response()
+    let mut relay = relay.lock().unwrap();
+    match relay.waiting.get(&request_id) {
+        Some((owner, _)) if legacy_unbound || owner == &agent_id => {
+            let (_, tx) = relay.waiting.remove(&request_id).unwrap();
+            let _ = tx.send(resp);
+            axum::http::StatusCode::NO_CONTENT.into_response()
+        }
+        Some(_) => {
+            (axum::http::StatusCode::FORBIDDEN, "request belongs to another agent")
+                .into_response()
+        }
+        None => (axum::http::StatusCode::NOT_FOUND, "unknown request").into_response(),
     }
 }
 
-fn router(token: String) -> axum::Router {
-    let state: (Shared, String) = (Arc::new(Mutex::new(Relay::default())), token);
+fn router(auth: RelayAuth) -> axum::Router {
+    let state: (Shared, RelayAuth) = (Arc::new(Mutex::new(Relay::default())), auth);
     axum::Router::new()
         .route("/a/{agent_id}/{*path}", axum::routing::any(client_call))
         .route("/agent/poll", axum::routing::get(agent_poll))
@@ -167,15 +372,23 @@ fn router(token: String) -> axum::Router {
 
 #[tokio::main]
 async fn main() {
-    let token = std::env::var("RELAY_TOKEN").unwrap_or_default();
-    if token.len() < 16 {
-        eprintln!("muse-relay: set RELAY_TOKEN to at least 16 characters");
-        std::process::exit(1);
+    let auth = match RelayAuth::from_env() {
+        Ok(auth) => auth,
+        Err(message) => {
+            eprintln!("muse-relay: {message}");
+            std::process::exit(1);
+        }
+    };
+    if auth.uses_legacy() {
+        eprintln!(
+            "muse-relay: legacy RELAY_TOKEN in use for at least one side; \
+             migrate to RELAY_CLIENT_TOKEN and RELAY_AGENT_TOKENS, see docs/RELAY.md"
+        );
     }
     let bind = std::env::var("RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind");
     println!("muse-relay on {bind}");
-    axum::serve(listener, router(token)).await.expect("serve");
+    axum::serve(listener, router(auth)).await.expect("serve");
 }
 
 #[cfg(test)]
@@ -191,6 +404,27 @@ mod tests {
         assert!(!token_ok("", Some("")));
     }
 
+    #[test]
+    fn token_map_parsing() {
+        let map = parse_token_map("pc1=agent-token-pc1-123, pc2=agent-token-pc2-123", "X")
+            .unwrap();
+        assert_eq!(map["pc1"], "agent-token-pc1-123");
+        assert!(parse_token_map("pc1=short", "X").is_err());
+        assert!(parse_token_map("bad id=agent-token-123456", "X").is_err());
+        assert!(parse_token_map("noequals", "X").is_err());
+    }
+
+    #[test]
+    fn relay_paths() {
+        assert!(relay_path_allowed("v1/health"));
+        assert!(relay_path_allowed("v1/tools/health"));
+        assert!(relay_path_allowed("mcp"));
+        assert!(!relay_path_allowed(""));
+        assert!(!relay_path_allowed("dashboard/mode"));
+        assert!(!relay_path_allowed("v1/../dashboard/mode"));
+        assert!(!relay_path_allowed("v1\\..\\dashboard"));
+    }
+
     fn raw(port: u16, request: &str) -> String {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
@@ -199,39 +433,126 @@ mod tests {
         out
     }
 
-    #[tokio::test]
-    async fn routing_and_auth() {
+    async fn serve(auth: RelayAuth) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, router("test-token-123456".into())).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, router(auth)).await.unwrap() });
+        port
+    }
+
+    async fn raw_async(port: u16, request: String) -> String {
+        tokio::task::spawn_blocking(move || raw(port, &request))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn routing_and_auth() {
+        let port = serve(RelayAuth::legacy("test-token-123456")).await;
         // Bad token rejected on client and agent sides.
-        let bad = tokio::task::spawn_blocking(move || {
-            raw(port, "GET /a/pc1/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        })
-        .await
-        .unwrap();
+        let bad = raw_async(
+            port,
+            "GET /a/pc1/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
         assert!(bad.contains("401"), "{bad}");
         // Client call queued, agent polls it, responds, client gets it.
+        // Spoofed dashboard headers must not cross the relay.
         let client = tokio::task::spawn_blocking(move || {
-            raw(port, "POST /a/pc1/v1/tools/health HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nAuthorization: Bearer pairing\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            raw(port, "POST /a/pc1/v1/tools/health HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nOrigin: http://127.0.0.1:8765\r\nX-Forwarded-For: 127.0.0.1\r\nCookie: session=spoof\r\nX-Relay-Token: test-token-123456\r\nAuthorization: Bearer pairing\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let poll = tokio::task::spawn_blocking(move || {
-            raw(port, "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n")
-        })
-        .await
-        .unwrap();
+        let poll = raw_async(
+            port,
+            "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
         assert!(poll.contains("/v1/tools/health"), "{poll}");
         assert!(poll.contains("Bearer pairing"), "pairing key forwarded end to end: {poll}");
+        for spoofed in ["127.0.0.1:8765", "session=spoof", "x-forwarded-for", "origin"] {
+            assert!(
+                !poll.to_lowercase().contains(spoofed),
+                "spoofed header {spoofed} crossed the relay: {poll}"
+            );
+        }
         let job: Job = serde_json::from_str(poll.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let body = serde_json::json!({"status":200,"headers":[["Content-Type","application/json"]],"body":"{\"ok\":true}"}).to_string();
-        let respond = tokio::task::spawn_blocking(move || {
-            raw(port, &format!("POST /agent/respond/{} HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", job.request_id, body.len(), body))
-        })
-        .await
-        .unwrap();
+        let respond = raw_async(
+            port,
+            format!("POST /agent/respond/{} HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nX-Agent-Id: pc1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", job.request_id, body.len(), body),
+        )
+        .await;
         assert!(respond.contains("204"), "{respond}");
         let client = client.await.unwrap();
         assert!(client.contains("200") && client.contains("{\"ok\":true}"), "{client}");
+    }
+
+    #[tokio::test]
+    async fn split_tokens_are_bound_to_agent() {
+        let auth = RelayAuth {
+            legacy: None,
+            client: Some("client-token-123456".into()),
+            client_by_agent: HashMap::new(),
+            agent_by_id: parse_token_map(
+                "pc1=agent-token-pc1-123,pc2=agent-token-pc2-123",
+                "X",
+            )
+            .unwrap(),
+        };
+        let port = serve(auth).await;
+        // Client token cannot poll as an agent.
+        let poll = raw_async(
+            port,
+            "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: client-token-123456\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        assert!(poll.contains("401"), "{poll}");
+        // Agent token for pc2 cannot poll pc1's queue.
+        let poll = raw_async(
+            port,
+            "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: agent-token-pc2-123\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        assert!(poll.contains("401"), "{poll}");
+        // Agent token cannot make client calls.
+        let call = raw_async(
+            port,
+            "GET /a/pc1/v1/health HTTP/1.1\r\nHost: x\r\nX-Relay-Token: agent-token-pc1-123\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        assert!(call.contains("401"), "{call}");
+        // Dashboard paths are never queued, even with a local Host.
+        let dash = raw_async(
+            port,
+            "POST /a/pc1/dashboard/mode HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nX-Relay-Token: client-token-123456\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        assert!(dash.contains("404"), "{dash}");
+        // Queue a call for pc1; pc2 cannot answer it, pc1 can.
+        let client = tokio::task::spawn_blocking(move || {
+            raw(port, "POST /a/pc1/v1/tools/health HTTP/1.1\r\nHost: x\r\nX-Relay-Token: client-token-123456\r\nAuthorization: Bearer pairing\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let poll = raw_async(
+            port,
+            "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: agent-token-pc1-123\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        let job: Job = serde_json::from_str(poll.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let body = serde_json::json!({"status":200,"headers":[],"body":"ok"}).to_string();
+        let wrong = raw_async(
+            port,
+            format!("POST /agent/respond/{} HTTP/1.1\r\nHost: x\r\nX-Relay-Token: agent-token-pc2-123\r\nX-Agent-Id: pc2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", job.request_id, body.len(), body),
+        )
+        .await;
+        assert!(wrong.contains("403"), "{wrong}");
+        let right = raw_async(
+            port,
+            format!("POST /agent/respond/{} HTTP/1.1\r\nHost: x\r\nX-Relay-Token: agent-token-pc1-123\r\nX-Agent-Id: pc1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", job.request_id, body.len(), body),
+        )
+        .await;
+        assert!(right.contains("204"), "{right}");
+        let client = client.await.unwrap();
+        assert!(client.contains("200"), "{client}");
     }
 }

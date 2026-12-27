@@ -5,14 +5,34 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cargo audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: agent
 
+  release:
+    needs: audit
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check installer pin
         shell: pwsh
@@ -26,14 +46,77 @@ jobs:
           if ($script -match "\$PinnedSha256 = '([0-9a-fA-F]*)'") { $hash = $Matches[1] } else { Write-Output '::error::PinnedSha256 missing'; exit 1 }
           if ($hash -and $hash -notmatch '^[0-9a-fA-F]{64}$') { Write-Output '::error::PinnedSha256 is not a SHA-256'; exit 1 }
           if (-not $hash) { Write-Output '::warning::PinnedSha256 empty: pinned install fails closed until the hash follow-up commit on main' }
-          
           if ($env:GITHUB_REF_NAME -ne $pinned) { Write-Output "::error::tag $env:GITHUB_REF_NAME does not match PinnedVersion $pinned"; exit 1 }
           Write-Output "pin ok: $pinned hash length $($hash.Length)"
 
+      # rustup ships on the runner image, so no third-party
+      # toolchain action needs trusting or pinning.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+
+      # A release tag must pass the same tests as main. Before
+      # v0.12 the release workflow built and shipped untested.
+      - name: Run tests
+        working-directory: agent
+        shell: pwsh
+        run: |
+          cargo test --locked 2>&1 | Tee-Object test.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path test.log -Pattern 'FAILED|panicked|failures:' |
+              ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit $LASTEXITCODE
+          }
+
+      # Windows VERSIONINFO resource, best effort as in build.yml:
+      # a missing rc.exe warns, never blocks the release.
+      - name: Version resource
+        shell: pwsh
+        run: |
+          $cargo = Get-Content agent/Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "(\d+)\.(\d+)\.(\d+)"') { Write-Output '::warning::version not parsed, skipping resource'; exit 0 }
+          $a, $b, $c = $Matches[1], $Matches[2], $Matches[3]
+          $rcText = @"
+          #include <windows.h>
+          VS_VERSION_INFO VERSIONINFO
+           FILEVERSION $a,$b,$c,0
+           PRODUCTVERSION $a,$b,$c,0
+           FILEFLAGSMASK 0x3fL
+           FILEFLAGS 0x0L
+           FILEOS 0x40004L
+           FILETYPE 0x1L
+           FILESUBTYPE 0x0L
+          BEGIN
+              BLOCK "StringFileInfo"
+              BEGIN
+                  BLOCK "040904b0"
+                  BEGIN
+                      VALUE "CompanyName", "n3vzery"
+                      VALUE "FileDescription", "muse-pc-use host agent"
+                      VALUE "FileVersion", "$a.$b.$c.0"
+                      VALUE "InternalName", "muse-pc-use"
+                      VALUE "OriginalFilename", "muse-host-agent.exe"
+                      VALUE "ProductName", "muse-pc-use"
+                      VALUE "ProductVersion", "$a.$b.$c"
+                  END
+              END
+              BLOCK "VarFileInfo"
+              BEGIN
+                  VALUE "Translation", 0x409, 1200
+              END
+          END
+          "@
+          Set-Content agent/version.rc $rcText -Encoding ascii
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { Write-Output '::warning::rc.exe not found, building without version resource'; exit 0 }
+          & $rc.FullName /nologo /fo agent/version.res agent/version.rc
+          if ($LASTEXITCODE -ne 0) { Write-Output '::warning::rc.exe failed, building without version resource'; exit 0 }
+          "RUSTFLAGS=-C link-arg=$PWD\agent\version.res" | Out-File $env:GITHUB_ENV -Append -Encoding ascii
+          Write-Output "version resource $a.$b.$c linked"
 
       - name: Build release
         working-directory: agent
@@ -50,8 +133,18 @@ jobs:
           @("$hash  muse-host-agent.exe", "$relayHash  muse-relay.exe") | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
 
+      # Build provenance attestation: anyone can verify the exe
+      # came from this workflow and tag with
+      # gh attestation verify muse-host-agent.exe --repo n3vzery/muse-pc-use
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            dist/muse-host-agent.exe
+            dist/muse-relay.exe
+
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: false
           generate_release_notes: true

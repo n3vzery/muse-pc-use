@@ -6,19 +6,32 @@ control, the agent on the PC dials out to it (long-poll, no
 inbound port on the PC), and your Muse connector or MCP client
 reaches the agent through the relay hostname.
 
-Two separate secrets:
+Separate secrets, each at least 16 characters, sent as the
+`X-Relay-Token` header:
 
-- Relay token: gates agent and client to the relay
-  (`X-Relay-Token` header). At least 16 characters.
+- Client token (`RELAY_CLIENT_TOKEN`): gates clients calling
+  `/a/<agent-id>/...`. Or `RELAY_CLIENT_TOKENS=pc1=...,pc2=...`
+  to bind a client token to one agent id.
+- Per-agent token (`RELAY_AGENT_TOKENS=pc1=...,pc2=...`): each
+  token is bound to one agent id. An agent token cannot poll
+  or answer another agent's queue, and cannot make client
+  calls; the client token cannot impersonate an agent.
 - Pairing key: still travels end to end in `Authorization` and
   is checked by the agent. The relay alone cannot call tools.
+
+Only `/v1/*` and `/mcp` paths are queued. Dashboard paths are
+rejected at the relay, and the agent also refuses them by
+transport origin regardless of spoofed Host or Origin headers.
+Forwarded headers are allowlisted; Host, Origin, Cookie and
+forwarding headers are stripped at the relay and again in the
+agent.
 
 ## Run the relay
 
 Binary (Linux or Windows build from source, or muse-relay.exe
 from the release):
 
-    RELAY_TOKEN=<long-random-token> RELAY_BIND=127.0.0.1:8790 ./muse-relay
+    RELAY_CLIENT_TOKEN=<long-random-client-token> RELAY_AGENT_TOKENS=pc1=<long-random-agent-token> muse-relay
 
 systemd unit `/etc/systemd/system/muse-relay.service`:
 
@@ -26,7 +39,8 @@ systemd unit `/etc/systemd/system/muse-relay.service`:
     Description=muse-pc-use relay
     After=network.target
     [Service]
-    Environment=RELAY_TOKEN=<long-random-token>
+    Environment=RELAY_CLIENT_TOKEN=<long-random-client-token>
+    Environment=RELAY_AGENT_TOKENS=pc1=<long-random-agent-token>
     Environment=RELAY_BIND=127.0.0.1:8790
     ExecStart=/usr/local/bin/muse-relay
     Restart=on-failure
@@ -38,7 +52,7 @@ Then `systemctl daemon-reload && systemctl enable --now muse-relay`.
 
 Docker:
 
-    docker run -d --restart unless-stopped -e RELAY_TOKEN=<long-random-token> \
+docker run -d --restart unless-stopped -e RELAY_CLIENT_TOKEN=<client-token> -e RELAY_AGENT_TOKENS=pc1=<agent-token> \
       -e RELAY_BIND=0.0.0.0:8790 -p 127.0.0.1:8790:8790 \
       -v $PWD/muse-relay:/muse-relay:ro alpine /muse-relay
 
@@ -66,15 +80,35 @@ nginx:
 ## Point the agent at it
 
 Dashboard, Connection, "Self-host relay": relay URL
-(`https://relay.example.com`), agent id (e.g. `pc1`), relay
-token. Save. The token is never shown again.
+(`https://relay.example.com`), agent id (e.g. `pc1`), and the
+per-agent token for that id (the `pc1=` value from
+`RELAY_AGENT_TOKENS`, not the client token). Save. The token
+is never shown again and the client token is never stored on
+the PC.
 
 ## Point the client at it
 
 Connector host: `relay.example.com`, path prefix
 `/a/pc1/v1/...` and `/a/pc1/mcp`. Every client request needs
-both headers: `X-Relay-Token: <relay token>` and
+both headers: `X-Relay-Token: <client token>` and
 `Authorization: Bearer <pairing key>`.
+
+## Migrating from the single RELAY_TOKEN
+
+The old single `RELAY_TOKEN` still works: it is used only for
+a side (client or agent) that has no split token configured,
+and the relay prints a migration warning while it is in use.
+An old agent that does not send `X-Agent-Id` on respond is
+accepted only in this legacy mode. To migrate:
+
+1. Generate two new tokens, one client, one per agent.
+2. Set `RELAY_CLIENT_TOKEN` and `RELAY_AGENT_TOKENS` on the
+   relay, keep `RELAY_TOKEN` for the first restart.
+3. Put the per-agent token into the agent dashboard relay
+   field and the client token into the client connector.
+4. Verify a call end to end, then remove `RELAY_TOKEN` from
+   the relay environment and restart it. The old shared token
+   is dead from that point; rotate it anywhere it was reused.
 
 ## Threat model
 

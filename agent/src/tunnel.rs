@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::State;
 
@@ -28,7 +28,8 @@ pub const CLOUDFLARED_SHA256: &str =
     "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba";
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -134,12 +135,79 @@ fn set_status(state_mutex: &Arc<Mutex<State>>, status: &str, url: Option<String>
     state.tunnel_url = url;
 }
 
+/// How often the dashboard Tailscale checklist re-checks. The
+/// startup probe in server.rs runs once; without a re-probe a user
+/// who installs or logs into Tailscale after starting the agent
+/// saw "not detected, restart the agent" forever. The tunnel
+/// supervisor thread already runs for the agent lifetime, so the
+/// re-probe rides it: no new thread, no server.rs change.
+pub const TAILSCALE_REPROBE_SECS: u64 = 60;
+
+/// Parse `tailscale status --json` into (MagicDNS name, backend
+/// state). Pure, unit tested.
+pub fn parse_tailscale_status(json: &serde_json::Value) -> (Option<String>, String) {
+    let dns = json
+        .get("Self")
+        .and_then(|v| v.get("DNSName"))
+        .and_then(|v| v.as_str())
+        .map(|d| d.trim_end_matches('.').to_string())
+        .filter(|d| !d.is_empty());
+    let backend = json
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    (dns, backend)
+}
+
+/// Does `tailscale serve status` output publish this agent port?
+/// Pure, unit tested.
+pub fn serve_mentions_port(status_text: &str, port: u16) -> bool {
+    status_text.contains(&format!("127.0.0.1:{port}"))
+}
+
+fn reprobe_tailscale(state_mutex: &Arc<Mutex<State>>) {
+    let output = Command::new("tailscale")
+        .args(["status", "--json"])
+        .output();
+    let (dns, label) = match output {
+        Ok(out) if out.status.success() => {
+            match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                Ok(parsed) => parse_tailscale_status(&parsed),
+                Err(_) => (None, "not detected".to_string()),
+            }
+        }
+        _ => (None, "not detected".to_string()),
+    };
+    let port = state_mutex.lock().unwrap().port;
+    let serve = Command::new("tailscale")
+        .args(["serve", "status"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| serve_mentions_port(&String::from_utf8_lossy(&out.stdout), port));
+    let mut state = state_mutex.lock().unwrap();
+    state.tailscale_dns = dns;
+    state.tailscale_state = label;
+    state.tailscale_serve = serve;
+}
+
+fn maybe_reprobe_tailscale(state_mutex: &Arc<Mutex<State>>, last: &mut Instant) {
+    if last.elapsed() >= Duration::from_secs(TAILSCALE_REPROBE_SECS) {
+        *last = Instant::now();
+        reprobe_tailscale(state_mutex);
+    }
+}
+
 /// Supervisor thread: keeps the quick tunnel up while it is enabled in
 /// config, restarts it with backoff when cloudflared exits, and kills it
 /// when the dashboard toggle turns it off.
 pub fn supervise(state_mutex: Arc<Mutex<State>>) {
     let backoffs = [2u64, 5, 10, 30, 60];
     let mut attempt = 0usize;
+    // Startup probe already ran in server.rs; first re-probe one
+    // interval in, then every interval for the agent lifetime.
+    let mut last_tailscale_probe = Instant::now();
     loop {
         let (enabled, port, agent_dir, child_slot) = {
             let state = state_mutex.lock().unwrap();
@@ -152,10 +220,15 @@ pub fn supervise(state_mutex: Arc<Mutex<State>>) {
         };
         if !enabled {
             set_status(&state_mutex, "off", None);
+            maybe_reprobe_tailscale(&state_mutex, &mut last_tailscale_probe);
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
-        set_status(&state_mutex, &format!("starting cloudflared {CLOUDFLARED_VERSION}"), None);
+        set_status(
+            &state_mutex,
+            &format!("starting cloudflared {CLOUDFLARED_VERSION}"),
+            None,
+        );
         let binary = match ensure_cloudflared(&agent_dir) {
             Ok(path) => path,
             Err(message) => {
@@ -174,7 +247,11 @@ pub fn supervise(state_mutex: Arc<Mutex<State>>) {
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => {
-                set_status(&state_mutex, &format!("error: start cloudflared: {e}"), None);
+                set_status(
+                    &state_mutex,
+                    &format!("error: start cloudflared: {e}"),
+                    None,
+                );
                 std::thread::sleep(Duration::from_secs(backoffs[attempt.min(4)]));
                 attempt += 1;
                 continue;
@@ -187,9 +264,7 @@ pub fn supervise(state_mutex: Arc<Mutex<State>>) {
         let stderr = child.stderr.take();
         let stdout = child.stdout.take();
         if let Some(out) = stdout {
-            std::thread::spawn(move || {
-                for _ in BufReader::new(out).lines() {}
-            });
+            std::thread::spawn(move || for _ in BufReader::new(out).lines() {});
         }
         {
             let mut slot = child_slot.lock().unwrap();
@@ -228,6 +303,7 @@ pub fn supervise(state_mutex: Arc<Mutex<State>>) {
             if exited {
                 break;
             }
+            maybe_reprobe_tailscale(&state_mutex, &mut last_tailscale_probe);
             std::thread::sleep(Duration::from_millis(500));
         }
         let still_enabled = state_mutex.lock().unwrap().config.tunnel_enabled;
@@ -252,7 +328,7 @@ pub fn stop(child_slot: &Arc<Mutex<Option<Child>>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tunnel_url;
+    use super::{parse_tailscale_status, parse_tunnel_url, serve_mentions_port};
 
     #[test]
     fn parses_quick_tunnel_url() {
@@ -261,6 +337,34 @@ mod tests {
             parse_tunnel_url(line).as_deref(),
             Some("https://quiet-marble-otter.trycloudflare.com")
         );
+    }
+
+    #[test]
+    fn tailscale_status_parsing() {
+        let json = serde_json::json!({
+            "BackendState": "Running",
+            "Self": {"DNSName": "pc.tail1234.ts.net."}
+        });
+        assert_eq!(
+            parse_tailscale_status(&json),
+            (
+                Some("pc.tail1234.ts.net".to_string()),
+                "Running".to_string()
+            )
+        );
+        let empty = serde_json::json!({"BackendState": "NeedsLogin", "Self": {}});
+        assert_eq!(
+            parse_tailscale_status(&empty),
+            (None, "NeedsLogin".to_string())
+        );
+        assert!(serve_mentions_port(
+            "https://pc.ts.net -> http://127.0.0.1:8765",
+            8765
+        ));
+        assert!(!serve_mentions_port(
+            "https://pc.ts.net -> http://127.0.0.1:9999",
+            8765
+        ));
     }
 
     #[test]

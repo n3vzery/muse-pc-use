@@ -464,90 +464,289 @@ pub fn key_combo(combo: &str) -> Result<(), String> {
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "muse-pc-use";
+/// Task Manager and Settings, Apps, Startup write the on/off state
+/// here, not in the Run key: a present Run entry with a disabled
+/// StartupApproved value never launches, so reading only the Run
+/// key reported autostart on while Windows had it off.
+const STARTUP_APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Autostart is a per-user HKCU Run entry, no admin rights involved.
-/// Enabled once by default on first run of v0.8.3+, dashboard toggle
-/// turns it off and that choice is respected.
-pub fn autostart_enabled() -> bool {
+/// Split a Run command into exe path and argument tail. Handles the
+/// quoted form this agent writes and the bare form older installers
+/// and hand edits leave behind. Pure, unit tested.
+pub fn parse_run_command(command: &str) -> (String, String) {
+    let command = command.trim();
+    if let Some(rest) = command.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+    }
+    match command.find(".exe") {
+        Some(end) => (
+            command[..end + 4].to_string(),
+            command[end + 4..].trim().to_string(),
+        ),
+        None => (command.to_string(), String::new()),
+    }
+}
+
+/// StartupApproved payload: 12 bytes, first byte 0x02 means enabled,
+/// 0x03 means disabled by the user in Task Manager or Settings,
+/// the rest is a FILETIME of the change. Missing or short values
+/// count as enabled, matching Windows. Pure, unit tested.
+pub fn startup_approved_disabled(bytes: Option<&[u8]>) -> bool {
+    matches!(bytes, Some([first, ..]) if *first == 0x03)
+}
+
+/// Truthful autostart state for dashboard, health and --doctor.
+/// `state` is one of: "off" (no Run entry), "on" (Run entry points
+/// at this exe with --watchdog and Windows has not disabled it),
+/// "disabled_by_windows", "stale_path" (Run entry points at another
+/// exe, typically a moved or old install), "no_watchdog_flag"
+/// (this exe, but the agent starts without the watchdog first).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutostartStatus {
+    pub state: &'static str,
+    pub run_command: Option<String>,
+    pub exe_matches: bool,
+    pub watchdog_flag: bool,
+    pub disabled_by_windows: bool,
+}
+
+impl AutostartStatus {
+    pub fn is_on(&self) -> bool {
+        self.state == "on"
+    }
+}
+
+/// Pure classification so every truthful state is unit tested
+/// without touching the registry.
+pub fn classify_autostart(
+    run_command: Option<&str>,
+    approved: Option<&[u8]>,
+    current_exe: &str,
+) -> AutostartStatus {
+    let disabled_by_windows = startup_approved_disabled(approved);
+    let Some(command) = run_command.filter(|c| !c.trim().is_empty()) else {
+        return AutostartStatus {
+            state: "off",
+            run_command: None,
+            exe_matches: false,
+            watchdog_flag: false,
+            disabled_by_windows,
+        };
+    };
+    let (exe, args) = parse_run_command(command);
+    let exe_matches = exe.eq_ignore_ascii_case(current_exe);
+    let watchdog_flag = args.split_whitespace().any(|a| a == "--watchdog");
+    let state = if disabled_by_windows {
+        "disabled_by_windows"
+    } else if !exe_matches {
+        "stale_path"
+    } else if !watchdog_flag {
+        "no_watchdog_flag"
+    } else {
+        "on"
+    };
+    AutostartStatus {
+        state,
+        run_command: Some(command.to_string()),
+        exe_matches,
+        watchdog_flag,
+        disabled_by_windows,
+    }
+}
+
+fn reg_read_value(key_path: &str, value_name: &str) -> Option<Vec<u8>> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     };
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(
+        RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR(wide(RUN_KEY).as_ptr()),
+            PCWSTR(wide(key_path).as_ptr()),
             Some(0),
             KEY_READ,
             &mut key,
         )
-        .is_err()
-        {
-            return false;
-        }
+        .ok()
+        .ok()?;
+        let name = wide(value_name);
         let mut size = 0u32;
-        let found = RegQueryValueExW(
+        let sized = RegQueryValueExW(
             key,
-            PCWSTR(wide(RUN_VALUE).as_ptr()),
+            PCWSTR(name.as_ptr()),
             None,
             None,
             None,
             Some(&mut size),
         )
         .is_ok();
+        let mut buf = vec![0u8; size as usize];
+        let read = sized
+            && RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+            .is_ok();
         let _ = RegCloseKey(key);
-        found
+        if read {
+            buf.truncate(size as usize);
+            Some(buf)
+        } else {
+            None
+        }
     }
 }
 
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
+fn reg_write_value(
+    key_path: &str,
+    value_name: &str,
+    value_type: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE,
     };
     unsafe {
         let mut key = HKEY::default();
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR(wide(RUN_KEY).as_ptr()),
+            PCWSTR(wide(key_path).as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("open {key_path}: {e}"))?;
+        let result = RegSetValueExW(
+            key,
+            PCWSTR(wide(value_name).as_ptr()),
+            Some(0),
+            value_type,
+            Some(bytes),
+        )
+        .ok()
+        .map_err(|e| format!("set {value_name}: {e}"));
+        let _ = RegCloseKey(key);
+        result
+    }
+}
+
+fn reg_delete_value(key_path: &str, value_name: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide(key_path).as_ptr()),
             Some(0),
             KEY_SET_VALUE,
             &mut key,
         )
-        .ok()
-        .map_err(|e| format!("open Run key: {e}"))?;
-        let result = if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            // Autostart launches the watchdog, which starts the
-            // agent and revives it if it dies. Older entries
-            // without the flag still work: the agent spawns a
-            // watchdog at startup either way.
-            let value = wide(&format!("\"{}\" --watchdog", exe.display()));
-            let bytes: &[u8] =
-                std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
-            RegSetValueExW(
-                key,
-                PCWSTR(wide(RUN_VALUE).as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
-            )
-            .ok()
-            .map_err(|e| format!("set Run value: {e}"))
-        } else {
-            // Already absent counts as off.
-            let _ = RegDeleteValueW(key, PCWSTR(wide(RUN_VALUE).as_ptr()));
-            Ok(())
-        };
-        let _ = RegCloseKey(key);
-        result
+        .is_ok()
+        {
+            // Already absent counts as removed.
+            let _ = RegDeleteValueW(key, PCWSTR(wide(value_name).as_ptr()));
+            let _ = RegCloseKey(key);
+        }
     }
+}
+
+/// Read the real autostart state: Run command plus the
+/// StartupApproved flag Windows itself honors.
+pub fn autostart_status() -> AutostartStatus {
+    let run = reg_read_value(RUN_KEY, RUN_VALUE).map(|bytes| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    });
+    let approved = reg_read_value(STARTUP_APPROVED_KEY, RUN_VALUE);
+    let current = std::env::current_exe()
+        .map(|exe| exe.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    classify_autostart(run.as_deref(), approved.as_deref(), &current)
+}
+
+/// Autostart is a per-user HKCU Run entry, no admin rights involved.
+/// Enabled once by default on first run of v0.8.3+, dashboard toggle
+/// turns it off and that choice is respected. True only when the
+/// entry points at this exe, launches the watchdog and Windows has
+/// not disabled it in Startup settings.
+pub fn autostart_enabled() -> bool {
+    autostart_status().is_on()
+}
+
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    use windows::Win32::System::Registry::{REG_BINARY, REG_SZ};
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // Autostart launches the watchdog, which starts the agent
+        // and revives it if it dies. Older entries without the flag
+        // still work: the agent spawns a watchdog at startup either
+        // way, but classify_autostart reports them honestly.
+        let value = wide(&format!("\"{}\" --watchdog", exe.display()));
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2) };
+        reg_write_value(RUN_KEY, RUN_VALUE, REG_SZ, bytes)?;
+        // Clear a StartupApproved disable left by Task Manager, or
+        // the fresh Run entry would still never launch.
+        let approved = [0x02u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        reg_write_value(STARTUP_APPROVED_KEY, RUN_VALUE, REG_BINARY, &approved)
+    } else {
+        reg_delete_value(RUN_KEY, RUN_VALUE);
+        reg_delete_value(STARTUP_APPROVED_KEY, RUN_VALUE);
+        Ok(())
+    }
+}
+
+/// Milliseconds since boot, monotonic. GetTickCount64 wraps after
+/// about 49 days of uptime in its 32-bit form; the 64-bit call
+/// does not in practice.
+pub fn uptime_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    unsafe { GetTickCount64() }
+}
+
+/// Stable id of the current Windows boot: boot wall-clock time in
+/// unix seconds, derived as now minus uptime. Two calls in one
+/// boot agree within a second; a reboot changes it. Used to tell
+/// a same-boot intentional stop from a stale stop flag left over
+/// from before a reboot. Pure core, unit tested.
+pub fn boot_id_from(now_unix: u64, uptime_ms: u64) -> String {
+    format!("boot-{}", now_unix.saturating_sub(uptime_ms / 1000))
+}
+
+pub fn boot_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    boot_id_from(now, uptime_ms())
 }
 
 /// Desktop shortcut file name, exact, no trailing spaces.
@@ -568,7 +767,7 @@ pub fn create_desktop_shortcut() -> Result<std::path::PathBuf, String> {
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        IShellLinkW, SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT, ShellLink,
+        FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT,
     };
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let workdir = exe
@@ -594,9 +793,7 @@ pub fn create_desktop_shortcut() -> Result<std::path::PathBuf, String> {
             .map_err(|e| format!("shortcut icon: {e}"))?;
         link.SetDescription(PCWSTR(wide("muse-pc-use agent dashboard").as_ptr()))
             .map_err(|e| format!("shortcut description: {e}"))?;
-        let persist: IPersistFile = link
-            .cast()
-            .map_err(|e| format!("IPersistFile: {e}"))?;
+        let persist: IPersistFile = link.cast().map_err(|e| format!("IPersistFile: {e}"))?;
         persist
             .Save(PCWSTR(wide(&link_path.to_string_lossy()).as_ptr()), true)
             .map_err(|e| format!("save shortcut: {e}"))?;
@@ -755,7 +952,7 @@ fn make_dot_icon(mode: &str) -> windows::Win32::UI::WindowsAndMessaging::HICON {
 /// command, path or summary. Click opens the dashboard.
 fn tray_balloon(hwnd: HWND, tool: &str) {
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NIIF_INFO,
+        Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
     };
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -1079,7 +1276,10 @@ fn relaunch(elevated: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tray_tests {
-    use super::{shortcut_path, tray_mode_color, tray_tooltip, SHORTCUT_NAME};
+    use super::{
+        boot_id_from, classify_autostart, parse_run_command, shortcut_path,
+        startup_approved_disabled, tray_mode_color, tray_tooltip, SHORTCUT_NAME,
+    };
 
     #[test]
     fn tray_colors_and_tooltip_per_mode() {
@@ -1100,6 +1300,70 @@ mod tray_tests {
         assert_eq!(
             shortcut_path(std::path::Path::new(r"C:\Users\x\Desktop")),
             std::path::PathBuf::from(r"C:\Users\x\Desktop\muse-pc-use.lnk")
+        );
+    }
+    #[test]
+    fn run_command_parsing_quoted_and_bare() {
+        assert_eq!(
+            parse_run_command(r#""C:\Users\x\muse-host-agent.exe" --watchdog"#),
+            (
+                r"C:\Users\x\muse-host-agent.exe".to_string(),
+                "--watchdog".to_string()
+            )
+        );
+        assert_eq!(
+            parse_run_command(r"C:\old\muse-host-agent.exe --watchdog"),
+            (
+                r"C:\old\muse-host-agent.exe".to_string(),
+                "--watchdog".to_string()
+            )
+        );
+        assert_eq!(parse_run_command(""), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn autostart_classification_is_truthful() {
+        let exe = r"C:\Users\x\AppData\Local\muse-pc-use\muse-host-agent.exe";
+        let on = format!("\"{exe}\" --watchdog");
+        assert_eq!(classify_autostart(Some(&on), None, exe).state, "on");
+        assert!(classify_autostart(Some(&on), Some(&[0x02, 0, 0, 0]), exe).is_on());
+        // Task Manager disable wins over a perfect Run entry.
+        let disabled = classify_autostart(Some(&on), Some(&[0x03, 0, 0, 0]), exe);
+        assert_eq!(disabled.state, "disabled_by_windows");
+        assert!(!disabled.is_on());
+        assert!(startup_approved_disabled(Some(&[0x03])));
+        assert!(!startup_approved_disabled(Some(&[0x02])));
+        assert!(!startup_approved_disabled(None));
+        // Moved install: entry points at the old copy.
+        let stale = r#""C:\old\muse-host-agent.exe" --watchdog"#;
+        assert_eq!(
+            classify_autostart(Some(stale), None, exe).state,
+            "stale_path"
+        );
+        // This exe without the watchdog flag.
+        let bare = format!("\"{exe}\"");
+        assert_eq!(
+            classify_autostart(Some(&bare), None, exe).state,
+            "no_watchdog_flag"
+        );
+        assert_eq!(classify_autostart(None, None, exe).state, "off");
+        assert_eq!(classify_autostart(Some("  "), None, exe).state, "off");
+        // Case-insensitive path match, as Windows paths are.
+        let upper = format!("\"{}\" --watchdog", exe.to_uppercase());
+        assert_eq!(classify_autostart(Some(&upper), None, exe).state, "on");
+    }
+
+    #[test]
+    fn boot_id_stable_within_boot_changes_after_reboot() {
+        // Same boot sampled 60 s apart: identical id.
+        assert_eq!(
+            boot_id_from(1_000_000, 3_600_000),
+            boot_id_from(1_000_060, 3_660_000)
+        );
+        // After a reboot uptime resets, id moves to the new boot.
+        assert_ne!(
+            boot_id_from(1_000_000, 3_600_000),
+            boot_id_from(1_100_000, 60_000)
         );
     }
 }
