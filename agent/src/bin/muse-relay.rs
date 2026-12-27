@@ -13,12 +13,14 @@
 //!   only used for a side that has no split token configured;
 //!   remove it once both split sides are set. See docs/RELAY.md.
 //!
-//! The pairing key still travels end to end in Authorization
-//! and is checked by the agent, so this relay alone cannot call
-//! tools. It does see request metadata and, when TLS terminates
-//! here or at a reverse proxy in front, the traffic itself. No
-//! blind E2E encryption yet: run it behind TLS you control.
-//! See docs/RELAY.md and SECURITY.md.
+//! Plaintext jobs carry the pairing key end to end in
+//! Authorization, checked by the agent, so this relay alone
+//! cannot call tools, but it sees metadata and, when TLS
+//! terminates here or at a reverse proxy in front, the traffic
+//! itself. Sealed jobs (the `proxy` subcommand below) cross as
+//! ciphertext only: the relay sees timing, sizes and agent id,
+//! never the pairing key or tool payload. Run it behind TLS
+//! you control either way. See docs/RELAY-BLIND.md.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -266,9 +268,16 @@ async fn client_call(
     } else {
         1024 * 1024
     };
-    let bytes = axum::body::to_bytes(req.into_body(), body_cap)
-        .await
-        .unwrap_or_default();
+    let bytes = match axum::body::to_bytes(req.into_body(), body_cap).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+                .into_response()
+        }
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let request_id = {
         let mut relay = relay.lock().unwrap();
@@ -497,9 +506,16 @@ async fn proxy_call(
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
     let headers = sanitize_forwarded_headers(req.headers());
-    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
-        .await
-        .unwrap_or_default();
+    let bytes = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+                .into_response()
+        }
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

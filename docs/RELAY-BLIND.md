@@ -68,3 +68,15 @@ optional and becomes the precondition.
 Also shipped earlier (v0.15.0): the relay URL must be https
 (loopback http allowed for local testing), validated in the
 dashboard and again in the relay client.
+
+## Operational notes
+
+Clock sync matters: the agent rejects sealed requests older
+than 600 seconds or more than 120 seconds in the future, so
+the proxy machine and the PC need roughly synced clocks. The
+sealed private key is stored as plaintext base64 in
+config.json under LOCALAPPDATA, the same class as the relay
+token, hard-denied to file tools but readable by shell tools
+running as the user. Downgrading to an agent older than
+v0.16 drops the sealed fields on its next config save and
+re-enables plaintext relay jobs.

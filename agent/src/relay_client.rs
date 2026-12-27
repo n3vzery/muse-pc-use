@@ -57,8 +57,12 @@ fn poll_once(
     if resp.status() == 204 {
         return Ok(());
     }
+    // A compromised relay must not memory-pressure the agent:
+    // a job is at most a 2 MB sealed envelope plus JSON framing.
     let text = resp
         .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let job: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
