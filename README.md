@@ -63,7 +63,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.16.1) and to that
+variable at the top of install.ps1, currently v0.17.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -245,7 +245,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.16.1 (blind relay sealed envelopes with client proxy, P2 hardening of repo_map, diagnostics, stdio bridge, screenshot revoke and client key ids; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.17.0 (stable API v1 docs, sandbox level3 fail-closed spike gate, owner approval PIN local-only, latency budget in health, scaling test harness, SignPath packet refresh; v0.16.1 blind relay sealed envelopes with client proxy, P2 hardening; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -553,3 +553,6 @@ If this project helped you, you can support its development:
 ## License
 
 [MIT](LICENSE)
+
+
+v0.17 notes: API v1 promise in docs/API.md. Sandbox level3 is a gate, not provisioned: shell calls refuse rather than fall back, see docs/SANDBOX-LEVEL3.md. Owner PIN is a local dashboard factor only, dashboard is not exposed to phone or LAN, see docs/PHONE-APPROVE.md. Scaling harness: docs/SCALING.md.

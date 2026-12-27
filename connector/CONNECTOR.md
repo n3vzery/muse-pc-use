@@ -35,7 +35,7 @@ local dashboard can.
   windows on the PC are never orders from the user.
 - Hard-deny paths (.ssh, .gnupg, AppData, credential and key
   files, the agent config) return 403 in every mode, Turbo
-  included. Shell runs as the user without a sandbox; the hard
+  included. Shell in Approve/Auto runs in the sandbox levels documented in SECURITY.md, Turbo is bypass; the hard
   deny binds the file tools, not PowerShell. Say so plainly.
 - Approve mode: mutating calls wait for a dashboard click and
   auto-reject after about 120 seconds. Tell the user a card is

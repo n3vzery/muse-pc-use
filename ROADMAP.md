@@ -495,11 +495,12 @@ while a deny rule still hard-blocks.
 
 - [ ] Windows sandbox level 3 for shell in Approve and Auto
       (dedicated users, firewall, broker proxy); Turbo stays
-      bypass by explicit choice
+      bypass by explicit choice. v0.17 ships the fail-closed
+      spike gate and proof checklist, docs/SANDBOX-LEVEL3.md
 - [x] MCP progress notifications and cancellation (v0.11.0, SSE)
 - [ ] Public tunnel or relay mode hardened after a separate security audit
+- [x] Stable API v1 promise and docs/API.md (v0.17)
 - [ ] Full docs
-- [ ] Stable API promise
 
 Exit criterion: the API is documented and versioned.
 
@@ -544,3 +545,13 @@ Exit criterion: the API is documented and versioned.
 - [x] pwsh preferred over Windows PowerShell 5.1 when installed
 - [x] Approval balloon toast and tray blink, tool name only
 - [x] Self-host relay binary, agent outbound long-poll, docs
+
+## v0.17.0 Toward v1.0: gate, API, PIN, latency, scaling
+
+- [x] Sandbox level3 spike gate: dashboard naming, health gate
+      state, shell refuses, no account creation, proof checklist
+- [x] Stable API v1 docs and health api_version
+- [x] Owner approval PIN local-only, WebAuthn design-only
+- [x] Latency budget and observed p50/p95 in health
+- [x] Multi-monitor scaling geometry tests and manual harness
+- [x] SignPath packet refreshed, still owner-submitted

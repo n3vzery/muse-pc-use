@@ -802,13 +802,19 @@ pub(crate) fn approval_gate_plans(
 
 /// Sandbox policy for one call: Turbo is Off always, other
 /// modes use the dashboard config level (default level1).
-pub(crate) fn sandbox_policy_for(
+pub(crate) fn sandbox_policy_for_config(
     mode: &str,
     config_level: &str,
+    offline_user: &str,
+    online_user: &str,
+    network: &str,
 ) -> Result<sandbox::SandboxPolicy, String> {
     let mut policy =
         sandbox::SandboxPolicy::for_mode(mode, Some(config_level)).map_err(|e| e.to_string())?;
     policy.allow_non_windows_env_only = cfg!(not(windows));
+    policy.level3_offline_user = offline_user.to_string();
+    policy.level3_online_user = online_user.to_string();
+    policy.level3_network = network.to_string();
     Ok(policy)
 }
 
@@ -1083,6 +1089,8 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         .unwrap_or(0);
     serde_json::json!({
         "ok": true,
+        "api_version": perf::API_VERSION,
+        "api_stability": "stable-v1",
         "version": VERSION,
         "pc_name": pc,
         "mode": state.effective_mode(),
@@ -1108,6 +1116,15 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         "resources": resources::snapshot(state.started_at.elapsed().as_secs()),
         "checkpoints": files::checkpoint_count(&state.agent_dir),
         "sandbox_level": if state.config.sandbox_level.is_empty() { "level1".to_string() } else { state.config.sandbox_level.clone() },
+        "sandbox": {
+            "level": if state.config.sandbox_level.is_empty() { "level1".to_string() } else { state.config.sandbox_level.clone() },
+            "level3_gate": if crate::sandbox::parse_level_config(Some(&state.config.sandbox_level)) == Ok(crate::sandbox::SandboxLevel::Level3) { "blocked-until-broker-firewall-acl-proof" } else { "not-selected" },
+            "level3_network": if state.config.sandbox_level3_network.is_empty() { "offline".to_string() } else { state.config.sandbox_level3_network.clone() },
+            "level3_users_named": !state.config.sandbox_level3_offline_user.trim().is_empty() && !state.config.sandbox_level3_online_user.trim().is_empty()
+        },
+        "owner_pin_enabled": !state.config.owner_pin_hash.is_empty(),
+        "phone_approve": {"mode": "local-pin-only-no-phone-route", "remote_dashboard": false, "webauthn": "design-only-needs-https-rp"},
+        "performance": state.perf.health_json(),
         "hooks_enabled": state.config.hooks.has_enabled(),
         "plans_active": state.plans.active(now_unix()).len(),
         "plans_pending": state.plans.pending(now_unix()).len(),
@@ -1259,6 +1276,23 @@ pub(crate) fn execute_tool(
 }
 
 pub(crate) fn execute_tool_cancellable(
+    state_mutex: &std::sync::Arc<Mutex<State>>,
+    identity: &keys::AuthIdentity,
+    tool: &str,
+    body: &serde_json::Value,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<serde_json::Value, ToolFailure> {
+    let started = Instant::now();
+    let result = execute_tool_inner(state_mutex, identity, tool, body, cancel);
+    if tool != "health" {
+        if let Ok(mut state) = state_mutex.lock() {
+            state.perf.record(started.elapsed().as_millis() as u64);
+        }
+    }
+    result
+}
+
+fn execute_tool_inner(
     state_mutex: &std::sync::Arc<Mutex<State>>,
     identity: &keys::AuthIdentity,
     tool: &str,
@@ -1693,6 +1727,7 @@ pub(crate) fn execute_tool_cancellable(
         mode_now,
         hooks_config,
         sandbox_level,
+        sandbox_l3,
         diagnostics_config,
     ) = {
         let mut state = state_mutex.lock().unwrap();
@@ -1707,10 +1742,21 @@ pub(crate) fn execute_tool_cancellable(
             state.effective_mode(),
             state.config.hooks.clone(),
             state.config.sandbox_level.clone(),
+            (
+                state.config.sandbox_level3_offline_user.clone(),
+                state.config.sandbox_level3_online_user.clone(),
+                state.config.sandbox_level3_network.clone(),
+            ),
             state.config.diagnostics.clone(),
         )
     };
-    let sandbox_policy = match sandbox_policy_for(&mode_now, &sandbox_level) {
+    let sandbox_policy = match sandbox_policy_for_config(
+        &mode_now,
+        &sandbox_level,
+        &sandbox_l3.0,
+        &sandbox_l3.1,
+        &sandbox_l3.2,
+    ) {
         Ok(policy) => policy,
         Err(message) => return Err(fail(500, "sandbox_config", message)),
     };
@@ -2409,6 +2455,41 @@ pub(crate) fn handle_with_origin(
         if let Err((status, body)) = check_dashboard_write(&state, request, &check_form) {
             return json_response(status, body);
         }
+        // Owner PIN, when set, also gates privilege-raising
+        // dashboard writes: unlock once in the PIN panel, valid
+        // five minutes. Safe-direction writes (kill, stop,
+        // reject, observe, revoke) never need it.
+        let pin_privilege_write = matches!(
+            path.as_str(),
+            "/dashboard/turbo-persistent"
+                | "/dashboard/elevated"
+                | "/dashboard/approval-rules"
+                | "/dashboard/allowlist-add"
+                | "/dashboard/sandbox"
+                | "/dashboard/hooks"
+                | "/dashboard/client-keys-create"
+                | "/dashboard/rotate-key"
+                | "/dashboard/relay"
+                | "/dashboard/relay-sealed-generate"
+                | "/dashboard/relay-sealed-only"
+                | "/dashboard/tunnel"
+                | "/dashboard/autostart"
+                | "/dashboard/update"
+                | "/dashboard/timeline-undo"
+        ) || (path == "/dashboard/mode"
+            && form_value(&body_text, "mode").as_deref() != Some("observe"));
+        let pin_unlocked = state
+            .owner_pin_unlocked_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if pin_privilege_write && !state.config.owner_pin_hash.is_empty() && !pin_unlocked {
+            state.log(
+                "dashboard",
+                "privilege write blocked: unlock owner pin first",
+                "error",
+            );
+            return HttpResponse::redirect("/");
+        }
         match path.as_str() {
             "/dashboard/mode" => {
                 if let Some(mode) = form_value(&body_text, "mode")
@@ -2530,51 +2611,152 @@ pub(crate) fn handle_with_origin(
                     }
                 }
             }
+            "/dashboard/owner-pin" => {
+                let current = form_value(&body_text, "current_pin").unwrap_or_default();
+                let new_pin = form_value(&body_text, "new_pin").unwrap_or_default();
+                let remove = form_value(&body_text, "decision").as_deref() == Some("remove");
+                let unlock = form_value(&body_text, "decision").as_deref() == Some("unlock");
+                let locked = state
+                    .owner_pin_locked_until
+                    .map(|t| t > Instant::now())
+                    .unwrap_or(false);
+                if locked {
+                    state.log("dashboard", "owner pin locked", "error");
+                } else if !state.config.owner_pin_hash.is_empty()
+                    && !owner_pin_valid(&state.config, &current)
+                {
+                    state.owner_pin_failures += 1;
+                    if state.owner_pin_failures >= 5 {
+                        state.owner_pin_locked_until =
+                            Some(Instant::now() + Duration::from_secs(300));
+                        state.owner_pin_failures = 0;
+                    }
+                    state.log("dashboard", "owner pin change rejected", "error");
+                } else if unlock {
+                    state.owner_pin_failures = 0;
+                    state.owner_pin_unlocked_until =
+                        Some(Instant::now() + Duration::from_secs(300));
+                    state.log("dashboard", "owner pin unlocked for 5 minutes", "ok");
+                } else if remove {
+                    let mut config = state.config.clone();
+                    config.owner_pin_salt.clear();
+                    config.owner_pin_hash.clear();
+                    match save_config(&state.config_path.clone(), &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.owner_pin_unlocked_until = None;
+                            state.log("dashboard", "owner pin removed", "ok");
+                        }
+                        Err(e) => state.log(
+                            "dashboard",
+                            "owner pin remove",
+                            &format!("error could not save config: {e}"),
+                        ),
+                    }
+                } else if valid_owner_pin(&new_pin) {
+                    match random_hex(16) {
+                        Ok(salt) => {
+                            let mut config = state.config.clone();
+                            config.owner_pin_hash = owner_pin_hash(&salt, &new_pin);
+                            config.owner_pin_salt = salt;
+                            match save_config(&state.config_path.clone(), &config) {
+                                Ok(()) => {
+                                    state.config = config;
+                                    state.owner_pin_failures = 0;
+                                    state.owner_pin_unlocked_until =
+                                        Some(Instant::now() + Duration::from_secs(300));
+                                    state.log("dashboard", "owner pin set", "ok");
+                                }
+                                Err(e) => state.log(
+                                    "dashboard",
+                                    "owner pin set",
+                                    &format!("error could not save config: {e}"),
+                                ),
+                            }
+                        }
+                        Err(e) => state.log("dashboard", "owner pin set", &format!("error {e}")),
+                    }
+                } else {
+                    state.log(
+                        "dashboard",
+                        "owner pin rejected: use 6-64 chars, no spaces",
+                        "error",
+                    );
+                }
+            }
             "/dashboard/approve" => {
                 let id = form_value(&body_text, "id").and_then(|v| v.parse::<u64>().ok());
                 let decision = form_value(&body_text, "decision").unwrap_or_default();
-                if let Some(id) = id {
-                    let tool = state
-                        .pending
-                        .iter()
-                        .find(|p| p.id == id)
-                        .map(|p| (p.tool.clone(), p.client_id.clone()));
-                    if let Some((tool, client_id)) = tool {
-                        // A session grant comes from the template
-                        // registered when the card was created,
-                        // never from card text. Calls with no
-                        // template (interpreters, term_send,
-                        // destructive, batch, text entry) approve
-                        // once even if the session button is hit.
-                        let template = take_session_template(id)
-                            .filter(|(template_tool, _)| template_tool == &tool)
-                            .map(|(_, template)| template);
-                        let mut log_decision = decision.clone();
-                        if decision == "session" {
-                            match template {
-                                Some(template) => {
-                                    let grant = encode_session_grant(
-                                        &template,
-                                        now_unix() + SESSION_APPROVAL_TTL_SECS,
-                                    );
-                                    state
-                                        .session_approvals
-                                        .push((client_id, tool.clone(), grant));
-                                }
-                                None => {
-                                    log_decision = "session-unavailable-once".to_string();
+                let pin_locked = state
+                    .owner_pin_locked_until
+                    .map(|t| t > Instant::now())
+                    .unwrap_or(false);
+                let pin_ok = decision == "reject"
+                    || state.config.owner_pin_hash.is_empty()
+                    || (!pin_locked
+                        && (pin_unlocked
+                            || owner_pin_valid(
+                                &state.config,
+                                &form_value(&body_text, "owner_pin").unwrap_or_default(),
+                            )));
+                if pin_ok && decision != "reject" {
+                    state.owner_pin_failures = 0;
+                }
+                if !pin_ok {
+                    state.owner_pin_failures += 1;
+                    if state.owner_pin_failures >= 5 {
+                        state.owner_pin_locked_until =
+                            Some(Instant::now() + Duration::from_secs(300));
+                        state.owner_pin_failures = 0;
+                    }
+                    state.log("dashboard", "approval owner pin rejected", "error");
+                }
+                if pin_ok {
+                    if let Some(id) = id {
+                        let tool = state
+                            .pending
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| (p.tool.clone(), p.client_id.clone()));
+                        if let Some((tool, client_id)) = tool {
+                            // A session grant comes from the template
+                            // registered when the card was created,
+                            // never from card text. Calls with no
+                            // template (interpreters, term_send,
+                            // destructive, batch, text entry) approve
+                            // once even if the session button is hit.
+                            let template = take_session_template(id)
+                                .filter(|(template_tool, _)| template_tool == &tool)
+                                .map(|(_, template)| template);
+                            let mut log_decision = decision.clone();
+                            if decision == "session" {
+                                match template {
+                                    Some(template) => {
+                                        let grant = encode_session_grant(
+                                            &template,
+                                            now_unix() + SESSION_APPROVAL_TTL_SECS,
+                                        );
+                                        state.session_approvals.push((
+                                            client_id,
+                                            tool.clone(),
+                                            grant,
+                                        ));
+                                    }
+                                    None => {
+                                        log_decision = "session-unavailable-once".to_string();
+                                    }
                                 }
                             }
+                            if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
+                                pending.decision =
+                                    Some(matches!(decision.as_str(), "once" | "session"));
+                            }
+                            state.log(
+                                "dashboard",
+                                &format!("approval {tool} {log_decision}"),
+                                "ok",
+                            );
                         }
-                        if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
-                            pending.decision =
-                                Some(matches!(decision.as_str(), "once" | "session"));
-                        }
-                        state.log(
-                            "dashboard",
-                            &format!("approval {tool} {log_decision}"),
-                            "ok",
-                        );
                     }
                 }
             }
@@ -2599,8 +2781,19 @@ pub(crate) fn handle_with_origin(
             }
             "/dashboard/sandbox" => {
                 let level = form_value(&body_text, "level").unwrap_or_default();
-                if ["level1", "level2", "off"].contains(&level.as_str()) {
+                if ["level1", "level2", "level3", "off"].contains(&level.as_str()) {
                     state.config.sandbox_level = level.clone();
+                    if let Some(v) = form_value(&body_text, "level3_offline_user") {
+                        state.config.sandbox_level3_offline_user = v.trim().to_string();
+                    }
+                    if let Some(v) = form_value(&body_text, "level3_online_user") {
+                        state.config.sandbox_level3_online_user = v.trim().to_string();
+                    }
+                    if let Some(v) = form_value(&body_text, "level3_network") {
+                        if ["offline", "online"].contains(&v.as_str()) {
+                            state.config.sandbox_level3_network = v;
+                        }
+                    }
                     let path = state.config_path.clone();
                     let config = state.config.clone();
                     let _ = save_config(&path, &config);
@@ -2627,7 +2820,33 @@ pub(crate) fn handle_with_origin(
                 let decision = form_value(&body_text, "decision").unwrap_or_default();
                 if let Some(id) = id {
                     let now = now_unix();
+                    let pin_locked = state
+                        .owner_pin_locked_until
+                        .map(|t| t > Instant::now())
+                        .unwrap_or(false);
+                    let pin_ok = decision != "approve"
+                        || state.config.owner_pin_hash.is_empty()
+                        || (!pin_locked
+                            && (pin_unlocked
+                                || owner_pin_valid(
+                                    &state.config,
+                                    &form_value(&body_text, "owner_pin").unwrap_or_default(),
+                                )));
+                    if decision == "approve" && !pin_ok {
+                        state.owner_pin_failures += 1;
+                        if state.owner_pin_failures >= 5 {
+                            state.owner_pin_locked_until =
+                                Some(Instant::now() + Duration::from_secs(300));
+                            state.owner_pin_failures = 0;
+                        }
+                    }
+                    if decision == "approve" && pin_ok {
+                        state.owner_pin_failures = 0;
+                    }
                     let result = match decision.as_str() {
+                        "approve" if !pin_ok => {
+                            Err(plan::PlanError::Invalid("owner pin required".to_string()))
+                        }
                         "approve" => state.plans.approve(id, now),
                         "reject" => state.plans.reject(id, now),
                         "revoke" => state.plans.revoke(id, now),
@@ -3429,6 +3648,11 @@ mod tests {
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),
             diagnostics: diagnostics::DiagnosticsConfig::default(),
+            sandbox_level3_offline_user: String::new(),
+            sandbox_level3_online_user: String::new(),
+            sandbox_level3_network: String::new(),
+            owner_pin_salt: String::new(),
+            owner_pin_hash: String::new(),
         };
         std::sync::Arc::new(Mutex::new(State {
             config,
@@ -3467,6 +3691,10 @@ mod tests {
             started_at: Instant::now(),
             plans: plan::PlanBook::default(),
             sealed_replay: sealed::ReplayCache::default(),
+            perf: perf::Perf::default(),
+            owner_pin_failures: 0,
+            owner_pin_locked_until: None,
+            owner_pin_unlocked_until: None,
         }))
     }
 

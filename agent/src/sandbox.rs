@@ -76,6 +76,7 @@ pub enum SandboxLevel {
     Off,
     Level1,
     Level2,
+    Level3,
 }
 
 impl SandboxLevel {
@@ -84,6 +85,7 @@ impl SandboxLevel {
             SandboxLevel::Off => "off",
             SandboxLevel::Level1 => "level1",
             SandboxLevel::Level2 => "level2",
+            SandboxLevel::Level3 => "level3",
         }
     }
 }
@@ -106,8 +108,9 @@ pub fn parse_level_config(value: Option<&str>) -> Result<SandboxLevel, SandboxEr
         "off" | "none" | "disabled" | "0" => Ok(SandboxLevel::Off),
         "level1" | "level-1" | "l1" | "job" | "1" => Ok(SandboxLevel::Level1),
         "level2" | "level-2" | "l2" | "restricted" | "2" => Ok(SandboxLevel::Level2),
+        "level3" | "level-3" | "l3" | "dedicated" | "3" => Ok(SandboxLevel::Level3),
         other => Err(SandboxError::InvalidConfig(format!(
-            "unknown sandbox level {other:?}, expected off, level1 or level2"
+            "unknown sandbox level {other:?}, expected off, level1, level2 or level3"
         ))),
     }
 }
@@ -136,6 +139,10 @@ pub struct SandboxPolicy {
     /// wiring should set it from cfg!(not(windows)) if Linux tests
     /// must keep spawning shells in Approve or Auto.
     pub allow_non_windows_env_only: bool,
+    /// Level3 spike gate: dedicated users provisioned by owner.
+    pub level3_offline_user: String,
+    pub level3_online_user: String,
+    pub level3_network: String,
 }
 
 impl SandboxPolicy {
@@ -147,6 +154,9 @@ impl SandboxPolicy {
             ui_restrictions: false,
             extra_env_allow: Vec::new(),
             allow_non_windows_env_only: false,
+            level3_offline_user: String::new(),
+            level3_online_user: String::new(),
+            level3_network: String::new(),
         }
     }
 
@@ -169,7 +179,55 @@ impl SandboxPolicy {
         }
     }
 
+    pub fn level3_gate(&self) -> Result<(), SandboxError> {
+        if self.level != SandboxLevel::Level3 {
+            return Ok(());
+        }
+        let network = if self.level3_network.trim().is_empty() {
+            "offline"
+        } else {
+            self.level3_network.trim()
+        };
+        if !matches!(network, "offline" | "online") {
+            return Err(SandboxError::InvalidConfig(
+                "sandbox level3 network must be offline or online".into(),
+            ));
+        }
+        for (label, user) in [
+            ("offline", &self.level3_offline_user),
+            ("online", &self.level3_online_user),
+        ] {
+            let user = user.trim();
+            if ["system", "administrator", "guest", "defaultaccount"]
+                .iter()
+                .any(|r| user.eq_ignore_ascii_case(r))
+                || user.is_empty()
+                || user.len() > 64
+                || !user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(SandboxError::UnsupportedPlatform(format!(
+                    "sandbox level3 gate: {label} dedicated user is not provisioned in dashboard; agent never creates accounts, see docs/SANDBOX-LEVEL3.md"
+                )));
+            }
+        }
+        if self
+            .level3_offline_user
+            .trim()
+            .eq_ignore_ascii_case(self.level3_online_user.trim())
+        {
+            return Err(SandboxError::InvalidConfig(
+                "sandbox level3 offline and online users must differ".into(),
+            ));
+        }
+        Err(SandboxError::UnsupportedPlatform(
+            "sandbox level3 gate: dedicated users are named, but broker spawn, firewall proof and ACL proof are not verified on this PC; refusing instead of falling back, see docs/SANDBOX-LEVEL3.md".into(),
+        ))
+    }
+
     fn validate(&self) -> Result<(), SandboxError> {
+        self.level3_gate()?;
         if self.memory_limit_bytes == Some(0) {
             return Err(SandboxError::InvalidConfig(
                 "sandbox memory limit of 0 bytes is invalid, use None for no cap".to_string(),

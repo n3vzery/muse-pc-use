@@ -1452,6 +1452,11 @@ pub(crate) fn screenshot_value(
 ) -> Result<serde_json::Value, String> {
     let options = gui::parse_screenshot_options(body)?;
     let mut work = frame.clone();
+    if body.get("monitor").map(|v| !v.is_null()).unwrap_or(false)
+        && body.get("monitor").and_then(|v| v.as_u64()).is_none()
+    {
+        return Err("bad_request: monitor must be a non-negative integer index".to_string());
+    }
     if let Some(index) = body.get("monitor").and_then(|v| v.as_u64()) {
         let monitors = win_gui::list_monitors();
         let monitor = monitors.get(index as usize).ok_or_else(|| {
@@ -1496,7 +1501,10 @@ pub(crate) fn run_gui_tool(
             screenshot_value(&frame, win::cursor_pos(), body)
         }
         "wait_for_visual_change" => {
-            let baseline = body.get("baseline_hash").and_then(|v| v.as_str());
+            let baseline = body
+                .get("if_hash")
+                .and_then(|v| v.as_str())
+                .or_else(|| body.get("baseline_hash").and_then(|v| v.as_str()));
             let timeout_ms = body
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())

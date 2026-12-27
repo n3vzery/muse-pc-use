@@ -67,6 +67,24 @@ pub fn scale_rgba(frame: &RawFrame, scale: f64) -> RawFrame {
     }
 }
 
+/// Logical point on one monitor to physical screen point.
+/// Monitor origin is physical and may be negative; scale is
+/// percent (100, 125, 150). Rounding is nearest, ties away
+/// from zero via f64 round, matching screenshot scale math.
+pub fn logical_to_physical(
+    origin_x: i32,
+    origin_y: i32,
+    logical_x: f64,
+    logical_y: f64,
+    scale_percent: u32,
+) -> (i32, i32) {
+    let scale = scale_percent.max(1) as f64 / 100.0;
+    (
+        origin_x + (logical_x * scale).round() as i32,
+        origin_y + (logical_y * scale).round() as i32,
+    )
+}
+
 /// Crop to a rectangle in screen coordinates. The rectangle is
 /// clamped to the frame; an empty intersection is an error.
 pub fn crop_rgba(
@@ -681,6 +699,19 @@ mod tests {
             method: "gdi",
             fallback_reason: None,
         }
+    }
+
+    #[test]
+    fn scaling_geometry_100_125_150_negative_origin() {
+        assert_eq!(
+            logical_to_physical(-1920, 0, 960.0, 540.0, 100),
+            (-960, 540)
+        );
+        assert_eq!(
+            logical_to_physical(-1536, 0, 768.0, 432.0, 125),
+            (-576, 540)
+        );
+        assert_eq!(logical_to_physical(0, -720, 640.0, 360.0, 150), (960, -180));
     }
 
     #[test]

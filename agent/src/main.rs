@@ -19,6 +19,7 @@ mod jobs;
 mod keys;
 mod mcp;
 mod patch;
+mod perf;
 mod plan;
 mod relay_client;
 mod resources;
@@ -141,6 +142,10 @@ pub(crate) struct State {
     pub(crate) plans: plan::PlanBook,
     /// Blind relay replay guard, memory only.
     pub(crate) sealed_replay: sealed::ReplayCache,
+    pub(crate) perf: perf::Perf,
+    pub(crate) owner_pin_failures: u32,
+    pub(crate) owner_pin_locked_until: Option<Instant>,
+    pub(crate) owner_pin_unlocked_until: Option<Instant>,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -634,6 +639,10 @@ fn main() {
         started_at: Instant::now(),
         plans: plan::PlanBook::default(),
         sealed_replay: relay_client::load_replay_cache(&dir),
+        perf: perf::Perf::default(),
+        owner_pin_failures: 0,
+        owner_pin_locked_until: None,
+        owner_pin_unlocked_until: None,
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -798,6 +807,11 @@ mod tests {
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),
             diagnostics: diagnostics::DiagnosticsConfig::default(),
+            sandbox_level3_offline_user: String::new(),
+            sandbox_level3_online_user: String::new(),
+            sandbox_level3_network: String::new(),
+            owner_pin_salt: String::new(),
+            owner_pin_hash: String::new(),
         }
     }
 
@@ -916,6 +930,10 @@ mod tests {
             started_at: Instant::now(),
             plans: plan::PlanBook::default(),
             sealed_replay: sealed::ReplayCache::default(),
+            perf: perf::Perf::default(),
+            owner_pin_failures: 0,
+            owner_pin_locked_until: None,
+            owner_pin_unlocked_until: None,
         }
     }
 

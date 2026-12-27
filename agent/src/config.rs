@@ -100,6 +100,24 @@ pub(crate) struct Config {
     /// Post-edit syntax diagnostics, config/dashboard only.
     #[serde(default)]
     pub(crate) diagnostics: diagnostics::DiagnosticsConfig,
+    /// Sandbox level 3 spike gate (v0.17): dedicated local users
+    /// provisioned by the owner as admin. The agent never creates
+    /// accounts, passwords, firewall rules or ACLs. Empty means
+    /// not provisioned and level3 shell calls refuse honestly.
+    #[serde(default)]
+    pub(crate) sandbox_level3_offline_user: String,
+    #[serde(default)]
+    pub(crate) sandbox_level3_online_user: String,
+    /// offline (default) or online: which dedicated user a
+    /// level3 shell would use once the broker gate is met.
+    #[serde(default)]
+    pub(crate) sandbox_level3_network: String,
+    /// Owner approval PIN, salted SHA-256 only. Dashboard only,
+    /// never via API. Empty means PIN factor off.
+    #[serde(default)]
+    pub(crate) owner_pin_salt: String,
+    #[serde(default)]
+    pub(crate) owner_pin_hash: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -182,6 +200,24 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+pub(crate) fn owner_pin_hash(salt: &str, pin: &str) -> String {
+    let mut value = format!("{salt}:{pin}");
+    for _ in 0..100_000 {
+        value = sha256_hex(&value);
+    }
+    value
+}
+pub(crate) fn owner_pin_valid(config: &Config, pin: &str) -> bool {
+    !config.owner_pin_hash.is_empty()
+        && constant_time_eq(
+            owner_pin_hash(&config.owner_pin_salt, pin).as_bytes(),
+            config.owner_pin_hash.as_bytes(),
+        )
+}
+pub(crate) fn valid_owner_pin(pin: &str) -> bool {
+    (6..=64).contains(&pin.chars().count()) && !pin.chars().any(char::is_whitespace)
 }
 
 pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
@@ -339,6 +375,11 @@ pub(crate) fn load_or_create_config(
         hooks: hooks::HooksConfig::default(),
         client_keys: Vec::new(),
         diagnostics: diagnostics::DiagnosticsConfig::default(),
+        sandbox_level3_offline_user: String::new(),
+        sandbox_level3_online_user: String::new(),
+        sandbox_level3_network: String::new(),
+        owner_pin_salt: String::new(),
+        owner_pin_hash: String::new(),
     };
     save_config(&path, &config)?;
     Ok((config, path, Some(key)))
@@ -404,6 +445,11 @@ mod tests {
             hooks: hooks::HooksConfig::default(),
             client_keys: Vec::new(),
             diagnostics: diagnostics::DiagnosticsConfig::default(),
+            sandbox_level3_offline_user: String::new(),
+            sandbox_level3_online_user: String::new(),
+            sandbox_level3_network: String::new(),
+            owner_pin_salt: String::new(),
+            owner_pin_hash: String::new(),
         }
     }
 
@@ -500,5 +546,17 @@ mod tests {
             "backup mirrors the config just saved over corrupt main"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_pin_hash_and_validation() {
+        let mut config = sample_config(8765);
+        config.owner_pin_salt = "salt".into();
+        config.owner_pin_hash = owner_pin_hash("salt", "123456");
+        assert!(owner_pin_valid(&config, "123456"));
+        assert!(!owner_pin_valid(&config, "123457"));
+        assert!(valid_owner_pin("123456"));
+        assert!(!valid_owner_pin("12345"));
+        assert!(!valid_owner_pin("12 3456"));
     }
 }

@@ -761,6 +761,11 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         if is_elevated() { "yes" } else { "no" },
         checked = if state.config.elevated_opt_in { " checked" } else { "" }
     );
+    let owner_pin_input = if state.config.owner_pin_hash.is_empty() {
+        String::new()
+    } else {
+        "<input type=\"password\" name=\"owner_pin\" placeholder=\"Owner PIN\" aria-label=\"Owner PIN\" autocomplete=\"current-password\">".to_string()
+    };
     let pending_cards: String = state
         .pending
         .iter()
@@ -804,6 +809,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                  <form method=\"post\" action=\"/dashboard/approve\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 {owner_pin_input}\
                  <button type=\"submit\" class=\"primary\" name=\"decision\" value=\"once\">{} Approve once</button>\
                  {session_button}\
                  <button type=\"submit\" class=\"danger\" name=\"decision\" value=\"reject\">Reject</button>\
@@ -940,28 +946,31 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         "<form method=\"post\" action=\"/dashboard/sandbox\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <div class=\"row\"><select name=\"level\" aria-label=\"Sandbox level\">\
-         <option value=\"level1\"{}>Level 1: job containment + clean env</option>\
-         <option value=\"level2\"{}>Level 2: write-restricted token</option>\
-         <option value=\"off\"{}>Off</option></select>\
-         <button type=\"submit\">Save sandbox</button></div></form>\
-         <p class=\"muted\">Applies to shell in Approve and Auto. Turbo stays bypass. \
-         Level 2 blocks writes outside folders where the restricted SID has modify; \
-         reads and network are not blocked.</p>",
-        if sandbox_level == "level1" {
-            " selected"
-        } else {
-            ""
-        },
-        if sandbox_level == "level2" {
-            " selected"
-        } else {
-            ""
-        },
-        if sandbox_level == "off" {
-            " selected"
-        } else {
-            ""
-        },
+         <option value=\"level1\"{l1}>Level 1: job containment + clean env</option>\
+         <option value=\"level2\"{l2}>Level 2: write-restricted token</option>\
+         <option value=\"level3\"{l3}>Level 3: dedicated users (gate)</option>\
+         <option value=\"off\"{off}>Off</option></select>\
+         <button type=\"submit\">Save sandbox</button></div>\
+         <div class=\"add-row\"><input name=\"level3_offline_user\" value=\"{offline}\" placeholder=\"Level3 offline user\" aria-label=\"Level3 offline user\"></div>\
+         <div class=\"add-row\"><input name=\"level3_online_user\" value=\"{online}\" placeholder=\"Level3 online user\" aria-label=\"Level3 online user\"></div>\
+         <div class=\"row\"><select name=\"level3_network\" aria-label=\"Level3 network\"><option value=\"offline\"{net_off}>Offline user</option><option value=\"online\"{net_on}>Online user</option></select></div></form>\
+         <p class=\"muted\">Applies to shell in Approve and Auto. Turbo stays bypass. Level 2 blocks writes outside folders where the restricted SID has modify; reads and network are not blocked. Level 3 is an honest gate in v0.17: naming dedicated users does not enable spawn until broker, firewall and ACL proof pass on this PC; shell calls refuse instead of falling back. The agent never creates accounts.</p>",
+        l1 = if sandbox_level == "level1" { " selected" } else { "" },
+        l2 = if sandbox_level == "level2" { " selected" } else { "" },
+        l3 = if sandbox_level == "level3" { " selected" } else { "" },
+        off = if sandbox_level == "off" { " selected" } else { "" },
+        offline = escape_html(&state.config.sandbox_level3_offline_user),
+        online = escape_html(&state.config.sandbox_level3_online_user),
+        net_off = if state.config.sandbox_level3_network != "online" { " selected" } else { "" },
+        net_on = if state.config.sandbox_level3_network == "online" { " selected" } else { "" },
+    );
+    let owner_pin_html = format!(
+        "<form method=\"post\" action=\"/dashboard/owner-pin\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"add-row\"><input type=\"password\" name=\"current_pin\" placeholder=\"Current PIN\" aria-label=\"Current PIN\" autocomplete=\"current-password\"></div>\
+         <div class=\"add-row\"><input type=\"password\" name=\"new_pin\" placeholder=\"New PIN, 6-64 chars\" aria-label=\"New PIN\" autocomplete=\"new-password\">\
+         <button type=\"submit\" name=\"decision\" value=\"unlock\">Unlock 5 min</button><button type=\"submit\" name=\"decision\" value=\"set\">Save PIN</button><button type=\"submit\" name=\"decision\" value=\"remove\">Remove</button></div></form>\
+         <p class=\"muted\">Owner PIN is {pin_state}. When set, Approve, plan approval and privilege settings need it here on localhost: unlock once for 5 minutes. Reject, kill and Observe never need it. Dashboard is not exposed to phone or LAN; WebAuthn is design-only until an HTTPS relying party exists.</p>",
+        pin_state = if state.config.owner_pin_hash.is_empty() { "off" } else { "on" },
     );
     let hooks_text = serde_json::to_string_pretty(&state.config.hooks)
         .unwrap_or_else(|_| "{\"hooks\":[]}".to_string());
@@ -984,6 +993,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
                  <form method=\"post\" action=\"/dashboard/plan\">\
                  <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                  <input type=\"hidden\" name=\"id\" value=\"{}\">\
+                 {owner_pin_input}\
                  <div class=\"row\"><button type=\"submit\" name=\"decision\" value=\"approve\">Approve plan</button>\
                  <button type=\"submit\" name=\"decision\" value=\"reject\">Reject</button></div></form></section>",
                 plan.id, escape_html(&plan.card_text()), plan.id
@@ -1181,7 +1191,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          (.ssh, .gnupg, AppData, credential and key files, the agent \
          config) stay denied in every mode, Turbo included. The mode \
          changes only here or in config.json, never through the API.</p></details>\
-         <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}<h2 class=\"sub-h\">Shell sandbox</h2>{sandbox_html}<h2 class=\"sub-h\">Hooks</h2>{hooks_html}</section>\
+         <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}<h2 class=\"sub-h\">Shell sandbox</h2>{sandbox_html}<h2 class=\"sub-h\">Owner approval PIN</h2>{owner_pin_html}<h2 class=\"sub-h\">Hooks</h2>{hooks_html}</section>\
          <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
          <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
          Turbo included: .ssh, .gnupg, AppData, credential and key files, \

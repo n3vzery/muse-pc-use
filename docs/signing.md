@@ -13,7 +13,7 @@ their HSM, and every release signing request needs a named human
 approver. A self-signed certificate would not remove the
 SmartScreen warning, so it is not shipped as theater.
 
-## Eligibility, checked 2026-12-15
+## Eligibility, checked 2026-12-15, packet refreshed 2026-12-28 for v0.17.0
 
 | Requirement | muse-pc-use |
 | --- | --- |
@@ -26,7 +26,7 @@ SmartScreen warning, so it is not shipped as theater.
 | MFA for every team member | Owner to confirm on GitHub and SignPath before applying |
 | Named authors, reviewers, approvers | Owner holds all roles today, see policy below |
 | Code signing policy on project and download pages | README section, linked from releases after approval |
-| Verifiable reputation | Weak point: project is days old. Apply after the first public post and some real users, or expect a wait |
+| Verifiable reputation | Weak point: project is young; releases through v0.17.0, blind relay, scoped keys and timeline are shipped, reputation still the weak point |
 
 Honest risk: this is a remote-control agent by design. SignPath
 terms exclude malware, potentially unwanted programs and hacking
@@ -56,10 +56,10 @@ Apply at https://signpath.org/apply as the repository owner.
   explicit opt-in bypass. Sensitive paths (.ssh, AppData, browser
   credentials, key files) are denied in every mode, and a kill
   switch drops to Observe instantly.
-- Artifacts to sign: `muse-host-agent.exe` (x64), built by the
+- Artifacts to sign: `muse-host-agent.exe` and `muse-relay.exe` (x64), built by the
   release workflow in this repository from tagged source.
 - Build system: GitHub Actions, GitHub-hosted runners only.
-- Team: n3vzery is author, reviewer and approver. MFA enabled.
+- Team: n3vzery is author, reviewer and approver. MFA to confirm before applying.
 - Code signing policy: in README, section "Code signing policy".
 
 After approval, add the exact attribution to README and release

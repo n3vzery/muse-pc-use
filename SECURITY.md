@@ -254,3 +254,12 @@ not touched by an update.
 
 Open a GitHub issue for vulnerabilities that do not need a
 secret to describe. Never paste a pairing key into an issue.
+
+
+v0.17: sandbox level3 is a fail-closed gate, not isolation.
+Naming dedicated users does not enable cross-user spawn; shell
+calls refuse until broker, firewall and ACL proof pass on the
+owner PC. Owner PIN, when set, is a second local factor for
+Approve and plan approval; dashboard remains localhost-only and
+is not a phone or LAN surface. API v1 stability is documented
+in docs/API.md.
