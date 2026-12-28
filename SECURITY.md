@@ -250,6 +250,42 @@ account, inside the hard-denied agent directory, never sent
 anywhere. Rollback restores the previous exe; the config is
 not touched by an update.
 
+## Safety gate patterns (v0.18.0)
+
+Ported as ideas from freefall (MIT), clean reimplementation,
+see docs/FREEFALL-PORT.md. The planner stays the MCP client;
+there is no own LLM or voice loop.
+
+- Dry run: `dry_run: true` returns the planned action from
+  the central gate and executes nothing, in every mode,
+  paused or not. Scope is checked before planning, so a
+  narrow key cannot plan outside its scope. Deny, Observe
+  and pause blocks are reported inside the plan. The plan
+  summary is redacted like the log. Guide mode (dashboard
+  toggle, banner in the Mode panel) forces dry run for every
+  mutating call; `dry_run: false` does not override it, and
+  no API call can turn guide mode off.
+- Pause: dashboard Pause refuses GUI input and batch with
+  code `paused` while the user holds the mouse and keyboard,
+  including a batch already running (stops between actions)
+  and a call approved before the pause (rechecked before
+  run). Reads, files and shell still run. Resume and
+  guide-off are privilege writes under the owner PIN when
+  one is set; Pause, guide-on, kill and Observe never need it.
+- Double-Esc in the dashboard is the kill switch to Observe,
+  ignored while typing in a field. Kill clears pause,
+  revokes session approvals and plans, stops batch,
+  terminal, jobs and watchers.
+- Readiness: `readiness.json` and health `readiness` carry
+  problems with plain fixes and never secrets (no key hash,
+  relay token, allowlist paths or PC name). `--doctor --json`
+  is the same shape for scripts; doctor stays read-only.
+- Demo: `--demo` is a fake desktop. It captures nothing,
+  uses no network, reads no key or config, and exits ok.
+- SBOM: each release ships an SPDX 2.3 JSON SBOM generated
+  from Cargo.lock, hashed in SHA256SUMS.txt and attested.
+  Dependency licenses are NOASSERTION, not guessed.
+
 ## Reporting
 
 Open a GitHub issue for vulnerabilities that do not need a

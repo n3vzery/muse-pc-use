@@ -63,7 +63,7 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.17.0) and to that
+variable at the top of install.ps1, currently v0.18.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
@@ -245,7 +245,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.17.0 (stable API v1 docs, sandbox level3 fail-closed spike gate, owner approval PIN local-only, latency budget in health, scaling test harness, SignPath packet refresh; v0.16.1 blind relay sealed envelopes with client proxy, P2 hardening; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+Prototype v0.18.0 (freefall safety-gate port: dry-run planning and guide mode, readiness.json and --doctor --json, --demo fake desktop, double-Esc kill switch, Pause/Resume GUI, command grammar and benchmark method docs, SPDX SBOM in releases; v0.17.0 stable API v1 docs, sandbox level3 fail-closed spike gate, owner approval PIN local-only, latency budget in health; v0.16.1 blind relay sealed envelopes with client proxy, P2 hardening; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -302,6 +302,18 @@ Prototype v0.17.0 (stable API v1 docs, sandbox level3 fail-closed spike gate, ow
 - internal screen frame buffer: watch turns on by itself with GUI
   activity, keeps the latest frame fresh for fast screenshots and stops
   after 60 seconds idle. No live view or streaming endpoint, by design;
+- safety gates (v0.18.0): `dry_run: true` on any tool except
+  health returns the planned action and executes nothing, in
+  every mode; dashboard Guide mode forces dry run for mutating
+  calls with a banner; Pause/Resume GUI refuses GUI input and
+  batch while you use the PC yourself (health reports
+  `paused`, kill switch clears it); double-Esc in the dashboard
+  is the kill switch to Observe; `readiness.json` in the agent
+  folder lists problems with plain fixes, refreshed on start
+  and health, also via `--doctor` and `--doctor --json`;
+  `--demo` prints a fake desktop with no capture, network or
+  key. Planner grammar in docs/COMMAND-GRAMMAR.md, port notes
+  in docs/FREEFALL-PORT.md;
 - tray icon with a mode-colored dot (Observe slate, Approve teal, Auto
   blue, Turbo amber), tooltip with mode and elevation, menu to open the
   dashboard, kill switch to Observe, or quit;
@@ -555,4 +567,4 @@ If this project helped you, you can support its development:
 [MIT](LICENSE)
 
 
-v0.17 notes: API v1 promise in docs/API.md. Sandbox level3 is a gate, not provisioned: shell calls refuse rather than fall back, see docs/SANDBOX-LEVEL3.md. Owner PIN is a local dashboard factor only, dashboard is not exposed to phone or LAN, see docs/PHONE-APPROVE.md. Scaling harness: docs/SCALING.md.
+v0.18 notes: not another agent app, no own LLM or voice loop; freefall ideas ported clean, ported vs rejected in docs/FREEFALL-PORT.md. Dry run and guide mode execute nothing; Pause refuses GUI input and batch; double-Esc in the dashboard is the kill switch. Readiness problems with plain fixes live in readiness.json, health and --doctor --json, never with secrets. Planner grammar: docs/COMMAND-GRAMMAR.md. Benchmark method, no invented numbers: docs/BENCHMARKS.md. Releases include an SPDX SBOM hashed in SHA256SUMS.txt. v0.17 notes: API v1 promise in docs/API.md. Sandbox level3 is a gate, not provisioned, see docs/SANDBOX-LEVEL3.md. Owner PIN is a local dashboard factor only, see docs/PHONE-APPROVE.md.

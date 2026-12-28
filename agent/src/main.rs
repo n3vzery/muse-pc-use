@@ -23,6 +23,7 @@ mod perf;
 mod plan;
 mod relay_client;
 mod resources;
+mod safety;
 mod sandbox;
 mod sealed;
 mod server;
@@ -146,6 +147,15 @@ pub(crate) struct State {
     pub(crate) owner_pin_failures: u32,
     pub(crate) owner_pin_locked_until: Option<Instant>,
     pub(crate) owner_pin_unlocked_until: Option<Instant>,
+    /// User-input pause (dashboard Pause): GUI input and batch
+    /// actions refuse while set. Memory only, kill switch clears.
+    pub(crate) paused: bool,
+    /// Guide mode (dashboard toggle): every mutating call returns
+    /// a dry-run plan and executes nothing. Memory only.
+    pub(crate) guide_mode: bool,
+    /// Last readiness.json body written, so health polling does
+    /// not rewrite the file when nothing changed.
+    pub(crate) readiness_cache: String,
 }
 
 /// One run_command session in the dashboard Terminal.
@@ -552,8 +562,38 @@ fn main() {
         println!("{}", watchdog::version_line());
         return;
     }
+    if args.iter().any(|a| a == "--demo") {
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&safety::demo_value())
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!("{}", safety::demo_report());
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--doctor") {
-        println!("{}", watchdog::doctor_report(&config_dir(), None));
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&watchdog::doctor_value(&config_dir(), None))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!("{}", watchdog::doctor_report(&config_dir(), None));
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("muse-host-agent {VERSION}");
+        println!("  (no flag)     run the agent and dashboard on 127.0.0.1");
+        println!("  --demo        fake desktop, no capture, no network, no key (--json for JSON)");
+        println!("  --doctor      plain-text self check (--json for JSON, problems with fixes)");
+        println!("  --version     print version");
+        println!("  --mcp-stdio   MCP stdio bridge to the running agent");
+        println!("  --watchdog    supervisor mode, normally spawned by the agent");
         return;
     }
     if args.iter().any(|a| a == "--watchdog") {
@@ -643,6 +683,9 @@ fn main() {
         owner_pin_failures: 0,
         owner_pin_locked_until: None,
         owner_pin_unlocked_until: None,
+        paused: false,
+        guide_mode: false,
+        readiness_cache: String::new(),
     }));
 
     // Loopback only. Remote access arrives through the Cloudflare Quick
@@ -674,6 +717,10 @@ fn main() {
     // Port bound, this process is the agent: clear stop and
     // coordination flags, record the pid, ensure a watchdog.
     watchdog::agent_startup(&dir, port);
+    {
+        let mut state = state.lock().unwrap();
+        refresh_readiness(&mut state);
+    }
     update::mark_first_health_ok();
     if std::env::args().any(|a| a == "--open-dashboard") {
         #[cfg(windows)]
@@ -747,6 +794,7 @@ fn main() {
                 state.watchers.stop_all();
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
+                state.paused = false;
                 state.session_approvals.clear();
                 state.plans.revoke_all(server::now_unix());
                 for pending in state.pending.iter_mut() {
@@ -934,6 +982,9 @@ mod tests {
             owner_pin_failures: 0,
             owner_pin_locked_until: None,
             owner_pin_unlocked_until: None,
+            paused: false,
+            guide_mode: false,
+            readiness_cache: String::new(),
         }
     }
 

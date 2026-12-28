@@ -23,6 +23,8 @@ pub(crate) fn icon(name: &str) -> String {
         "image" => "<rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><circle cx=\"9\" cy=\"9\" r=\"2\"/><path d=\"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21\"/>",
         "flag" => "<path d=\"M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z\"/><path d=\"M4 22v-7\"/>",
         "circle" => "<circle cx=\"12\" cy=\"12\" r=\"10\"/>",
+        "pause" => "<rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/><rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>",
+        "play" => "<polygon points=\"6 3 20 12 6 21 6 3\"/>",
         _ => "",
     };
     format!(
@@ -711,6 +713,42 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
     } else {
         String::new()
     };
+    // Safety gate controls: Pause (user takes mouse and
+    // keyboard back, GUI input and batch refuse), guide mode
+    // (mutating calls return dry-run plans), and the banner
+    // that makes either state impossible to miss. Inside the
+    // mode panel so polling keeps it current.
+    let safety_banner = match (state.paused, state.guide_mode) {
+        (true, true) => format!(
+            "<p class=\"safety-banner\" id=\"safety-banner\">{} Paused and guide mode on: GUI input refuses, mutating calls only plan (dry run), nothing executes.</p>",
+            icon("pause")
+        ),
+        (true, false) => format!(
+            "<p class=\"safety-banner\" id=\"safety-banner\">{} Paused: GUI input and batch refuse until Resume. Reads, files and shell still run.</p>",
+            icon("pause")
+        ),
+        (false, true) => format!(
+            "<p class=\"safety-banner\" id=\"safety-banner\">{} Guide mode on (dry run): mutating calls return a planned action and execute nothing.</p>",
+            icon("eye")
+        ),
+        (false, false) => String::new(),
+    };
+    let safety_html = format!(
+        "{safety_banner}\
+         <div class=\"row\">\
+         <form method=\"post\" action=\"/dashboard/pause\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <input type=\"hidden\" name=\"enabled\" value=\"{pause_value}\">\
+         <button type=\"submit\">{pause_icon} {pause_label}</button></form>\
+         <form method=\"post\" action=\"/dashboard/guide\" class=\"persist-row\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{guide_checked} onchange=\"this.form.submit()\"> Guide mode: dry-run plans only, nothing executes</label></form></div>\
+         <p class=\"muted\">Pause refuses GUI input and batch while you use the PC yourself. Guide mode turns every mutating call into a dry-run plan. Press Esc twice in this dashboard for the kill switch to Observe.</p>",
+        pause_value = if state.paused { "0" } else { "1" },
+        pause_icon = icon(if state.paused { "play" } else { "pause" }),
+        pause_label = if state.paused { "Resume GUI" } else { "Pause GUI" },
+        guide_checked = if state.guide_mode { " checked" } else { "" },
+    );
     let turbo_buttons = format!(
         "<form method=\"post\" action=\"/dashboard/mode\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
@@ -1182,7 +1220,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <div class=\"grid\"><div class=\"stack\">\
          <section class=\"panel\" id=\"mode-panel\"><h2>{} Mode</h2>\
          <div class=\"segmented\">{mode_buttons}</div>\
-         <div class=\"row\">{turbo_buttons}</div>{turbo_note}{turbo_persistent_html}{elevated_html}\
+         <div class=\"row\">{turbo_buttons}</div>{safety_html}{turbo_note}{turbo_persistent_html}{elevated_html}\
          <details class=\"fine\"><summary>How modes work</summary><p>Observe is \
          read only. Approve asks before every mutating call. Auto runs \
          inside the allowlist, deletes and dangerous shell commands still \
@@ -1689,6 +1727,27 @@ function setTimelineThumbs(box) {
 }
 fetchTimeline();
 setInterval(function () { if (!document.hidden) { fetchTimeline(); } }, 10000);
+// Double-Esc kill switch: two Escape presses within 800 ms in
+// this dashboard drop to Observe, same as the Kill switch
+// button. Safe direction only, no PIN. Ignored while typing in
+// a field so Esc in a form never fires it by accident.
+var lastEscapeAt = 0;
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Escape') { return; }
+  var target = event.target;
+  var tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' ||
+      (target && target.isContentEditable)) { return; }
+  var now = Date.now();
+  if (now - lastEscapeAt <= 800) {
+    lastEscapeAt = 0;
+    postDashboard('/dashboard/kill', {}).then(function () {
+      refreshDashboard();
+    }).catch(function () {});
+  } else {
+    lastEscapeAt = now;
+  }
+});
 "#;
 
 pub(crate) const DASHBOARD_CSS: &str = r#"
@@ -1758,6 +1817,10 @@ button.danger:hover{border-color:var(--danger)}
 button.small{min-height:30px;padding:3px 10px;font-size:13px}
 .turbo-note{color:var(--turbo);font-weight:600;display:flex;gap:8px;align-items:center}
 .turbo-note .ic{width:16px;height:16px;flex:none}
+.safety-banner{background:var(--amber-bg);border:1px solid var(--amber-line);
+border-radius:var(--radius);padding:10px 12px;font-weight:650;
+display:flex;gap:8px;align-items:center}
+.safety-banner .ic{width:16px;height:16px;flex:none}
 .persist-row{display:block;margin-top:8px;border:1px solid var(--amber-line);border-radius:10px;padding:8px 10px}
 .persist-row .muted{margin:4px 0 0 26px}
 .fine{margin-top:6px}

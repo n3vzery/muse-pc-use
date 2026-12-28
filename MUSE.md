@@ -647,3 +647,19 @@ does not mean the current mode allows it.
 - Plan approval: plan_submit, one dashboard card, budget and
   expiry; plan_status and plan_revoke. Deny rules and
   destructive calls override an approved plan.
+
+## v0.18.0 notes: freefall safety gates
+
+- Not another agent app: no own LLM or voice loop. Freefall
+  ideas ported clean, docs/FREEFALL-PORT.md.
+- dry_run on every tool except health plans at the central
+  gate and executes nothing; guide mode (dashboard) forces it
+  for mutating calls. Pause refuses GUI input and batch
+  (code paused), double-Esc in the dashboard is the kill
+  switch, kill clears pause. Health: paused, guide_mode,
+  readiness problems with plain fixes; readiness.json in the
+  agent folder, --doctor --json for scripts, --demo is a fake
+  desktop with no capture, network or key.
+- Planner grammar: docs/COMMAND-GRAMMAR.md. Benchmark method
+  with no invented numbers: docs/BENCHMARKS.md. Releases ship
+  an SPDX SBOM from Cargo.lock in SHA256SUMS.txt.

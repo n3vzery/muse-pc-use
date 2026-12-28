@@ -149,7 +149,16 @@ jobs:
           [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Resolve-Path dist/muse-host-agent.exe), 'server/muse-host-agent.exe')
           $zip.Dispose()
           $mcpbHash = (Get-FileHash "dist/$mcpbName" -Algorithm SHA256).Hash.ToLower()
-          @("$hash  muse-host-agent.exe", "$relayHash  muse-relay.exe", "$mcpbHash  $mcpbName") | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          # SPDX SBOM from Cargo.lock, standard-library script,
+          # no new dependencies. Included in SHA256SUMS below.
+          $sbomName = "muse-pc-use-$version.spdx.json"
+          python scripts/make-sbom.py --version $version --lock agent/Cargo.lock --out "dist/$sbomName"
+          if ($LASTEXITCODE -ne 0) {
+            py -3 scripts/make-sbom.py --version $version --lock agent/Cargo.lock --out "dist/$sbomName"
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::SBOM generation failed'; exit 1 }
+          $sbomHash = (Get-FileHash "dist/$sbomName" -Algorithm SHA256).Hash.ToLower()
+          @("$hash  muse-host-agent.exe", "$relayHash  muse-relay.exe", "$mcpbHash  $mcpbName", "$sbomHash  $sbomName") | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
 
       # Build provenance attestation: anyone can verify the exe
@@ -162,6 +171,7 @@ jobs:
             dist/muse-host-agent.exe
             dist/muse-relay.exe
             dist/*.mcpb
+            dist/*.spdx.json
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -173,3 +183,4 @@ jobs:
             dist/muse-relay.exe
             dist/SHA256SUMS.txt
             dist/*.mcpb
+            dist/*.spdx.json

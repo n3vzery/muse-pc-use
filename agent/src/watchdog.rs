@@ -502,68 +502,173 @@ pub fn version_line() -> String {
     format!("muse-host-agent {}", crate::VERSION)
 }
 
-/// Plain-text self check for `--doctor`: every fact a user or a
-/// Muse needs to see why the agent is or is not reachable,
-/// without opening the dashboard. Read-only, binds nothing, the
+/// Structured self check for `--doctor --json`, also the facts
+/// behind the plain-text report. Read-only, binds nothing, the
 /// one network touch is the same localhost poll the watchdog
-/// uses. Never prints key material.
-pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
+/// uses. Never prints key material: config is parsed for mode
+/// and port only, and readiness problems carry plain fixes.
+pub fn doctor_value(dir: &Path, port_arg: Option<u16>) -> serde_json::Value {
     let port = port_arg.unwrap_or_else(|| config_port(dir));
     let now = now_unix();
     let status = read_status(dir);
     let healthy = poll_healthy(port);
+    let config_text = std::fs::read_to_string(dir.join("config.json")).ok();
+    let config_value: Option<serde_json::Value> = config_text
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok());
+    let mode = config_value
+        .as_ref()
+        .and_then(|v| v.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    // Last readiness the agent wrote (start and health refresh
+    // it): paused and guide mode are memory-only state, so the
+    // file is how doctor sees them without an API key.
+    let last_readiness: Option<serde_json::Value> =
+        std::fs::read_to_string(crate::safety::readiness_path(dir))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+    let paused = last_readiness
+        .as_ref()
+        .and_then(|v| v.get("paused"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let guide_mode = last_readiness
+        .as_ref()
+        .and_then(|v| v.get("guide_mode"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let facts = crate::safety::ReadinessFacts {
+        version: crate::VERSION.to_string(),
+        mode: mode.clone(),
+        port: Some(port),
+        paused,
+        guide_mode,
+        config_present: Some(config_text.is_some()),
+        config_parseable: config_text.as_ref().map(|_| config_value.is_some()),
+        dashboard_answering: Some(healthy),
+        watchdog_running: Some(status.running(now)),
+        stop_flag_active: Some(stop_flag_active(dir, now)),
+        ..Default::default()
+    };
+    let readiness = crate::safety::readiness_value(&facts, now);
+    #[allow(unused_mut)]
+    let mut value = serde_json::json!({
+        "ok": true,
+        "version": crate::VERSION,
+        "agent_dir": dir.display().to_string(),
+        "port": port,
+        "mode": mode,
+        "boot_id": current_boot_id(),
+        "dashboard_answering": healthy,
+        "watchdog": {
+            "running": status.running(now),
+            "pid": status.pid,
+            "version": if status.version.is_empty() { serde_json::Value::Null } else { serde_json::json!(status.version) },
+            "restart_count": status.restart_count,
+            "last_restart": status.last_restart,
+        },
+        "stop_flag_active": stop_flag_active(dir, now),
+        "update_pause": flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS),
+        "config_present": config_text.is_some(),
+        "config_parseable": config_value.is_some(),
+        "readiness_file_present": last_readiness.is_some(),
+        "paused": paused,
+        "guide_mode": guide_mode,
+        "ready": readiness["ready"],
+        "problems": readiness["problems"],
+        "log": log_path(dir).display().to_string(),
+    });
+    #[cfg(windows)]
+    {
+        let autostart = crate::win::autostart_status();
+        value["autostart"] = serde_json::json!(autostart.state);
+        value["autostart_command"] = serde_json::json!(autostart.run_command);
+        value["elevated"] = serde_json::json!(crate::win::is_elevated());
+    }
+    value
+}
+
+/// Plain-text self check for `--doctor`: every fact a user or a
+/// Muse needs to see why the agent is or is not reachable,
+/// without opening the dashboard, plus each readiness problem
+/// with its plain fix. Read-only, never prints key material.
+pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
+    let value = doctor_value(dir, port_arg);
+    let text = |key: &str| {
+        value
+            .get(key)
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    let watchdog = &value["watchdog"];
     let mut lines = vec![
         version_line(),
-        format!("agent_dir: {}", dir.display()),
-        format!("port: {port}"),
-        format!("boot_id: {}", current_boot_id()),
+        format!("agent_dir: {}", text("agent_dir")),
+        format!("port: {}", text("port")),
+        format!("mode: {}", value["mode"].as_str().unwrap_or("unknown")),
+        format!("boot_id: {}", text("boot_id")),
         format!(
             "dashboard: {}",
-            if healthy {
+            if value["dashboard_answering"].as_bool() == Some(true) {
                 "answering on 127.0.0.1"
             } else {
                 "not answering"
             }
         ),
         format!(
-            "watchdog: {} (pid {}, version {}, restarts {}, last_restart {:?})",
-            if status.running(now) {
+            "watchdog: {} (pid {}, version {}, restarts {}, last_restart {})",
+            if watchdog["running"].as_bool() == Some(true) {
                 "running"
             } else {
                 "not running"
             },
-            status.pid,
-            if status.version.is_empty() {
-                "unknown"
-            } else {
-                &status.version
-            },
-            status.restart_count,
-            status.last_restart
+            watchdog["pid"],
+            watchdog["version"].as_str().unwrap_or("unknown"),
+            watchdog["restart_count"],
+            watchdog["last_restart"]
         ),
         format!(
             "stop_flag: {}",
-            if stop_flag_active(dir, now) {
+            if value["stop_flag_active"].as_bool() == Some(true) {
                 "active, intentional stop this boot; start the agent by hand to re-arm"
             } else {
                 "none"
             }
         ),
-        format!(
-            "update_pause: {}",
-            flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
-        ),
-        format!("config_present: {}", dir.join("config.json").exists()),
-        format!("log: {}", log_path(dir).display()),
+        format!("update_pause: {}", text("update_pause")),
+        format!("config_present: {}", text("config_present")),
+        format!("config_parseable: {}", text("config_parseable")),
+        format!("paused: {}", text("paused")),
+        format!("guide_mode: {}", text("guide_mode")),
+        format!("readiness_file_present: {}", text("readiness_file_present")),
+        format!("ready: {}", text("ready")),
+        format!("log: {}", text("log")),
     ];
     #[cfg(windows)]
     {
-        let autostart = crate::win::autostart_status();
-        lines.push(format!("autostart: {}", autostart.state));
-        if let Some(command) = &autostart.run_command {
+        lines.push(format!("autostart: {}", text("autostart")));
+        if let Some(command) = value["autostart_command"].as_str() {
             lines.push(format!("autostart_command: {command}"));
         }
-        lines.push(format!("elevated: {}", crate::win::is_elevated()));
+        lines.push(format!("elevated: {}", text("elevated")));
+    }
+    if let Some(problems) = value["problems"].as_array() {
+        if problems.is_empty() {
+            lines.push("problems: none".to_string());
+        }
+        for problem in problems {
+            lines.push(format!(
+                "problem[{}] {}: {} Fix: {}",
+                problem["severity"].as_str().unwrap_or("warning"),
+                problem["id"].as_str().unwrap_or("?"),
+                problem["message"].as_str().unwrap_or(""),
+                problem["fix"].as_str().unwrap_or("")
+            ));
+        }
     }
     lines.join("\n")
 }

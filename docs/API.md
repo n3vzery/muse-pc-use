@@ -25,3 +25,12 @@ Deprecation: a v1 field or tool marked deprecated stays for at
 least two minor releases with the replacement named here.
 Deprecated in v0.17.0: `baseline_hash` on wait_for_visual_change,
 replacement `if_hash`; the alias stays through at least v0.19.
+
+Additive in v0.18.0, still API v1: optional `dry_run` boolean
+on every tool except health (planned action returned, nothing
+executed; non-boolean is `bad_request`), health fields
+`paused`, `guide_mode`, `dry_run` and `readiness`
+(`ready`, `problems[]` with plain fixes, `file`), and error
+code `paused` (409) for GUI input and batch while the user
+paused GUI input in the dashboard. Planner grammar and safety
+gate patterns: docs/COMMAND-GRAMMAR.md.

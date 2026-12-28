@@ -555,3 +555,23 @@ Exit criterion: the API is documented and versioned.
 - [x] Latency budget and observed p50/p95 in health
 - [x] Multi-monitor scaling geometry tests and manual harness
 - [x] SignPath packet refreshed, still owner-submitted
+
+## v0.18.0 Freefall port: safety gates, readiness, demo, SBOM
+
+Ideas from walidboulanouar/freefall (MIT), clean
+reimplementation, docs/FREEFALL-PORT.md. Positioning held:
+not another agent app, no own LLM or voice loop.
+
+- [x] dry_run planning at the central gate, guide mode
+      dashboard toggle with banner
+- [x] readiness.json on start and health, problems with
+      plain fixes, --doctor and --doctor --json
+- [x] --demo fake desktop, no capture, network or key
+- [x] double-Esc kill switch, Pause/Resume GUI with paused
+      health flag, kill clears pause
+- [x] screenshot if_hash change gate documented and tested
+- [x] docs/COMMAND-GRAMMAR.md, docs/BENCHMARKS.md (method,
+      no fake numbers), safety gate patterns
+- [x] SPDX SBOM from Cargo.lock in release assets and
+      SHA256SUMS, attested
+- [ ] own LLM or voice loop: rejected by positioning

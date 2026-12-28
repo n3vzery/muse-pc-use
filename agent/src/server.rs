@@ -1051,6 +1051,7 @@ pub(crate) fn schedule_exit_if_updated(tool: &str) {
 
 /// One tool failure, shared by REST and MCP so both report the
 /// same status, code and message for the same refusal.
+#[derive(Debug)]
 pub(crate) struct ToolFailure {
     status: u16,
     code: &'static str,
@@ -1077,6 +1078,53 @@ fn boot_id_value() -> String {
         "unknown".to_string()
     }
 }
+/// Rebuild readiness.json from live state and return the value.
+/// Called on agent start and on every health call; the file is
+/// rewritten only when the content (minus the timestamp)
+/// changed, so health polling stays cheap. Problems carry plain
+/// fixes and never secrets (see safety::readiness_value).
+pub(crate) fn refresh_readiness(state: &mut State) -> serde_json::Value {
+    let mode = state.effective_mode();
+    let watchdog_status = watchdog::read_status(&state.agent_dir);
+    let facts = safety::ReadinessFacts {
+        version: VERSION.to_string(),
+        mode: Some(mode),
+        port: Some(state.port),
+        paused: state.paused,
+        guide_mode: state.guide_mode,
+        config_present: Some(state.config_path.exists()),
+        config_parseable: Some(true),
+        dashboard_answering: Some(true),
+        watchdog_running: Some(watchdog_status.running(now_unix())),
+        stop_flag_active: Some(false),
+        allowlist_empty: Some(state.config.allowlist.is_empty()),
+        tailscale_detected: if state.tailscale_state == "checking" {
+            None
+        } else {
+            Some(state.tailscale_dns.is_some())
+        },
+        tailscale_serve: state.tailscale_serve,
+        tunnel_enabled_no_url: Some(state.config.tunnel_enabled && state.tunnel_url.is_none()),
+        jobs_degraded: Some(state.jobs.degraded_reason().is_some()),
+        sandbox_level3_selected: Some(
+            crate::sandbox::parse_level_config(Some(&state.config.sandbox_level))
+                == Ok(crate::sandbox::SandboxLevel::Level3),
+        ),
+        update_available: state.update_available.clone(),
+    };
+    let value = safety::readiness_value(&facts, now_unix());
+    let mut signature = value.clone();
+    if let Some(obj) = signature.as_object_mut() {
+        obj.remove("updated_unix");
+    }
+    let signature = signature.to_string();
+    if signature != state.readiness_cache {
+        let _ = safety::write_readiness(&state.agent_dir, &value);
+        state.readiness_cache = signature;
+    }
+    value
+}
+
 pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::Value {
     #[cfg(windows)]
     let pc = win::computer_name();
@@ -1087,6 +1135,7 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let readiness = refresh_readiness(state);
     serde_json::json!({
         "ok": true,
         "api_version": perf::API_VERSION,
@@ -1094,6 +1143,14 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         "version": VERSION,
         "pc_name": pc,
         "mode": state.effective_mode(),
+        "paused": state.paused,
+        "guide_mode": state.guide_mode,
+        "dry_run": {"per_call_param": "dry_run", "guide_mode_forces_dry_run": state.guide_mode},
+        "readiness": {
+            "ready": readiness["ready"],
+            "problems": readiness["problems"],
+            "file": "readiness.json",
+        },
         "turbo_persistent": state.config.turbo_persistent,
         "elevated": is_elevated(),
         "elevated_opt_in": state.config.elevated_opt_in,
@@ -1326,6 +1383,18 @@ fn execute_tool_inner(
         ));
     }
     let summary = params_summary(tool, body);
+    let dry_requested = match safety::dry_run_requested(body) {
+        Ok(v) => v,
+        Err(message) => return Err(fail(400, "bad_request", message)),
+    };
+    if tool == "batch" && !dry_requested && safety::batch_inner_dry_run(body) {
+        return Err(fail(
+            400,
+            "bad_request",
+            "dry_run inside a batch action is not supported; set dry_run on the batch itself"
+                .to_string(),
+        ));
+    }
     let (mode, gate) = {
         let mut state = state_mutex.lock().unwrap();
         let mode_before = state.config.mode.clone();
@@ -1354,6 +1423,47 @@ fn execute_tool_inner(
         // Plan budget is consumed late, just before run_tool,
         // after hooks and the mode/deny recheck.
         let undo_target_denied = undo_target_denied(&state, tool, body);
+        // Central safety gate, before deny/observe/approval:
+        // a dry run (per-call dry_run, or guide mode forcing one
+        // for mutating tools) returns the planned action and
+        // executes nothing, in every mode, paused or not. Scope
+        // was already checked above, so planning cannot widen a
+        // key. Deny and observe blocks are reported inside the
+        // plan instead of hiding the plan behind an error.
+        let effective_dry = tool != "health" && (dry_requested || (state.guide_mode && !is_read));
+        if effective_dry {
+            let value = safety::planned_action(
+                tool,
+                body,
+                &summary,
+                &mode,
+                state.guide_mode,
+                state.paused,
+                gate == ApprovalGate::HardDeny || undo_target_denied,
+                mode != "observe" && gate == ApprovalGate::NeedsCard,
+            );
+            state.log(tool, &summary, "dry-run planned, not executed");
+            tl(
+                &state,
+                "tool",
+                Some(tool),
+                &summary,
+                "dry-run planned, not executed",
+            );
+            return Ok(value);
+        }
+        // User-input pause: GUI input and batch refuse while the
+        // user holds the mouse and keyboard. Reads, file and
+        // shell tools still run; health above all reports it.
+        if state.paused && safety::pausable(tool, body) {
+            state.log(tool, &summary, "paused by user");
+            tl(&state, "tool", Some(tool), &summary, "paused by user");
+            return Err(fail(
+                409,
+                "paused",
+                "GUI input is paused by the user in the dashboard; wait for Resume or plan with dry_run".to_string(),
+            ));
+        }
         if gate == ApprovalGate::HardDeny || undo_target_denied {
             state.log(tool, &summary, "denied by approval rule");
             tl(
@@ -1812,6 +1922,15 @@ fn execute_tool_inner(
             state.log(tool, &summary, "key revoked before run");
             drop(state);
             return Err(fail(403, "scope_denied", "key revoked".to_string()));
+        }
+        if state.paused && safety::pausable(tool, body) {
+            state.log(tool, &summary, "paused by user before run");
+            drop(state);
+            return Err(fail(
+                409,
+                "paused",
+                "GUI input is paused by the user in the dashboard".to_string(),
+            ));
         }
         if mode_recheck == "observe" && !is_read {
             state.log(tool, &summary, "denied observe mode before run");
@@ -2477,7 +2596,12 @@ pub(crate) fn handle_with_origin(
                 | "/dashboard/update"
                 | "/dashboard/timeline-undo"
         ) || (path == "/dashboard/mode"
-            && form_value(&body_text, "mode").as_deref() != Some("observe"));
+            && form_value(&body_text, "mode").as_deref() != Some("observe"))
+            // Resume and guide-off re-enable execution, so they
+            // are privilege writes; Pause and guide-on are safe
+            // direction and never need the PIN.
+            || ((path == "/dashboard/pause" || path == "/dashboard/guide")
+                && form_value(&body_text, "enabled").as_deref() != Some("1"));
         let pin_unlocked = state
             .owner_pin_unlocked_until
             .map(|until| Instant::now() < until)
@@ -2530,6 +2654,7 @@ pub(crate) fn handle_with_origin(
                 state.watchers.stop_all();
                 state.config.mode = "observe".to_string();
                 state.config.turbo_until = None;
+                state.paused = false;
                 state.session_approvals.clear();
                 state.plans.revoke_all(now_unix());
                 for pending in state.pending.iter_mut() {
@@ -2542,6 +2667,56 @@ pub(crate) fn handle_with_origin(
                 let _ = save_config(&path, &config);
                 state.log("dashboard", "kill switch to observe", "ok");
                 tl(&state, "mode", None, "kill switch to observe", "ok");
+            }
+            "/dashboard/pause" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                state.paused = enabled;
+                if enabled {
+                    // Stop a running batch between actions too.
+                    bump_batch_epoch();
+                }
+                state.log(
+                    "dashboard",
+                    if enabled {
+                        "gui input paused"
+                    } else {
+                        "gui input resumed"
+                    },
+                    "ok",
+                );
+                tl(
+                    &state,
+                    "mode",
+                    None,
+                    if enabled { "paused" } else { "resumed" },
+                    "ok",
+                );
+                refresh_readiness(&mut state);
+            }
+            "/dashboard/guide" => {
+                let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                state.guide_mode = enabled;
+                state.log(
+                    "dashboard",
+                    if enabled {
+                        "guide mode on, mutating calls are dry-run plans"
+                    } else {
+                        "guide mode off"
+                    },
+                    "ok",
+                );
+                tl(
+                    &state,
+                    "mode",
+                    None,
+                    if enabled {
+                        "guide mode on"
+                    } else {
+                        "guide mode off"
+                    },
+                    "ok",
+                );
+                refresh_readiness(&mut state);
             }
             "/dashboard/turbo-persistent" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
@@ -3695,6 +3870,9 @@ mod tests {
             owner_pin_failures: 0,
             owner_pin_locked_until: None,
             owner_pin_unlocked_until: None,
+            paused: false,
+            guide_mode: false,
+            readiness_cache: String::new(),
         }))
     }
 
@@ -4578,5 +4756,200 @@ mod tests {
             redacted_command(&summary[summary.find("git").unwrap()..]),
             summary[summary.find("git").unwrap()..]
         );
+    }
+
+    #[test]
+    fn dry_run_plans_without_executing_in_every_mode() {
+        let master = keys::AuthIdentity::master("x".into());
+        for mode in ["observe", "approve", "auto", "turbo"] {
+            let state = test_state(mode, Vec::new());
+            // Shell, file and GUI mutating tools all plan only.
+            for (tool, body) in [
+                (
+                    "run_command",
+                    serde_json::json!({"command": "echo hi", "dry_run": true}),
+                ),
+                (
+                    "write_file",
+                    serde_json::json!({"path": "C:\\x.txt", "text": "hi", "dry_run": true}),
+                ),
+                (
+                    "click",
+                    serde_json::json!({"x": 1, "y": 2, "dry_run": true}),
+                ),
+                (
+                    "batch",
+                    serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}], "dry_run": true}),
+                ),
+            ] {
+                let value = execute_tool(&state, &master, tool, &body)
+                    .unwrap_or_else(|e| panic!("{mode} {tool}: {}", e.message));
+                assert_eq!(value["dry_run"], true, "{mode} {tool}");
+                assert_eq!(value["executed"], false, "{mode} {tool}");
+                assert_eq!(value["planned"]["tool"], tool);
+            }
+            let log = state.lock().unwrap().recent_log.join("\n");
+            assert!(log.contains("dry-run planned, not executed"), "{log}");
+            assert!(
+                state.lock().unwrap().pending.is_empty(),
+                "no approval card for a plan"
+            );
+        }
+        // A deny rule is reported inside the plan, not hidden.
+        let state = test_state("turbo", vec![rule("deny", "run_command", "*")]);
+        let value = execute_tool(
+            &state,
+            &master,
+            "run_command",
+            &serde_json::json!({"command": "echo hi", "dry_run": true}),
+        )
+        .unwrap();
+        assert_eq!(value["planned"]["blocked_by_rule"], true);
+        // Non-boolean dry_run and inner-batch dry_run are bad requests.
+        let state = test_state("turbo", Vec::new());
+        let err = execute_tool(
+            &state,
+            &master,
+            "click",
+            &serde_json::json!({"x": 1, "y": 2, "dry_run": "yes"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bad_request");
+        let err = execute_tool(
+            &state,
+            &master,
+            "batch",
+            &serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2, "dry_run": true}]}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bad_request");
+    }
+
+    #[test]
+    fn guide_mode_forces_dry_run_and_pause_refuses_gui() {
+        let master = keys::AuthIdentity::master("x".into());
+        let state = test_state("turbo", Vec::new());
+        state.lock().unwrap().guide_mode = true;
+        // Even an explicit dry_run false cannot execute in guide mode.
+        let value = execute_tool(
+            &state,
+            &master,
+            "run_command",
+            &serde_json::json!({"command": "echo hi", "dry_run": false}),
+        )
+        .unwrap();
+        assert_eq!(value["executed"], false);
+        assert_eq!(value["guide_mode"], true);
+        // Pause refuses GUI and batch, dry-run planning still works.
+        state.lock().unwrap().guide_mode = false;
+        state.lock().unwrap().paused = true;
+        for (tool, body) in [
+            ("click", serde_json::json!({"x": 1, "y": 2})),
+            (
+                "batch",
+                serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}]}),
+            ),
+            ("type_text", serde_json::json!({"text": "hi"})),
+        ] {
+            let err = execute_tool(&state, &master, tool, &body).unwrap_err();
+            assert_eq!((err.status, err.code), (409, "paused"), "{tool}");
+        }
+        let value = execute_tool(
+            &state,
+            &master,
+            "click",
+            &serde_json::json!({"x": 1, "y": 2, "dry_run": true}),
+        )
+        .unwrap();
+        assert_eq!(value["planned"]["blocked_by_pause"], true);
+        // Health reports both flags and writes readiness.json.
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pc-use-health-readiness-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.agent_dir = dir.clone();
+            state.config_path = dir.join("config.json");
+            std::fs::write(&state.config_path, "{}").unwrap();
+            state.guide_mode = true;
+        }
+        let health = execute_tool(&state, &master, "health", &serde_json::json!({})).unwrap();
+        assert_eq!(health["paused"], true);
+        assert_eq!(health["guide_mode"], true);
+        assert!(health["readiness"]["problems"].is_array());
+        let readiness: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("readiness.json")).unwrap())
+                .unwrap();
+        assert_eq!(readiness["paused"], true);
+        assert_eq!(readiness["guide_mode"], true);
+        let ids: Vec<&str> = readiness["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"paused") && ids.contains(&"guide_mode"),
+            "{ids:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_pause_guide_and_kill_clears_pause() {
+        let state = test_state("approve", Vec::new());
+        // Kill saves config: point every path at a temp dir so
+        // the test never dirties the repo working tree.
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pc-use-dashboard-safety-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.agent_dir = dir.clone();
+            state.config_path = dir.join("config.json");
+            state.log_path = dir.join("actions.log");
+        }
+        let local = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+        let post = |path: &str, body: &str| {
+            handle_with_origin(
+                &state,
+                &request("POST", path, local.clone(), body),
+                TransportOrigin::LocalDashboard,
+            )
+        };
+        assert_eq!(
+            post("/dashboard/pause", "csrf=test-csrf&enabled=1").status,
+            303
+        );
+        assert!(state.lock().unwrap().paused);
+        assert_eq!(
+            post("/dashboard/guide", "csrf=test-csrf&enabled=1").status,
+            303
+        );
+        assert!(state.lock().unwrap().guide_mode);
+        // Banner and controls render, double-Esc handler present.
+        let html = dashboard_html(&mut state.lock().unwrap());
+        assert!(html.contains("safety-banner"), "banner missing");
+        assert!(html.contains("Resume GUI"));
+        assert!(html.contains("Guide mode"));
+        assert!(DASHBOARD_JS.contains("Double-Esc kill switch"));
+        assert!(DASHBOARD_JS.contains("'/dashboard/kill'"));
+        // Kill switch clears pause and lands in Observe.
+        assert_eq!(post("/dashboard/kill", "csrf=test-csrf").status, 303);
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.paused);
+            assert_eq!(state.config.mode, "observe");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
