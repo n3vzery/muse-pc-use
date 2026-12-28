@@ -669,7 +669,8 @@ does not mean the current mode allows it.
   and stop-flag checking clears a stale flag and logs it, so
   not strictly read-only. No key material either way.
 - dry_run null and inner-batch non-boolean or null are
-  bad_request, fail closed. SBOM: unique SPDXID per source,
+  bad_request, fail closed. SBOM: unique SPDXID per package
+  occurrence in the lock file,
   downloadLocation from the lock source, --version validated
   against the lock root version, tests in
   scripts/test_make_sbom.py run by the Build workflow.

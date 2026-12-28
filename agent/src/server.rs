@@ -1078,14 +1078,6 @@ fn boot_id_value() -> String {
         "unknown".to_string()
     }
 }
-/// Rebuild readiness.json from live state and return the value.
-/// Called on agent start, on every health call, and on every
-/// dashboard or tray change that alters mode, Pause, guide mode
-/// or persistent Turbo (v0.18.1), so the file never lags the
-/// dashboard until the next health poll. The file is
-/// rewritten only when the content (minus the timestamp)
-/// changed, so health polling stays cheap. Problems carry plain
-/// fixes and never secrets (see safety::readiness_value).
 /// The kill switch, shared by the dashboard button, double-Esc
 /// and the tray menu: Observe at once, batch epoch bumped,
 /// terminal, jobs and watchers stopped, session approvals and
@@ -1117,6 +1109,14 @@ pub(crate) fn apply_kill_switch(state: &mut State, source: &str) {
     refresh_readiness(state);
 }
 
+/// Rebuild readiness.json from live state and return the value.
+/// Called on agent start, on every health call, and on every
+/// dashboard or tray change that alters mode, Pause, guide mode
+/// or persistent Turbo (v0.18.1), so the file never lags the
+/// dashboard until the next health poll. The file is
+/// rewritten only when the content (minus the timestamp)
+/// changed, so health polling stays cheap. Problems carry plain
+/// fixes and never secrets (see safety::readiness_value).
 pub(crate) fn refresh_readiness(state: &mut State) -> serde_json::Value {
     let mode = state.effective_mode();
     let watchdog_status = watchdog::read_status(&state.agent_dir);

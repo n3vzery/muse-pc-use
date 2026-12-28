@@ -588,5 +588,6 @@ not another agent app, no own LLM or voice loop.
       stop-flag cleanup, not paste-safe without redaction
 - [x] dry_run null and inner-batch non-booleans fail closed
       as bad_request
-- [x] SBOM unique SPDXID per source, downloadLocation from
+- [x] SBOM unique SPDXID per package occurrence in the
+      lock file, downloadLocation from
       source, --version checked against the lock root

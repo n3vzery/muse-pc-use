@@ -26,8 +26,12 @@ hard deny for secrets, and now the safety gates below.
   mode, kill and persistent-Turbo changes (v0.18.1):
   `ready`, `mode`, `paused`, `guide_mode` and `problems[]`,
   each with a plain fix. Never secrets. `--doctor` prints
-  the same problems with fixes and `--doctor --json` embeds
-  them, but doctor output is wider (local paths, boot id,
+  problems with fixes too, but only the subset it can see
+  without the running agent (config, dashboard, watchdog,
+  stop flag, persisted Pause and guide mode): allowlist,
+  Tailscale, tunnel, jobs, sandbox and update problems live
+  only in readiness.json and health. Doctor output is wider
+  in other fields (local paths, boot id,
   watchdog pid, Windows autostart command), so it is not
   paste-safe publicly without redaction, and checking the
   stop flag clears a stale one. Health carries the readiness

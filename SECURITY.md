@@ -289,8 +289,12 @@ there is no own LLM or voice loop.
   problems with plain fixes and never secrets (no key hash,
   relay token, allowlist paths or PC name), refreshed on
   start, health, mode, kill and persistent-Turbo changes.
-  `--doctor --json` embeds those problems for scripts but is
-  wider: local paths (agent_dir, log), boot id, watchdog pid
+  `--doctor --json` carries a subset of those problems for
+  scripts, only the ones visible without the running agent
+  (config, dashboard, watchdog, stop flag, persisted Pause
+  and guide mode; not allowlist, Tailscale, tunnel, jobs,
+  sandbox or update state), and is wider in other fields:
+  local paths (agent_dir, log), boot id, watchdog pid
   and, on Windows, the autostart command, which usually
   contains the Windows username. No key material, still not
   paste-safe for a public issue without redacting those
@@ -302,8 +306,9 @@ there is no own LLM or voice loop.
 - SBOM: each release ships an SPDX 2.3 JSON SBOM generated
   from Cargo.lock, hashed in SHA256SUMS.txt and attested.
   Dependency licenses are NOASSERTION, not guessed. Each
-  package source gets its own SPDXID, downloadLocation comes
-  from the lock source (git keeps its repository URL,
+  package occurrence in the lock file gets its own SPDXID,
+  downloadLocation comes from that occurrence's lock source
+  (git keeps its repository URL,
   unknown is NOASSERTION), and generation fails when the
   requested version does not match the lock root version.
 

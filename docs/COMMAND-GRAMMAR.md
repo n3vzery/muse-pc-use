@@ -33,10 +33,18 @@ on. API stability promise: docs/API.md.
    `would_require_approval`, `blocked_by_rule`,
    `blocked_by_observe`, `blocked_by_pause`). Nothing runs,
    no approval card appears, in every mode.
-4. Run it: resend without `dry_run`. In Approve mode this
-   waits for the user's dashboard click; in Auto, destructive
-   and GUI-input calls still ask; Turbo never asks. Deny
-   rules block in every mode, Turbo included.
+4. Run it: resend without `dry_run`. In Approve mode a
+   mutating call waits for the user's dashboard click, unless
+   an allow rule, a session approval or an approved plan
+   covers it; destructive calls and `self_update` always get
+   a card in Approve and Auto, no allow, session or plan
+   skips those. In Auto, destructive calls and GUI input
+   that can enter text or activate something (click, type,
+   key, element click and type, clipboard set, term_start, a
+   batch containing those) still ask, with the same allow,
+   session and plan coverage for the non-destructive ones;
+   `move_mouse` and `scroll` do not ask in Auto. Turbo never
+   asks. Deny rules block in every mode, Turbo included.
 5. Verify: `screenshot` with `if_hash`, or
    `wait_for_visual_change` with `if_hash` as the baseline
    (default timeout 10000 ms, cap 60000). For files, read

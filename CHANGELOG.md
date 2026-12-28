@@ -24,7 +24,8 @@ Verifier P2 fixes on the v0.18.0 safety gates. No new tools.
   fields, and checking the stop flag clears a stale one and
   logs the cleanup, so doctor is not strictly read-only.
   Still no key material in either output.
-- SBOM generation: unique SPDXID per package source (same
+- SBOM generation: unique SPDXID per package occurrence in
+  the lock file (same
   name and version from different sources no longer collide),
   `downloadLocation` comes from the Cargo.lock source (git
   sources keep their repository URL, unknown sources are
