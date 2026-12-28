@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>muse-pc-use - your agent, your Windows PC</title>
+<meta name="description" content="Not another agent app: an MCP harness that lets the agent you already use drive your Windows PC, with permission modes and a hard deny for secrets.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./components/copy/buttons.css">
+<script src="./components/copy/buttons.js" defer></script>
+<style>
+:root{--bg:#0d0f0e;--panel:#141716;--line:#232826;--ink:#e8ecea;--mut:#9aa5a0;--acc:#2dd4bf;--amber:#f5b544;--rad:14px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,'Segoe UI',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--acc)} .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+header{display:flex;justify-content:space-between;align-items:center;padding:20px 0}
+.logo{font-weight:700;letter-spacing:-.02em}.logo span{color:var(--acc)}
+.pill{border:1px solid var(--line);border-radius:999px;padding:4px 12px;color:var(--mut);font-size:13px}
+.hero{padding:56px 0 40px}h1{font-size:clamp(34px,6vw,58px);line-height:1.08;letter-spacing:-.03em;margin:0 0 16px}
+h1 em{font-style:normal;color:var(--acc)} .sub{color:var(--mut);font-size:19px;max-width:640px;margin:0 0 32px}
+.install{display:flex;gap:12px;flex-wrap:wrap;align-items:stretch}
+code.cmd{flex:1 1 420px;background:var(--panel);border:1px solid var(--line);border-radius:var(--rad);padding:14px 16px;font:14px/1.5 ui-monospace,Consolas,monospace;overflow-x:auto;white-space:nowrap;display:flex;align-items:center}
+.sl-copy{--copy-ink:#134e4a;--copy-hover:#115e59;--copy-feedback:#0f766e;--copy-focus:var(--acc);flex:0 0 auto}
+.copy-feedback{color:var(--mut);font-size:13px;min-height:20px;margin:8px 0 0}
+.shot{margin:40px 0;border:1px solid var(--line);border-radius:var(--rad);overflow:hidden}
+.shot img{display:block;width:100%;height:auto}
+section{padding:36px 0;border-top:1px solid var(--line)}h2{font-size:28px;letter-spacing:-.02em;margin:0 0 8px}
+.lead{color:var(--mut);max-width:680px;margin:0 0 24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--rad);padding:20px}
+.card h3{margin:0 0 6px;font-size:17px}.card p{margin:0;color:var(--mut);font-size:15px}
+.card .tag{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--acc)}
+.card.turbo .tag{color:var(--amber)}
+ul.plain{margin:0;padding-left:20px;color:var(--mut)}ul.plain b{color:var(--ink)}
+footer{padding:32px 0 48px;border-top:1px solid var(--line);color:var(--mut);font-size:14px;display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between}
+:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><div class="logo">muse<span>-pc-use</span></div><div class="pill">v0.18.1 · Windows · MIT</div></header>
+
+<div class="hero">
+<h1>Your agent.<br>Your <em>Windows PC</em>.</h1>
+<p class="sub">Not another agent app: an MCP harness that lets the agent you already use drive your Windows PC, with permission modes and a hard deny for secrets.</p>
+<div class="install">
+<code class="cmd" id="install-cmd">irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex</code>
+<button class="sl-copy" id="copy-button" type="button" aria-label="Copy install command" data-state="idle" disabled>
+          <span class="sl-copy__surface" aria-hidden="true">
+            <span class="sl-copy__wash"></span>
+            <span class="sl-copy__icon">
+              <svg class="sl-copy__sheets" viewBox="0 0 24 24" fill="none" focusable="false"><rect class="sl-copy__back" x="3.5" y="3.5" width="12" height="14" rx="3"/><rect class="sl-copy__front" x="8.5" y="7.5" width="12" height="14" rx="3"/></svg>
+              <svg class="sl-copy__check" viewBox="0 0 24 24" fill="none" focusable="false"><path d="M4 12.5 9.2 17.5 20 6.5" pathLength="1"/></svg>
+            </span>
+            <span class="sl-copy__label">Copy</span>
+          </span>
+        </button>
+</div>
+<p class="copy-feedback" role="status" aria-live="polite" aria-atomic="true"></p>
+<div class="shot"><img src="./dashboard.png" alt="muse-pc-use dashboard: setup wizard, mode switch and connection checklist" loading="lazy"></div>
+</div>
+
+<section>
+<h2>Four modes, you pick the leash</h2>
+<p class="lead">The mode lives in the local dashboard, never in the API. Kill switch drops everything to Observe and stops terminal sessions and jobs.</p>
+<div class="grid">
+<div class="card"><div class="tag">Observe</div><h3>Read only</h3><p>Screen, windows, files and search inside the allowlist. No input, no writes, no shell.</p></div>
+<div class="card"><div class="tag">Approve</div><h3>Ask first</h3><p>Every mutating call waits on a dashboard card with the exact command or diff. Default after install.</p></div>
+<div class="card"><div class="tag">Auto</div><h3>Inside the fence</h3><p>Mutations inside the allowlist run free, destructive and GUI input still ask.</p></div>
+<div class="card turbo"><div class="tag">Turbo</div><h3>Bypass, on purpose</h3><p>Full disk, no cards, like Claude Code bypass permissions. Only if you tick the box yourself.</p></div>
+</div>
+</section>
+
+<section>
+<h2>57 tools over MCP and REST</h2>
+<p class="lead">One Rust exe, no runtime. Streamable HTTP MCP endpoint, stdio bridge and an MCPB bundle for Claude Desktop, scoped keys per client.</p>
+<ul class="plain">
+<li><b>Files and shell:</b> read, edit, apply_patch, batch_edit, grep, glob, repo_map, ConPTY terminal sessions, background jobs that survive restarts.</li>
+<li><b>GUI:</b> screenshots with change gating, UI Automation tree, click and type by element, wait for visual change.</li>
+<li><b>Undo:</b> checkpoints before every write, timeline replay in the dashboard, undo_to any point.</li>
+<li><b>Transport:</b> Tailscale Serve inside your tailnet, or a self-host relay with sealed envelopes the relay cannot read.</li>
+</ul>
+</section>
+
+<section>
+<h2>Honest safety</h2>
+<p class="lead">Hard deny for secrets binds the file tools in every mode, Turbo included: .ssh, .gnupg, AppData, browser password stores and key files are never served. Shell runs as you, so Approve and Auto are a courtesy there, not a sandbox, and the docs say so plainly. Sandbox levels, dry-run planning, guide mode, double-Esc kill switch and Pause GUI narrow the blast radius further.</p>
+<ul class="plain">
+<li><b>Installer pinned</b> to an exact release with a SHA-256 in the script, SBOM in every release.</li>
+<li><b>Pairing key</b> stored only as a hash, dashboard reachable only from localhost.</li>
+<li><b>No telemetry.</b> This page ships no analytics either.</li>
+</ul>
+</section>
+
+<footer>
+<div>muse-pc-use · MIT · unofficial, not affiliated with Meta</div>
+<div><a href="https://github.com/n3vzery/muse-pc-use">GitHub</a> · <a href="https://github.com/n3vzery/muse-pc-use/releases">Releases</a> · <a href="https://github.com/n3vzery/muse-pc-use/blob/main/SECURITY.md">Security</a></div>
+</footer>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded',function(){
+  MatteCopy.mount(document.querySelector('.sl-copy'),{
+    getText:function(){return document.getElementById('install-cmd').textContent.trim();},
+    feedback:document.querySelector('.copy-feedback'),
+    holdMs:1700
+  });
+});
+</script>
+</body>
+</html>
