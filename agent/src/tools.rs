@@ -1651,7 +1651,8 @@ pub(crate) fn run_gui_tool(
 
 /// One approved GUI sequence. Actions run in order, stop at the
 /// first error, and check the kill epoch between actions so the
-/// dashboard kill switch halts a batch mid-flight.
+/// dashboard kill switch, Pause or guide mode halts a batch
+/// mid-flight.
 #[cfg(windows)]
 pub(crate) fn run_batch(body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let actions = gui::validate_batch(body)?;
@@ -1662,7 +1663,7 @@ pub(crate) fn run_batch(body: &serde_json::Value) -> Result<serde_json::Value, S
             || crate::cancel_requested()
         {
             results.push(
-                serde_json::json!({"index": i, "ok": false, "error": "stopped by kill switch"}),
+                serde_json::json!({"index": i, "ok": false, "error": "stopped by kill switch, pause or guide mode"}),
             );
             break;
         }

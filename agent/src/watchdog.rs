@@ -503,10 +503,19 @@ pub fn version_line() -> String {
 }
 
 /// Structured self check for `--doctor --json`, also the facts
-/// behind the plain-text report. Read-only, binds nothing, the
-/// one network touch is the same localhost poll the watchdog
-/// uses. Never prints key material: config is parsed for mode
-/// and port only, and readiness problems carry plain fixes.
+/// behind the plain-text report. Binds nothing; the one network
+/// touch is the same localhost poll the watchdog uses. Almost
+/// read-only: checking the stop flag clears a stale one from a
+/// previous boot and appends that cleanup to watchdog.log, the
+/// same cleanup every stop-flag caller does (v0.18.1 docs fix:
+/// doctor was called read-only, that was not quite true).
+/// Never prints key material: config is parsed for mode, port
+/// and the persisted paused/guide_mode flags only. But doctor
+/// output is wider than readiness.json: it also carries local
+/// paths (agent_dir, log, and on Windows autostart_command,
+/// which usually contains the Windows username), boot_id and
+/// the watchdog pid. No secrets, still not paste-safe for a
+/// public issue without redacting those fields first.
 pub fn doctor_value(dir: &Path, port_arg: Option<u16>) -> serde_json::Value {
     let port = port_arg.unwrap_or_else(|| config_port(dir));
     let now = now_unix();
@@ -521,23 +530,29 @@ pub fn doctor_value(dir: &Path, port_arg: Option<u16>) -> serde_json::Value {
         .and_then(|v| v.get("mode"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    // Last readiness the agent wrote (start and health refresh
-    // it): paused and guide mode are memory-only state, so the
-    // file is how doctor sees them without an API key.
+    // Paused and guide mode are persisted in config since
+    // v0.18.1, so config is the truth doctor reads without an
+    // API key, agent running or not. The last readiness file
+    // is the fallback for configs written before that.
     let last_readiness: Option<serde_json::Value> =
         std::fs::read_to_string(crate::safety::readiness_path(dir))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
-    let paused = last_readiness
-        .as_ref()
-        .and_then(|v| v.get("paused"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let guide_mode = last_readiness
-        .as_ref()
-        .and_then(|v| v.get("guide_mode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let flag = |key: &str| {
+        config_value
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                last_readiness
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_bool())
+            })
+            .unwrap_or(false)
+    };
+    let paused = flag("paused");
+    let guide_mode = flag("guide_mode");
     let facts = crate::safety::ReadinessFacts {
         version: crate::VERSION.to_string(),
         mode: mode.clone(),
@@ -592,7 +607,10 @@ pub fn doctor_value(dir: &Path, port_arg: Option<u16>) -> serde_json::Value {
 /// Plain-text self check for `--doctor`: every fact a user or a
 /// Muse needs to see why the agent is or is not reachable,
 /// without opening the dashboard, plus each readiness problem
-/// with its plain fix. Read-only, never prints key material.
+/// with its plain fix. Never prints key material, but it does
+/// print local paths (and on Windows the autostart command),
+/// so redact before pasting into a public issue. Checking the
+/// stop flag may clear a stale one, see doctor_value.
 pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
     let value = doctor_value(dir, port_arg);
     let text = |key: &str| {
@@ -1051,6 +1069,37 @@ mod tests {
         assert_eq!(p.on_poll(60, false, false, false), Action::Wait);
         assert_eq!(p.on_poll(75, false, false, false), Action::Wait);
         assert_eq!(p.on_poll(90, false, false, false), Action::Restart);
+    }
+
+    #[test]
+    fn doctor_reads_persisted_flags_and_clears_stale_stop_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("muse-pc-use-doctor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"port": 9, "mode": "approve", "paused": true, "guide_mode": true}"#,
+        )
+        .unwrap();
+        // A stale stop flag from a previous boot: doctor clears
+        // it (and logs), it is not strictly read-only.
+        std::fs::write(stop_flag(&dir), "junk\n").unwrap();
+        let value = doctor_value(&dir, Some(9));
+        assert_eq!(value["paused"], true, "persisted pause from config");
+        assert_eq!(value["guide_mode"], true, "persisted guide from config");
+        assert_eq!(value["stop_flag_active"], false);
+        assert!(!stop_flag(&dir).exists(), "stale stop flag cleared");
+        assert!(log_path(&dir).exists(), "cleanup appended to watchdog.log");
+        // Doctor is wider than readiness: local paths and boot
+        // id are present, which is why the docs say redact
+        // before pasting publicly. No key material anywhere.
+        for key in ["agent_dir", "log", "boot_id", "watchdog", "problems"] {
+            assert!(value.get(key).is_some(), "missing {key}");
+        }
+        let text = value.to_string();
+        assert!(!text.contains("key_hash"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -148,10 +148,12 @@ pub(crate) struct State {
     pub(crate) owner_pin_locked_until: Option<Instant>,
     pub(crate) owner_pin_unlocked_until: Option<Instant>,
     /// User-input pause (dashboard Pause): GUI input and batch
-    /// actions refuse while set. Memory only, kill switch clears.
+    /// actions refuse while set. Persisted in config.paused so
+    /// a restart restores it; the kill switch clears both.
     pub(crate) paused: bool,
     /// Guide mode (dashboard toggle): every mutating call returns
-    /// a dry-run plan and executes nothing. Memory only.
+    /// a dry-run plan and executes nothing. Persisted in
+    /// config.guide_mode so a restart restores it.
     pub(crate) guide_mode: bool,
     /// Last readiness.json body written, so health polling does
     /// not rewrite the file when nothing changed.
@@ -320,8 +322,9 @@ struct Frame {
     cursor: (i32, i32),
 }
 
-/// Batch kill epoch: the kill switch and Observe transitions bump
-/// it, a running batch checks it between actions and stops.
+/// Batch kill epoch: the kill switch, Observe, Pause-on and
+/// guide-on transitions bump it, a running batch checks it
+/// between actions and stops.
 static BATCH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn bump_batch_epoch() {
@@ -641,6 +644,13 @@ fn main() {
         println!("{key}");
     }
 
+    let restored_paused = config.paused;
+    let restored_guide_mode = config.guide_mode;
+    if restored_paused || restored_guide_mode {
+        println!(
+            "Restored dashboard safety state: paused={restored_paused} guide_mode={restored_guide_mode}."
+        );
+    }
     let state = std::sync::Arc::new(Mutex::new(State {
         config,
         port,
@@ -683,8 +693,8 @@ fn main() {
         owner_pin_failures: 0,
         owner_pin_locked_until: None,
         owner_pin_unlocked_until: None,
-        paused: false,
-        guide_mode: false,
+        paused: restored_paused,
+        guide_mode: restored_guide_mode,
         readiness_cache: String::new(),
     }));
 
@@ -788,24 +798,7 @@ fn main() {
             },
             move || {
                 let mut state = kill_state.lock().unwrap();
-                bump_batch_epoch();
-                state.term_session.stop_all();
-                state.jobs.cancel_all();
-                state.watchers.stop_all();
-                state.config.mode = "observe".to_string();
-                state.config.turbo_until = None;
-                state.paused = false;
-                state.session_approvals.clear();
-                state.plans.revoke_all(server::now_unix());
-                for pending in state.pending.iter_mut() {
-                    if pending.decision.is_none() {
-                        pending.decision = Some(false);
-                    }
-                }
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log("tray", "kill switch to observe", "ok");
+                server::apply_kill_switch(&mut state, "tray");
             },
             move || {
                 // Tray Quit is an intentional stop: flag it so
@@ -835,6 +828,8 @@ mod tests {
             port: DEFAULT_PORT,
             mode: default_mode(),
             elevated_opt_in: false,
+            paused: false,
+            guide_mode: false,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("old-key"),

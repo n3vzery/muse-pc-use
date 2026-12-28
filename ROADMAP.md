@@ -575,3 +575,18 @@ not another agent app, no own LLM or voice loop.
 - [x] SPDX SBOM from Cargo.lock in release assets and
       SHA256SUMS, attested
 - [ ] own LLM or voice loop: rejected by positioning
+
+## v0.18.1 Verifier P2 fixes
+
+- [x] guide and Pause rechecked after the approval card
+      wait, before hooks; guide-on bumps the batch epoch
+- [x] readiness.json refreshed on mode, kill (dashboard,
+      double-Esc, tray) and persistent-Turbo changes
+- [x] Pause and guide mode persisted in config.json and
+      restored on restart, kill clears persisted pause
+- [x] doctor docs honest: extra local fields, stale
+      stop-flag cleanup, not paste-safe without redaction
+- [x] dry_run null and inner-batch non-booleans fail closed
+      as bad_request
+- [x] SBOM unique SPDXID per source, downloadLocation from
+      source, --version checked against the lock root

@@ -648,6 +648,32 @@ does not mean the current mode allows it.
   expiry; plan_status and plan_revoke. Deny rules and
   destructive calls override an approved plan.
 
+## v0.18.1 notes: verifier P2 fixes
+
+- Guide mode and Pause are rechecked after the approval card
+  wait and before PreToolUse hooks and execution
+  (safety_recheck in server.rs): guide-on during the wait
+  returns the dry-run plan, Pause-on refuses GUI input, hooks
+  do not run either way. Guide-on bumps BATCH_EPOCH like
+  Pause-on and kill, so a running batch stops between actions.
+- refresh_readiness runs on dashboard mode, kill (dashboard,
+  double-Esc, tray via apply_kill_switch) and
+  persistent-Turbo changes, not only start and health.
+- Pause and guide mode persist in config.json (paused,
+  guide_mode, default false for old configs), restored at
+  startup, kill clears persisted pause, doctor reads both
+  from config with readiness.json as fallback.
+- Doctor honesty: output is wider than readiness.json (local
+  paths, boot id, watchdog pid, Windows autostart command
+  with username), not paste-safe publicly without redaction,
+  and stop-flag checking clears a stale flag and logs it, so
+  not strictly read-only. No key material either way.
+- dry_run null and inner-batch non-boolean or null are
+  bad_request, fail closed. SBOM: unique SPDXID per source,
+  downloadLocation from the lock source, --version validated
+  against the lock root version, tests in
+  scripts/test_make_sbom.py run by the Build workflow.
+
 ## v0.18.0 notes: freefall safety gates
 
 - Not another agent app: no own LLM or voice loop. Freefall

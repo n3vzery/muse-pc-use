@@ -250,7 +250,7 @@ account, inside the hard-denied agent directory, never sent
 anywhere. Rollback restores the previous exe; the config is
 not touched by an update.
 
-## Safety gate patterns (v0.18.0)
+## Safety gate patterns (v0.18.0, hardened v0.18.1)
 
 Ported as ideas from freefall (MIT), clean reimplementation,
 see docs/FREEFALL-PORT.md. The planner stays the MCP client;
@@ -258,13 +258,22 @@ there is no own LLM or voice loop.
 
 - Dry run: `dry_run: true` returns the planned action from
   the central gate and executes nothing, in every mode,
-  paused or not. Scope is checked before planning, so a
-  narrow key cannot plan outside its scope. Deny, Observe
-  and pause blocks are reported inside the plan. The plan
-  summary is redacted like the log. Guide mode (dashboard
-  toggle, banner in the Mode panel) forces dry run for every
-  mutating call; `dry_run: false` does not override it, and
-  no API call can turn guide mode off.
+  paused or not. `dry_run: null`, any non-boolean, and a
+  non-boolean or null `dry_run` inside a batch action are
+  `bad_request`, never silently false. Scope is checked
+  before planning, so a narrow key cannot plan outside its
+  scope. Deny, Observe and pause blocks are reported inside
+  the plan. The plan summary is redacted like the log. Guide
+  mode (dashboard toggle, banner in the Mode panel) forces
+  dry run for every mutating call; `dry_run: false` does not
+  override it, and no API call can turn guide mode off.
+  Guide mode and Pause are rechecked after the approval card
+  wait and again before the tool runs: turning either on
+  while a card waits stops the approved call before
+  PreToolUse hooks and before execution, and guide-on bumps
+  the batch epoch so a running batch stops between actions.
+  Both persist in config.json and are restored on restart;
+  the kill switch clears the persisted pause.
 - Pause: dashboard Pause refuses GUI input and batch with
   code `paused` while the user holds the mouse and keyboard,
   including a batch already running (stops between actions)
@@ -278,13 +287,25 @@ there is no own LLM or voice loop.
   terminal, jobs and watchers.
 - Readiness: `readiness.json` and health `readiness` carry
   problems with plain fixes and never secrets (no key hash,
-  relay token, allowlist paths or PC name). `--doctor --json`
-  is the same shape for scripts; doctor stays read-only.
+  relay token, allowlist paths or PC name), refreshed on
+  start, health, mode, kill and persistent-Turbo changes.
+  `--doctor --json` embeds those problems for scripts but is
+  wider: local paths (agent_dir, log), boot id, watchdog pid
+  and, on Windows, the autostart command, which usually
+  contains the Windows username. No key material, still not
+  paste-safe for a public issue without redacting those
+  fields. Doctor is also not strictly read-only: checking
+  the stop flag clears a stale one from a previous boot and
+  appends the cleanup to watchdog.log.
 - Demo: `--demo` is a fake desktop. It captures nothing,
   uses no network, reads no key or config, and exits ok.
 - SBOM: each release ships an SPDX 2.3 JSON SBOM generated
   from Cargo.lock, hashed in SHA256SUMS.txt and attested.
-  Dependency licenses are NOASSERTION, not guessed.
+  Dependency licenses are NOASSERTION, not guessed. Each
+  package source gets its own SPDXID, downloadLocation comes
+  from the lock source (git keeps its repository URL,
+  unknown is NOASSERTION), and generation fails when the
+  requested version does not match the lock root version.
 
 ## Reporting
 

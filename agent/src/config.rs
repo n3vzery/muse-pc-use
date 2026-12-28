@@ -22,6 +22,17 @@ pub(crate) struct Config {
     /// startup does not prompt. Dashboard only, never via API.
     #[serde(default)]
     pub(crate) elevated_opt_in: bool,
+    /// Dashboard Pause state, persisted (v0.18.1): a restart or
+    /// self-update restores the pause instead of silently
+    /// re-enabling GUI input. Dashboard only, never via the API.
+    /// The kill switch clears it, in memory and here.
+    #[serde(default)]
+    pub(crate) paused: bool,
+    /// Dashboard guide mode, persisted (v0.18.1) for the same
+    /// reason: a restart must not silently turn dry-run plans
+    /// back into executions. Dashboard only, never via the API.
+    #[serde(default)]
+    pub(crate) guide_mode: bool,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     pub(crate) key_hash: String,
     /// Folders Muse may access. Hard deny rules apply inside them too.
@@ -357,6 +368,8 @@ pub(crate) fn load_or_create_config(
         turbo_until: None,
         turbo_persistent: false,
         elevated_opt_in: false,
+        paused: false,
+        guide_mode: false,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
@@ -427,6 +440,8 @@ mod tests {
             turbo_until: None,
             turbo_persistent: false,
             elevated_opt_in: false,
+            paused: false,
+            guide_mode: false,
             key_hash: sha256_hex("test-key"),
             allowlist: Vec::new(),
             autostart_asked: false,
@@ -451,6 +466,27 @@ mod tests {
             owner_pin_salt: String::new(),
             owner_pin_hash: String::new(),
         }
+    }
+
+    #[test]
+    fn pause_and_guide_default_off_and_persist() {
+        // Old configs have no paused/guide_mode fields.
+        let old = serde_json::json!({"port": 8765, "key_hash": "abc"});
+        let config: Config = serde_json::from_value(old).unwrap();
+        assert!(!config.paused);
+        assert!(!config.guide_mode);
+        // Set values survive a save and load round trip, so a
+        // restart restores the restrictive state.
+        let dir = temp_dir("pause-guide");
+        let path = dir.join("config.json");
+        let mut config = sample_config(8765);
+        config.paused = true;
+        config.guide_mode = true;
+        save_config(&path, &config).unwrap();
+        let (loaded, _, _) = load_or_create_config(&dir).unwrap();
+        assert!(loaded.paused);
+        assert!(loaded.guide_mode);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.18.1
+
+Verifier P2 fixes on the v0.18.0 safety gates. No new tools.
+
+### Fixed
+- Guide mode is in the pre-run recheck: turning guide mode or
+  Pause on while an approval card waits stops the approved
+  call (guide returns the dry-run plan, Pause refuses GUI
+  input) and PreToolUse hooks do not run. Guide-on also bumps
+  the batch epoch, so a running batch stops between actions,
+  same as Pause-on and the kill switch.
+- `readiness.json` is refreshed on dashboard mode changes, the
+  kill switch (dashboard, double-Esc and tray), and the
+  persistent-Turbo toggle, not only on start and health.
+- Pause and guide mode persist in config.json and are restored
+  on restart and self-update; the kill switch clears the
+  persisted pause. Doctor reads both from config.
+- Doctor docs corrected: `--doctor` output is wider than
+  readiness.json (local paths, boot id, watchdog pid, on
+  Windows the autostart command with the username), so it is
+  not paste-safe for a public issue without redacting those
+  fields, and checking the stop flag clears a stale one and
+  logs the cleanup, so doctor is not strictly read-only.
+  Still no key material in either output.
+- SBOM generation: unique SPDXID per package source (same
+  name and version from different sources no longer collide),
+  `downloadLocation` comes from the Cargo.lock source (git
+  sources keep their repository URL, unknown sources are
+  NOASSERTION instead of a guessed crates.io URL), and
+  `--version` must match the root package version in the lock
+  file or generation fails. Tests in scripts/test_make_sbom.py,
+  run in the Build workflow.
+
+### Changed
+- `dry_run: null` is now `bad_request` instead of silently
+  false, and a non-boolean or null `dry_run` inside a batch
+  action is `bad_request` even in a dry batch. Fail closed:
+  a planner typo cannot turn a plan into an execution.
+  Omit `dry_run` or send a boolean.
+
+### Breaking
+- Only the `dry_run: null` tightening above, inside API v1.
+  Clients sending a boolean or omitting the field are
+  unaffected.
+
 ## v0.18.0
 
 Freefall ideas ported as a clean reimplementation, no own LLM

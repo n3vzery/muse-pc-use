@@ -76,6 +76,12 @@ jobs:
           if ($manifest.user_config.pairing_key.default) { Write-Output '::error::mcpb pairing_key must not have a default'; exit 1 }
           Write-Output "pin ok: $pinned hash length $($hash.Length)"
 
+      - name: SBOM script tests
+        shell: pwsh
+        run: |
+          python scripts/test_make_sbom.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # rustup ships on the runner image, so no third-party
       # toolchain action needs trusting or pinning.
       - name: Install Rust

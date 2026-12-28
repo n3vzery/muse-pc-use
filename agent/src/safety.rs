@@ -8,31 +8,42 @@
 
 use std::path::Path;
 
-/// Parse the optional per-call `dry_run` flag. Absent or null is
-/// false; a non-boolean is a bad request, never silently false,
-/// so a planner typo cannot turn a plan into an execution.
+/// Parse the optional per-call `dry_run` flag. Absent is false;
+/// anything present must be a boolean. Null and other
+/// non-booleans are a bad request, never silently false, so a
+/// planner typo cannot turn a plan into an execution (v0.18.1:
+/// null used to parse as false, fail closed now).
 pub fn dry_run_requested(body: &serde_json::Value) -> Result<bool, String> {
     match body.get("dry_run") {
         None => Ok(false),
-        Some(value) if value.is_null() => Ok(false),
         Some(value) => value
             .as_bool()
             .ok_or_else(|| "bad_request: dry_run must be a boolean".to_string()),
     }
 }
 
-/// A batch inner action carrying dry_run while the batch itself
-/// runs for real would be ambiguous, so the central gate refuses
-/// it and names the supported shape: dry_run on the batch.
-pub fn batch_inner_dry_run(body: &serde_json::Value) -> bool {
-    body.get("actions")
-        .and_then(|v| v.as_array())
-        .map(|actions| {
-            actions
-                .iter()
-                .any(|action| dry_run_requested(action).unwrap_or(false))
-        })
-        .unwrap_or(false)
+/// Validate dry_run inside batch actions. A non-boolean inner
+/// value (null included) is a bad request even when the batch
+/// itself is a dry run: silently ignoring it could execute an
+/// action the planner meant to plan. Inner `dry_run: true`
+/// while the batch runs for real is ambiguous, so the gate
+/// refuses it and names the supported shape: dry_run on the
+/// batch itself. Inner false is explicit and matches the batch.
+pub fn batch_inner_dry_run_error(body: &serde_json::Value, batch_dry_run: bool) -> Option<String> {
+    let actions = body.get("actions").and_then(|v| v.as_array())?;
+    for action in actions {
+        match dry_run_requested(action) {
+            Err(message) => return Some(message),
+            Ok(true) if !batch_dry_run => {
+                return Some(
+                    "dry_run inside a batch action is not supported; set dry_run on the batch itself"
+                        .to_string(),
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 /// GUI input tools the dashboard Pause switch refuses. Reads
@@ -149,9 +160,11 @@ fn problem(id: &str, severity: &str, message: &str, fix: &str) -> serde_json::Va
     })
 }
 
-/// Build the readiness value shared by readiness.json, health
-/// and --doctor --json. Plain fixes, no secrets: no key hash, no
-/// relay token, no allowlist paths, no PC name.
+/// Build the readiness value shared by readiness.json and
+/// health, and embedded in --doctor --json (doctor adds wider
+/// local fields around it, see watchdog::doctor_value). Plain
+/// fixes, no secrets: no key hash, no relay token, no
+/// allowlist paths, no PC name.
 pub fn readiness_value(facts: &ReadinessFacts, updated_unix: u64) -> serde_json::Value {
     let mut problems: Vec<serde_json::Value> = Vec::new();
     if facts.config_present == Some(false) {
@@ -369,15 +382,41 @@ mod tests {
     #[test]
     fn dry_run_flag_parsing_is_strict() {
         assert!(!dry_run_requested(&serde_json::json!({})).unwrap());
-        assert!(!dry_run_requested(&serde_json::json!({"dry_run": null})).unwrap());
+        assert!(!dry_run_requested(&serde_json::json!({"dry_run": false})).unwrap());
         assert!(dry_run_requested(&serde_json::json!({"dry_run": true})).unwrap());
-        assert!(dry_run_requested(&serde_json::json!({"dry_run": "yes"})).is_err());
-        assert!(batch_inner_dry_run(&serde_json::json!({
+        // Null and non-booleans fail closed, never silently false.
+        for bad in [
+            serde_json::json!({"dry_run": null}),
+            serde_json::json!({"dry_run": "yes"}),
+            serde_json::json!({"dry_run": 1}),
+        ] {
+            assert!(dry_run_requested(&bad).is_err(), "{bad}");
+        }
+        let inner_true = serde_json::json!({
             "actions": [{"tool": "click", "x": 1, "y": 2, "dry_run": true}]
-        })));
-        assert!(!batch_inner_dry_run(&serde_json::json!({
-            "actions": [{"tool": "click", "x": 1, "y": 2}]
-        })));
+        });
+        assert!(batch_inner_dry_run_error(&inner_true, false).is_some());
+        assert!(batch_inner_dry_run_error(&inner_true, true).is_none());
+        // Inner non-boolean and null fail closed even in a dry
+        // batch, where the old check silently ignored them.
+        for bad in [
+            serde_json::json!({"actions": [{"tool": "click", "dry_run": "yes"}]}),
+            serde_json::json!({"actions": [{"tool": "click", "dry_run": null}]}),
+            serde_json::json!({"actions": [{"tool": "click", "dry_run": 0}]}),
+        ] {
+            assert!(batch_inner_dry_run_error(&bad, false).is_some(), "{bad}");
+            assert!(batch_inner_dry_run_error(&bad, true).is_some(), "{bad}");
+        }
+        assert!(batch_inner_dry_run_error(
+            &serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2}]}),
+            false
+        )
+        .is_none());
+        assert!(batch_inner_dry_run_error(
+            &serde_json::json!({"actions": [{"tool": "click", "dry_run": false}]}),
+            false
+        )
+        .is_none());
     }
 
     #[test]

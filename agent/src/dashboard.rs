@@ -743,7 +743,7 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          <form method=\"post\" action=\"/dashboard/guide\" class=\"persist-row\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{guide_checked} onchange=\"this.form.submit()\"> Guide mode: dry-run plans only, nothing executes</label></form></div>\
-         <p class=\"muted\">Pause refuses GUI input and batch while you use the PC yourself. Guide mode turns every mutating call into a dry-run plan. Press Esc twice in this dashboard for the kill switch to Observe.</p>",
+         <p class=\"muted\">Pause refuses GUI input and batch while you use the PC yourself. Guide mode turns every mutating call into a dry-run plan. Both survive an agent restart; the kill switch clears Pause. Press Esc twice in this dashboard for the kill switch to Observe.</p>",
         pause_value = if state.paused { "0" } else { "1" },
         pause_icon = icon(if state.paused { "play" } else { "pause" }),
         pause_label = if state.paused { "Resume GUI" } else { "Pause GUI" },

@@ -45,14 +45,16 @@ on. API stability promise: docs/API.md.
 ## Call shapes worth knowing
 
 - Every tool except `health` accepts `dry_run` (boolean;
-  a non-boolean is `bad_request`, never silently false).
+  null and any non-boolean are `bad_request`, never silently
+  false, so omit the field instead of sending null).
   Inside a `batch`, set `dry_run` on the batch itself;
-  a dry-run inner action in a real batch is `bad_request`.
+  a dry-run inner action in a real batch, and any
+  non-boolean or null inner `dry_run`, is `bad_request`.
 - `batch`: `{"actions": [{"tool": "click", "x": 1, "y": 2},
   {"tool": "type_text", "text": "..."}, {"tool": "wait",
   "ms": 250}]}`. GUI actions only, at most 50, one approval
   for the whole batch, stops at the first error, on pause,
-  and on the kill switch. Prefer `click_element` /
+  on guide mode being turned on, and on the kill switch. Prefer `click_element` /
   `type_element` ids from `ui_tree` over raw coordinates.
 - `screenshot`: defaults are routine and cheap (JPEG, longest
   side at most 1280 px). `format: "png"`, `scale`,
@@ -98,9 +100,14 @@ on. API stability promise: docs/API.md.
 - **Guide mode for first contact**: the user turns it on in
   the dashboard; every mutating call becomes a plan. A
   planner cannot turn it off, and `dry_run: false` does not
-  override it.
+  override it. It persists across agent restarts, and
+  turning it on while an approval card waits turns that
+  approved call into a plan instead of executing it.
 - **Pause is the user's hands**: while paused, do not fight
-  for the mouse. Screenshot and read tools still work.
+  for the mouse. Screenshot and read tools still work. Pause
+  also persists across restarts until Resume or the kill
+  switch, and turning it on during an approval wait refuses
+  the approved GUI call.
 - **Kill switch**: dashboard button, tray menu, or
   double-Esc in the dashboard. Drops to Observe, clears
   pause, revokes session approvals and plans, stops batch,

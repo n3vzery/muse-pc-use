@@ -26,6 +26,13 @@ least two minor releases with the replacement named here.
 Deprecated in v0.17.0: `baseline_hash` on wait_for_visual_change,
 replacement `if_hash`; the alias stays through at least v0.19.
 
+Tightened in v0.18.1, still API v1: `dry_run: null` and a
+non-boolean or null `dry_run` inside a batch action are
+`bad_request` (null parsed as false in v0.18.0). Omit the
+field or send a boolean. Guide mode and Pause are rechecked
+after the approval card wait, and both persist across agent
+restarts; health fields are unchanged.
+
 Additive in v0.18.0, still API v1: optional `dry_run` boolean
 on every tool except health (planned action returned, nothing
 executed; non-boolean is `bad_request`), health fields

@@ -1,4 +1,4 @@
-# Freefall port notes (v0.18.0)
+# Freefall port notes (v0.18.0, hardened v0.18.1)
 
 Ideas ported from [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)
 (MIT licensed), at the owner's request. This is a clean
@@ -22,11 +22,18 @@ hard deny for secrets, and now the safety gates below.
   Mode panel. Log and timeline mark `dry-run planned, not
   executed`. See docs/COMMAND-GRAMMAR.md.
 - **Readiness report.** `readiness.json` in the config dir,
-  refreshed on agent start and on every health call:
+  refreshed on agent start, on every health call, and on
+  mode, kill and persistent-Turbo changes (v0.18.1):
   `ready`, `mode`, `paused`, `guide_mode` and `problems[]`,
-  each with a plain fix. Never secrets. `--doctor` prints the
-  same problems with fixes; `--doctor --json` emits them as
-  JSON. Health carries the same summary under `readiness`.
+  each with a plain fix. Never secrets. `--doctor` prints
+  the same problems with fixes and `--doctor --json` embeds
+  them, but doctor output is wider (local paths, boot id,
+  watchdog pid, Windows autostart command), so it is not
+  paste-safe publicly without redaction, and checking the
+  stop flag clears a stale one. Health carries the readiness
+  summary under `readiness`. Pause and guide mode persist in
+  config.json across restarts (v0.18.1) and are rechecked
+  after the approval card wait, before hooks.
 - **Fake-desktop demo.** `--demo` (and `--demo --json`) prints
   a simulated screen, monitor and window list plus an example
   dry-run plan. No capture, no network, no key, no config

@@ -1079,10 +1079,44 @@ fn boot_id_value() -> String {
     }
 }
 /// Rebuild readiness.json from live state and return the value.
-/// Called on agent start and on every health call; the file is
+/// Called on agent start, on every health call, and on every
+/// dashboard or tray change that alters mode, Pause, guide mode
+/// or persistent Turbo (v0.18.1), so the file never lags the
+/// dashboard until the next health poll. The file is
 /// rewritten only when the content (minus the timestamp)
 /// changed, so health polling stays cheap. Problems carry plain
 /// fixes and never secrets (see safety::readiness_value).
+/// The kill switch, shared by the dashboard button, double-Esc
+/// and the tray menu: Observe at once, batch epoch bumped,
+/// terminal, jobs and watchers stopped, session approvals and
+/// plans revoked, pending cards rejected, Pause cleared in
+/// memory and in the persisted config. Guide mode stays as the
+/// user set it. Readiness is refreshed so readiness.json never
+/// keeps reporting the pre-kill mode or pause (v0.18.1).
+pub(crate) fn apply_kill_switch(state: &mut State, source: &str) {
+    bump_batch_epoch();
+    state.term_session.stop_all();
+    state.jobs.cancel_all();
+    state.watchers.stop_all();
+    state.config.mode = "observe".to_string();
+    state.config.turbo_until = None;
+    state.paused = false;
+    state.config.paused = false;
+    state.session_approvals.clear();
+    state.plans.revoke_all(now_unix());
+    for pending in state.pending.iter_mut() {
+        if pending.decision.is_none() {
+            pending.decision = Some(false);
+        }
+    }
+    let path = state.config_path.clone();
+    let config = state.config.clone();
+    let _ = save_config(&path, &config);
+    state.log(source, "kill switch to observe", "ok");
+    tl(state, "mode", None, "kill switch to observe", "ok");
+    refresh_readiness(state);
+}
+
 pub(crate) fn refresh_readiness(state: &mut State) -> serde_json::Value {
     let mode = state.effective_mode();
     let watchdog_status = watchdog::read_status(&state.agent_dir);
@@ -1349,6 +1383,85 @@ pub(crate) fn execute_tool_cancellable(
     result
 }
 
+/// Safety recheck after the approval card wait and again after
+/// hooks, before the tool runs (v0.18.1). Guide mode or Pause
+/// toggled on while a card waited must stop the approved call:
+/// guide returns the dry-run plan, pause refuses GUI input, and
+/// neither runs PreToolUse hooks, which are shell commands with
+/// side effects of their own. A key revoked during the wait
+/// also stops here, before hooks. None means clear to proceed.
+fn safety_recheck(
+    state: &mut State,
+    identity: &keys::AuthIdentity,
+    tool: &str,
+    body: &serde_json::Value,
+    summary: &str,
+    is_read: bool,
+    needs_approval: bool,
+) -> Option<Result<serde_json::Value, ToolFailure>> {
+    let key_still_valid = if identity.is_master() {
+        state.config.key_hash == identity.key_hash
+    } else {
+        state
+            .config
+            .client_keys
+            .iter()
+            .any(|k| k.id == identity.id && k.key_hash == identity.key_hash)
+    };
+    if !key_still_valid {
+        state.log(tool, summary, "key revoked before run");
+        return Some(Err(ToolFailure {
+            status: 403,
+            code: "scope_denied",
+            message: "key revoked".to_string(),
+        }));
+    }
+    if state.guide_mode && !is_read {
+        let mode = state.effective_mode();
+        let blocked = deny_rule_blocks(tool, body, &state.config.approval_rules)
+            || undo_target_denied(state, tool, body);
+        let value = safety::planned_action(
+            tool,
+            body,
+            summary,
+            &mode,
+            true,
+            state.paused,
+            blocked,
+            mode != "observe" && needs_approval,
+        );
+        state.log(
+            tool,
+            summary,
+            "dry-run planned, not executed (guide mode before run)",
+        );
+        tl(
+            state,
+            "tool",
+            Some(tool),
+            summary,
+            "dry-run planned, not executed (guide mode before run)",
+        );
+        return Some(Ok(value));
+    }
+    if state.paused && safety::pausable(tool, body) {
+        state.log(tool, summary, "paused by user before run");
+        tl(
+            state,
+            "tool",
+            Some(tool),
+            summary,
+            "paused by user before run",
+        );
+        return Some(Err(ToolFailure {
+            status: 409,
+            code: "paused",
+            message: "GUI input is paused by the user in the dashboard".to_string(),
+        }));
+    }
+    None
+}
+
 fn execute_tool_inner(
     state_mutex: &std::sync::Arc<Mutex<State>>,
     identity: &keys::AuthIdentity,
@@ -1387,13 +1500,10 @@ fn execute_tool_inner(
         Ok(v) => v,
         Err(message) => return Err(fail(400, "bad_request", message)),
     };
-    if tool == "batch" && !dry_requested && safety::batch_inner_dry_run(body) {
-        return Err(fail(
-            400,
-            "bad_request",
-            "dry_run inside a batch action is not supported; set dry_run on the batch itself"
-                .to_string(),
-        ));
+    if tool == "batch" {
+        if let Some(message) = safety::batch_inner_dry_run_error(body, dry_requested) {
+            return Err(fail(400, "bad_request", message));
+        }
     }
     let (mode, gate) = {
         let mut state = state_mutex.lock().unwrap();
@@ -1860,6 +1970,22 @@ fn execute_tool_inner(
             state.config.diagnostics.clone(),
         )
     };
+    // Guide or Pause toggled during the card wait stops the
+    // call here, before PreToolUse hooks run any shell command.
+    {
+        let mut state = state_mutex.lock().unwrap();
+        if let Some(result) = safety_recheck(
+            &mut state,
+            identity,
+            tool,
+            body,
+            &summary,
+            is_read,
+            needs_approval,
+        ) {
+            return result;
+        }
+    }
     let sandbox_policy = match sandbox_policy_for_config(
         &mode_now,
         &sandbox_level,
@@ -1893,8 +2019,9 @@ fn execute_tool_inner(
     if is_gui_tool(tool) {
         touch_watch(state_mutex);
     }
-    // Recheck after card and hooks: kill switch, Observe, a new
-    // deny rule or a revoked plan during the wait stops the call.
+    // Recheck after card and hooks: kill switch, Observe, guide
+    // mode, Pause, a new deny rule or a revoked plan during the
+    // wait stops the call.
     {
         let mut state = state_mutex.lock().unwrap();
         let mode_recheck = state.effective_mode();
@@ -1909,28 +2036,21 @@ fn execute_tool_inner(
                 "a deny approval rule blocks this call".to_string(),
             ));
         }
-        let key_still_valid = if identity.is_master() {
-            state.config.key_hash == identity.key_hash
-        } else {
-            state
-                .config
-                .client_keys
-                .iter()
-                .any(|k| k.id == identity.id && k.key_hash == identity.key_hash)
-        };
-        if !key_still_valid {
-            state.log(tool, &summary, "key revoked before run");
+        // Guide mode is in this recheck too: toggled on during
+        // the card wait or while hooks ran, it turns the call
+        // into a dry-run plan instead of executing it. Plan
+        // budget below is not consumed for a planned call.
+        if let Some(result) = safety_recheck(
+            &mut state,
+            identity,
+            tool,
+            body,
+            &summary,
+            is_read,
+            needs_approval,
+        ) {
             drop(state);
-            return Err(fail(403, "scope_denied", "key revoked".to_string()));
-        }
-        if state.paused && safety::pausable(tool, body) {
-            state.log(tool, &summary, "paused by user before run");
-            drop(state);
-            return Err(fail(
-                409,
-                "paused",
-                "GUI input is paused by the user in the dashboard".to_string(),
-            ));
+            return result;
         }
         if mode_recheck == "observe" && !is_read {
             state.log(tool, &summary, "denied observe mode before run");
@@ -2645,32 +2765,22 @@ pub(crate) fn handle_with_origin(
                     let _ = save_config(&path, &config);
                     state.log("dashboard", &format!("mode={mode}"), "ok");
                     tl(&state, "mode", None, &format!("mode={mode}"), "ok");
+                    refresh_readiness(&mut state);
                 }
             }
             "/dashboard/kill" => {
-                bump_batch_epoch();
-                state.term_session.stop_all();
-                state.jobs.cancel_all();
-                state.watchers.stop_all();
-                state.config.mode = "observe".to_string();
-                state.config.turbo_until = None;
-                state.paused = false;
-                state.session_approvals.clear();
-                state.plans.revoke_all(now_unix());
-                for pending in state.pending.iter_mut() {
-                    if pending.decision.is_none() {
-                        pending.decision = Some(false);
-                    }
-                }
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log("dashboard", "kill switch to observe", "ok");
-                tl(&state, "mode", None, "kill switch to observe", "ok");
+                apply_kill_switch(&mut state, "dashboard");
             }
             "/dashboard/pause" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
                 state.paused = enabled;
+                // Persisted: a restart restores the pause.
+                state.config.paused = enabled;
+                {
+                    let path = state.config_path.clone();
+                    let config = state.config.clone();
+                    let _ = save_config(&path, &config);
+                }
                 if enabled {
                     // Stop a running batch between actions too.
                     bump_batch_epoch();
@@ -2696,6 +2806,19 @@ pub(crate) fn handle_with_origin(
             "/dashboard/guide" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
                 state.guide_mode = enabled;
+                // Persisted: a restart restores guide mode.
+                state.config.guide_mode = enabled;
+                {
+                    let path = state.config_path.clone();
+                    let config = state.config.clone();
+                    let _ = save_config(&path, &config);
+                }
+                if enabled {
+                    // Stop a running batch between actions too,
+                    // same as Pause: guide-on means nothing more
+                    // executes, including an approved batch.
+                    bump_batch_epoch();
+                }
                 state.log(
                     "dashboard",
                     if enabled {
@@ -2740,6 +2863,7 @@ pub(crate) fn handle_with_origin(
                     &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
                     "ok",
                 );
+                refresh_readiness(&mut state);
             }
             "/dashboard/elevated" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
@@ -3803,6 +3927,8 @@ mod tests {
             port: DEFAULT_PORT,
             mode: mode.to_string(),
             elevated_opt_in: false,
+            paused: false,
+            guide_mode: false,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("test-key-0123456789abcdef0123456789"),
@@ -4823,6 +4949,121 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "bad_request");
+        // Top-level null and inner non-boolean/null fail closed
+        // too, including inside an otherwise dry batch: none of
+        // these may execute or silently plan.
+        for (tool, body) in [
+            (
+                "click",
+                serde_json::json!({"x": 1, "y": 2, "dry_run": null}),
+            ),
+            (
+                "batch",
+                serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2, "dry_run": "yes"}]}),
+            ),
+            (
+                "batch",
+                serde_json::json!({"actions": [{"tool": "click", "x": 1, "y": 2, "dry_run": null}]}),
+            ),
+            (
+                "batch",
+                serde_json::json!({"dry_run": true, "actions": [{"tool": "click", "x": 1, "y": 2, "dry_run": "yes"}]}),
+            ),
+        ] {
+            let err = execute_tool(&state, &master, tool, &body).unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (400, "bad_request"),
+                "{tool} {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn guide_or_pause_during_card_wait_stops_call_and_hooks() {
+        // Approve mode: the call waits on a card, the user turns
+        // guide mode (then, in a second run, Pause) on and only
+        // then approves. The call must not execute and the
+        // PreToolUse hook, a shell command, must not run.
+        for guide in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "muse-pc-use-card-wait-{}-{}",
+                if guide { "guide" } else { "pause" },
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("hook-ran.txt");
+            let state = test_state("approve", Vec::new());
+            {
+                let mut state = state.lock().unwrap();
+                state.agent_dir = dir.clone();
+                state.config_path = dir.join("config.json");
+                state.log_path = dir.join("actions.log");
+                #[cfg(windows)]
+                let command = format!(
+                    "New-Item -ItemType File -Path '{}' -Force | Out-Null",
+                    marker.display()
+                );
+                #[cfg(not(windows))]
+                let command = format!("touch '{}'", marker.display());
+                state.config.hooks = hooks::HooksConfig {
+                    hooks: vec![hooks::Hook {
+                        event: hooks::HookEvent::PreToolUse,
+                        matcher: "*".to_string(),
+                        command,
+                        timeout_secs: 5,
+                        on_failure: hooks::HookFailureAction::Warn,
+                        enabled: true,
+                    }],
+                };
+            }
+            let master =
+                keys::AuthIdentity::master(sha256_hex("test-key-0123456789abcdef0123456789"));
+            let (tool, body) = if guide {
+                (
+                    "run_command",
+                    serde_json::json!({"command": "echo should-not-run"}),
+                )
+            } else {
+                ("click", serde_json::json!({"x": 1, "y": 2}))
+            };
+            let worker_state = state.clone();
+            let worker =
+                std::thread::spawn(move || execute_tool(&worker_state, &master, tool, &body));
+            // Wait for the card, toggle safety state, approve.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                {
+                    let mut state = state.lock().unwrap();
+                    if !state.pending.is_empty() {
+                        if guide {
+                            state.guide_mode = true;
+                            state.config.guide_mode = true;
+                        } else {
+                            state.paused = true;
+                            state.config.paused = true;
+                        }
+                        state.pending[0].decision = Some(true);
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "approval card never appeared");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = worker.join().unwrap();
+            if guide {
+                let value = result.unwrap();
+                assert_eq!(value["dry_run"], true);
+                assert_eq!(value["executed"], false);
+                assert_eq!(value["guide_mode"], true);
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!((err.status, err.code), (409, "paused"));
+            }
+            assert!(!marker.exists(), "PreToolUse hook ran despite the toggle");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -4931,11 +5172,30 @@ mod tests {
             303
         );
         assert!(state.lock().unwrap().paused);
+        let epoch_before_guide = BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             post("/dashboard/guide", "csrf=test-csrf&enabled=1").status,
             303
         );
         assert!(state.lock().unwrap().guide_mode);
+        // Guide-on bumps the batch epoch, like Pause-on and kill,
+        // so a running batch stops between actions.
+        assert!(
+            BATCH_EPOCH.load(std::sync::atomic::Ordering::SeqCst) > epoch_before_guide,
+            "guide-on must bump BATCH_EPOCH"
+        );
+        // Pause and guide persist in config.json for a restart,
+        // and readiness.json already reflects both toggles.
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["paused"], true);
+        assert_eq!(saved["guide_mode"], true);
+        let readiness: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("readiness.json")).unwrap())
+                .unwrap();
+        assert_eq!(readiness["paused"], true);
+        assert_eq!(readiness["guide_mode"], true);
         // Banner and controls render, double-Esc handler present.
         let html = dashboard_html(&mut state.lock().unwrap());
         assert!(html.contains("safety-banner"), "banner missing");
@@ -4948,8 +5208,35 @@ mod tests {
         {
             let state = state.lock().unwrap();
             assert!(!state.paused);
+            assert!(!state.config.paused, "kill clears persisted pause");
+            assert!(state.guide_mode, "kill leaves guide mode as set");
             assert_eq!(state.config.mode, "observe");
         }
+        // Readiness was refreshed by the kill itself, not left
+        // reporting the pre-kill mode and pause until health.
+        let readiness: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("readiness.json")).unwrap())
+                .unwrap();
+        assert_eq!(readiness["mode"], "observe");
+        assert_eq!(readiness["paused"], false);
+        assert_eq!(readiness["guide_mode"], true);
+        // Mode and persistent-Turbo changes refresh it too.
+        assert_eq!(
+            post("/dashboard/mode", "csrf=test-csrf&mode=approve").status,
+            303
+        );
+        let readiness: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("readiness.json")).unwrap())
+                .unwrap();
+        assert_eq!(readiness["mode"], "approve");
+        assert_eq!(
+            post("/dashboard/turbo-persistent", "csrf=test-csrf&enabled=1").status,
+            303
+        );
+        let readiness: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("readiness.json")).unwrap())
+                .unwrap();
+        assert_eq!(readiness["mode"], "turbo");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
