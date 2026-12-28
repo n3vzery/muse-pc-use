@@ -460,9 +460,29 @@ impl HttpResponse {
         }
     }
     pub(crate) fn html(body: String) -> Self {
+        // Dashboard only. The page is fully embedded (inline CSS
+        // and JS, Lucide SVG, no external assets), so the CSP can
+        // deny every external source: a stray injected URL still
+        // cannot load or exfiltrate. Inline script stays allowed
+        // because the dashboard uses inline handlers; framing,
+        // base rewriting and form posts off-origin are denied.
         Self {
             status: 200,
-            headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            headers: vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src 'none'; script-src 'unsafe-inline'; \
+                     style-src 'unsafe-inline'; img-src 'self' data:; \
+                     connect-src 'self'; form-action 'self'; \
+                     base-uri 'none'; frame-ancestors 'none'"
+                        .into(),
+                ),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+                ("X-Frame-Options".into(), "DENY".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
             body,
         }
     }
@@ -1062,6 +1082,65 @@ mod tests {
         assert!(DASHBOARD_JS.contains("swapTerminal(doc)"));
         assert!(DASHBOARD_JS.contains("atBottom"));
         assert!(!DASHBOARD_JS.contains("swapFragment('terminal'"));
+    }
+
+    #[test]
+    fn dashboard_matte_embedded_no_external_assets() {
+        let mut state = test_state();
+        let html = dashboard_html(&mut state);
+        // SL UI Matte tokens, embedded vanilla: no link, no remote
+        // src or href, no font face, no CSS url() fetches.
+        assert!(html.contains("--panel:#222222"), "Matte panel token");
+        assert!(html.contains("--radius:17px"), "Matte radius");
+        assert!(!html.contains("<link"), "no external stylesheet");
+        assert!(!html.contains("src=\"http"), "no remote script or img");
+        assert!(!html.contains("href=\"http"), "no remote href");
+        assert!(!DASHBOARD_CSS.contains("url("), "no CSS fetch");
+        assert!(!DASHBOARD_CSS.contains("@font-face"), "no embedded font");
+        assert!(!DASHBOARD_CSS.contains("@import"), "no CSS import");
+        // Lucide inline SVG icons, brand mark and mode icons.
+        assert!(html.matches("class=\"ic\"").count() > 10, "Lucide icons");
+        assert!(html.contains("brand-mark"));
+        assert!(html.contains("role=\"group\" aria-label=\"Permission mode\""));
+        // Every dashboard function survives the redesign.
+        for action in [
+            "/dashboard/mode",
+            "/dashboard/pause",
+            "/dashboard/guide",
+            "/dashboard/kill",
+            "/dashboard/turbo-persistent",
+            "/dashboard/elevated",
+            "/dashboard/autostart",
+            "/dashboard/allowlist-add",
+            "/dashboard/approval-rules",
+            "/dashboard/sandbox",
+            "/dashboard/owner-pin",
+            "/dashboard/hooks",
+            "/dashboard/relay",
+            "/dashboard/tunnel",
+            "/dashboard/stop",
+            "/dashboard/rotate-key",
+            "/dashboard/client-keys-create",
+            "/dashboard/update-check",
+            "/dashboard/terminal-clear",
+            "/dashboard/dismiss-key",
+        ] {
+            assert!(html.contains(action), "missing {action}");
+        }
+        // Security headers on the dashboard response.
+        let response = HttpResponse::html(html);
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert!(header("Content-Security-Policy").contains("default-src 'none'"));
+        assert!(header("Content-Security-Policy").contains("frame-ancestors 'none'"));
+        assert_eq!(header("X-Content-Type-Options"), "nosniff");
+        assert_eq!(header("Cache-Control"), "no-store");
     }
 
     #[test]

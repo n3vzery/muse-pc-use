@@ -6,3 +6,4 @@ config.json
 config.toml
 pairing-key.txt
 dist/
+__pycache__/

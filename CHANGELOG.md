@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.19.0
+
+Dashboard redesign, no API or tool changes.
+
+### Changed
+- Dashboard rebuilt on SL UI Matte, adapted from the catalog
+  components matte-views-navigation (segmented mode track),
+  matte-glide-toggle (switches), matte-status-display (dark
+  cards and status badges) and matte-copy (soft press, copied
+  confirmation). Embedded vanilla CSS and JS only: no external
+  assets, no web font, no CDN, Lucide inline SVG icons. Every
+  dashboard function, form, polling fragment and keyboard
+  shortcut is kept; mode buttons carry Lucide icons and the
+  copy confirmation no longer drops the icon.
+- Fresh dashboard screenshot replaces the v0.8.0 shot in
+  README.md and on the landing site.
+
+### Security
+- Dashboard HTML responses carry a strict Content-Security-Policy
+  (default-src 'none', inline style and script only, form-action
+  and connect-src same-origin, frame-ancestors 'none') plus
+  X-Content-Type-Options nosniff, Referrer-Policy no-referrer,
+  X-Frame-Options DENY and Cache-Control no-store. The page was
+  already fully embedded, so nothing external can load now even
+  if markup injection ever slipped through escaping.
+- Regression test pins the Matte tokens, the absence of external
+  assets and the full set of dashboard form actions.
+
+### Breaking
+- None in API v1.
+
 ## v0.18.1
 
 Verifier P2 fixes on the v0.18.0 safety gates. No new tools.
