@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.1.6
+
+### Fixed
+- Intentional Exit can no longer be undone by a watchdog
+  respawn: the stop flag is written atomically with read-back
+  verification and errors propagate (tray and dashboard stay
+  alive on a failed write instead of exiting into a respawn),
+  the watchdog rechecks the flag immediately before respawn
+  and before exe handover, and a watchdog-spawned agent
+  (`--supervised`, also used by the update restart) exits
+  without clearing an active stop flag. A fresh empty flag is
+  honored as a torn write, not deleted as stale.
+- No console is allocated at agent start, so there is no
+  AllocConsole flash and no Windows Terminal window to hide:
+  output goes to `agent-console.log` until tray Open terminal
+  allocates the real console and replays the log tail. Hide
+  terminal and the window X detach back to the log file.
+- Ctrl+C and Ctrl+Break in the shown terminal no longer kill
+  the agent; tray Exit is the way out.
+- The pairing key is never printed to any console (a failed
+  AllocConsole previously fell open to a visible print); the
+  dashboard shows it once with a TTL.
+- Flaky relay test: the sealed-job test substring-searched raw
+  base64 ciphertext for plaintext words like "health" and
+  "ok", which random ciphertext can spell. Leak checks now
+  run on parsed job fields and hyphenated markers that cannot
+  appear in standard base64, and test sockets have timeouts.
+
 ## v1.1.5
 
 ### Fixed

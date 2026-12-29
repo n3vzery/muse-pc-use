@@ -883,7 +883,7 @@ struct TrayCallbacks {
     last_balloon: std::cell::Cell<u64>,
     blink: std::cell::Cell<bool>,
     kill: Box<dyn Fn() + Send>,
-    quit: Box<dyn Fn() + Send>,
+    quit: Box<dyn Fn() -> bool + Send>,
     port: u16,
 }
 
@@ -1125,10 +1125,13 @@ extern "system" fn tray_wndproc(
                     MENU_QUIT => {
                         // Intentional stop: let the watchdog know
                         // before exiting, or it would revive us.
-                        (cb.quit)();
-                        tray_notify(hwnd, NIM_DELETE, &(cb.mode)());
-                        PostQuitMessage(0);
-                        std::process::exit(0);
+                        // A failed stop flag keeps the agent alive
+                        // instead of exiting into a respawn.
+                        if (cb.quit)() {
+                            tray_notify(hwnd, NIM_DELETE, &(cb.mode)());
+                            PostQuitMessage(0);
+                            std::process::exit(0);
+                        }
                     }
                     _ => {}
                 }
@@ -1167,7 +1170,7 @@ pub fn spawn_tray(
     mode: impl Fn() -> String + Send + 'static,
     pending: impl Fn() -> Option<(u64, String)> + Send + 'static,
     kill: impl Fn() + Send + 'static,
-    quit: impl Fn() + Send + 'static,
+    quit: impl Fn() -> bool + Send + 'static,
 ) {
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;

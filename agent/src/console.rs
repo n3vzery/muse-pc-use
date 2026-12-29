@@ -1,26 +1,38 @@
-//! Tray console (v1.1.4): the REAL agent console window,
-//! hidden to the tray. Start, autostart and self-update show
-//! no console; tray Open terminal shows the actual console
-//! with its logs, close hides it back, tray Exit stops fully.
+//! Tray console: the REAL agent console window, hidden to
+//! the tray. Start, autostart and self-update allocate no
+//! console at all (AllocConsole shows a window before it can
+//! be hidden, and under Windows Terminal as the default
+//! terminal that window is not ours to hide reliably), so
+//! agent output goes to `agent-console.log` in the config
+//! directory. Tray Open terminal allocates the real console,
+//! replays the log tail into it and shows it; Hide terminal
+//! and the window X detach back to the log file, so no flash
+//! and no Windows Terminal fight either way. Tray Exit stops
+//! fully. Ctrl+C and Ctrl+Break in the shown console are
+//! swallowed: they must not kill the agent, Exit is the way
+//! out. The pairing key is never printed here or anywhere;
+//! the dashboard shows it once with a TTL.
 //!
 //! Close handling: X on a console sends CTRL_CLOSE_EVENT and
 //! Windows terminates attached processes when the handler
 //! returns. The handler therefore detaches (FreeConsole),
-//! allocates a fresh hidden console, reattaches std handles
-//! and exits its own thread without returning (the QEMU
-//! pattern), so the agent survives and the next Open terminal
-//! shows the new console. Logs before the close are gone with
-//! the old console, same as closing any terminal. If the hack
-//! ever fails on a future Windows, the watchdog revives the
-//! agent hidden, since no stop flag was written.
+//! redirects std handles to the log file and exits its own
+//! thread without returning (the QEMU pattern), so the agent
+//! survives and the next Open terminal allocates a fresh
+//! console. If the hack ever fails on a future Windows, the
+//! watchdog revives the agent hidden, since no stop flag was
+//! written.
 //!
 //! `--console` keeps the console visible for debugging. CLI
 //! modes never reach here and keep their terminal.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
@@ -62,17 +74,18 @@ pub fn no_window(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(windows))]
-pub fn init() {}
+pub fn init(_dir: &std::path::Path) {}
 #[cfg(not(windows))]
 pub fn show() {}
 #[cfg(not(windows))]
 pub fn hide() {}
 
 #[cfg(windows)]
-pub fn init() {
+pub fn init(dir: &std::path::Path) {
     if std::env::args().any(|a| a == "--console") {
         return;
     }
+    *LOG_PATH.lock().unwrap() = Some(dir.join("agent-console.log"));
     win_impl::init();
 }
 
@@ -88,14 +101,14 @@ pub fn hide() {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{ACTIVE, VISIBLE};
+    use super::{ACTIVE, LOG_PATH, VISIBLE};
     use std::sync::atomic::Ordering;
     use windows::core::BOOL;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Console::{
         AllocConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
-        SetConsoleTitleW, SetStdHandle, CTRL_CLOSE_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE,
+        SetConsoleTitleW, SetStdHandle, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
@@ -131,29 +144,75 @@ mod win_impl {
         }
     }
 
+    /// Point stdout/stderr at the log file (append) and stdin
+    /// at NUL, so agent output survives with no console
+    /// allocated and Open terminal can replay it.
+    fn redirect_to_log() {
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
+        };
+        unsafe {
+            if let Ok(nul) = CreateFileW(
+                windows::core::PCWSTR(wide("NUL").as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            ) {
+                let _ = SetStdHandle(STD_INPUT_HANDLE, nul);
+            }
+            let path = LOG_PATH.lock().unwrap().clone();
+            if let Some(path) = path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                // Keep the log bounded: rotate past 1 MB.
+                if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+                    let _ = std::fs::rename(&path, path.with_extension("log.1"));
+                }
+                if let Ok(file) = CreateFileW(
+                    windows::core::PCWSTR(wide(&path.to_string_lossy()).as_ptr()),
+                    FILE_APPEND_DATA.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    let _ = SetStdHandle(STD_OUTPUT_HANDLE, file);
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, file);
+                }
+            }
+        }
+    }
+
     fn setup_console() {
         unsafe {
             let title = wide("muse-pc-use terminal");
             let _ = SetConsoleTitleW(windows::core::PCWSTR(title.as_ptr()));
             let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
-            let hwnd = GetConsoleWindow();
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
         }
-        VISIBLE.store(false, Ordering::SeqCst);
     }
 
     extern "system" fn ctrl_handler(event: u32) -> BOOL {
+        if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+            // Shown console is a log view, not a shell: Ctrl+C
+            // must not kill the agent. Tray Exit stops it.
+            return BOOL(1);
+        }
         if event == CTRL_CLOSE_EVENT {
             unsafe {
-                // Detach from the closing console, allocate a
-                // fresh hidden one, never return: returning
-                // lets Windows terminate the process.
+                // Detach from the closing console back to the
+                // log file, never return: returning lets
+                // Windows terminate the process. No AllocConsole
+                // here, so no flash and no Windows Terminal
+                // window to fight; Open terminal allocates.
                 let _ = FreeConsole();
-                let _ = AllocConsole();
-                attach_std();
-                setup_console();
+                redirect_to_log();
+                VISIBLE.store(false, Ordering::SeqCst);
                 windows::Win32::System::Threading::ExitThread(0);
             }
         }
@@ -163,27 +222,28 @@ mod win_impl {
     pub fn init() {
         unsafe {
             let hwnd = GetConsoleWindow();
-            if hwnd.0.is_null() {
-                // Spawned CREATE_NO_WINDOW: no console yet.
-                if AllocConsole().is_err() {
-                    return;
-                }
-                attach_std();
-            } else {
-                // Shared with a launching terminal: take our
-                // own console instead of hiding theirs.
+            if !hwnd.0.is_null() {
                 let mut pids = [0u32; 8];
                 let count = GetConsoleProcessList(&mut pids);
                 if count > 1 {
+                    // Shared with a launching terminal: leave
+                    // theirs alone, detach to the log file.
                     let _ = FreeConsole();
-                    if AllocConsole().is_err() {
-                        return;
-                    }
-                    attach_std();
+                    redirect_to_log();
+                } else {
+                    // Our own console from a shortcut launch:
+                    // keep it allocated, just hide it.
+                    setup_console();
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+            } else {
+                // Spawned CREATE_NO_WINDOW: allocate nothing,
+                // output goes to the log file until the user
+                // opens the terminal from the tray.
+                redirect_to_log();
             }
-            setup_console();
         }
+        VISIBLE.store(false, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
     }
 
@@ -196,12 +256,33 @@ mod win_impl {
 
     pub fn show() {
         unsafe {
-            let hwnd = GetConsoleWindow();
+            let mut hwnd = GetConsoleWindow();
             if hwnd.0.is_null() {
-                return;
+                if AllocConsole().is_err() {
+                    return;
+                }
+                attach_std();
+                setup_console();
+                hwnd = GetConsoleWindow();
+                // Replay the log tail so the terminal opens
+                // with history, not a blank window.
+                let path = LOG_PATH.lock().unwrap().clone();
+                if let Some(path) = path {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        let tail: String = text
+                            .chars()
+                            .skip(text.chars().count().saturating_sub(16_000))
+                            .collect();
+                        print!("{tail}");
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
+                }
             }
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
         VISIBLE.store(true, Ordering::SeqCst);
     }
@@ -210,7 +291,13 @@ mod win_impl {
         unsafe {
             let hwnd = GetConsoleWindow();
             if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                // Detach instead of ShowWindow(SW_HIDE): under
+                // Windows Terminal the visible window is not
+                // the console window, so hiding ours can leave
+                // theirs on screen. Detach closes both, output
+                // continues into the log file.
+                let _ = FreeConsole();
+                redirect_to_log();
             }
         }
         VISIBLE.store(false, Ordering::SeqCst);

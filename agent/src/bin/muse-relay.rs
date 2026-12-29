@@ -928,6 +928,13 @@ mod tests {
 
     fn raw(port: u16, request: &str) -> String {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // A stuck relay must fail the test, not hang CI forever.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(35)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut out = String::new();
         let _ = stream.read_to_string(&mut out);
@@ -1090,11 +1097,23 @@ mod tests {
             "GET /agent/poll HTTP/1.1\r\nHost: x\r\nX-Relay-Token: test-token-123456\r\nX-Agent-Id: pc1\r\nConnection: close\r\n\r\n".into(),
         )
         .await;
-        for leaked in ["pairing-secret", "outer-secret", "health", "authorization"] {
+        // Never substring-search the raw poll for plaintext words:
+        // base64 ciphertext can randomly spell "health" or "ok",
+        // which made this test flaky in CI. Markers with a hyphen
+        // cannot appear in standard base64; the rest is checked
+        // on the parsed job fields.
+        for leaked in ["pairing-secret", "outer-secret"] {
             assert!(!poll.contains(leaked), "{leaked} leaked to relay: {poll}");
         }
         let job: Job = serde_json::from_str(poll.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(job.path, "/sealed");
+        assert!(
+            job.headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")),
+            "authorization header crossed in clear: {:?}",
+            job.headers
+        );
         let queued: sealed::Envelope = serde_json::from_str(&job.body).unwrap();
         let (inner, opened) = sealed::open_request(&private, "pc1", &queued).unwrap();
         assert_eq!(inner.path, "/v1/tools/health");
@@ -1117,7 +1136,7 @@ mod tests {
         assert!(respond.contains("204"), "{respond}");
         let client = client.await.unwrap();
         assert!(
-            !client.contains("ok"),
+            !client.contains("{\"ok\":true}"),
             "response plaintext leaked: {client}"
         );
         let envelope: sealed::Envelope =

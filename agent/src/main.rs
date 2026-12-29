@@ -679,10 +679,21 @@ fn main() {
         watchdog::run(&config_dir(), port, wait);
     }
 
-    // Tray console: detach from the real console into a hidden
-    // log window before any agent-mode print. CLI and watchdog
+    // A watchdog respawn must not undo an intentional Exit that
+    // landed between the watchdog decision and this start: the
+    // stop flag wins and this copy exits without clearing it.
+    // A manual launch has no --supervised and re-arms as before.
+    if args.iter().any(|a| a == "--supervised")
+        && watchdog::stop_flag_active(&config_dir(), server::now_unix())
+    {
+        return;
+    }
+
+    // Tray console: no console allocated at start, output to
+    // the log file until tray Open terminal. CLI and watchdog
     // modes returned above and keep their terminal.
-    console::init();
+    let dir = config_dir();
+    console::init(&dir);
 
     #[cfg(windows)]
     win::init_dpi();
@@ -691,7 +702,6 @@ fn main() {
         std::process::exit(0);
     }
     update::cleanup_old_exes();
-    let dir = config_dir();
     let (config, config_path, pairing_key) = match load_or_create_config(&dir) {
         Ok(v) => v,
         Err(e) => {
@@ -716,15 +726,11 @@ fn main() {
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(config.port);
 
-    if let Some(key) = &pairing_key {
-        if console::is_active() {
-            // The log window must never retain the key; the
-            // dashboard shows it once with a TTL instead.
-            println!("Pairing key created: open the dashboard Pairing section to copy it once.");
-        } else {
-            println!("Pairing key, shown once, copy it into the Muse connector card:");
-            println!("{key}");
-        }
+    if pairing_key.is_some() {
+        // Never print the key to any console: AllocConsole can
+        // fail or Windows Terminal can retain scrollback, and a
+        // fail-open print leaks it. Dashboard shows it once.
+        println!("Pairing key created: open the dashboard Pairing section to copy it once.");
     }
 
     // Fail closed: without real randomness there is no CSRF
@@ -896,8 +902,16 @@ fn main() {
             },
             move || {
                 // Tray Quit is an intentional stop: flag it so
-                // the watchdog exits instead of reviving us.
-                watchdog::request_stop(&quit_dir);
+                // the watchdog exits instead of reviving us. On
+                // write failure stay alive: exiting anyway would
+                // be read as a crash and respawned.
+                match watchdog::request_stop(&quit_dir) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("muse-pc-use: Exit not applied, stop flag write failed: {e}");
+                        false
+                    }
+                }
             },
         );
     }

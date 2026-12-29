@@ -3976,12 +3976,24 @@ pub(crate) fn handle_with_origin(
             "/dashboard/stop" => {
                 // Intentional stop: flag first so the watchdog
                 // exits instead of reviving the agent, then exit.
-                watchdog::request_stop(&state.agent_dir);
-                state.log("dashboard", "stop agent and watchdog", "ok");
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(700));
-                    std::process::exit(0);
-                });
+                // A failed flag write keeps the agent alive and
+                // says so, instead of exiting into a respawn.
+                match watchdog::request_stop(&state.agent_dir) {
+                    Ok(()) => {
+                        state.log("dashboard", "stop agent and watchdog", "ok");
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(700));
+                            std::process::exit(0);
+                        });
+                    }
+                    Err(e) => {
+                        state.log(
+                            "dashboard",
+                            &format!("stop not applied, stop flag write failed: {e}"),
+                            "error",
+                        );
+                    }
+                }
             }
             "/dashboard/timeline-thumbs" => {
                 // Opt-in thumbnail capture, persisted in config

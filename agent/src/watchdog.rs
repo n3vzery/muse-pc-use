@@ -171,11 +171,40 @@ fn flag_fresh(path: &Path, now: u64, max_age_secs: u64) -> bool {
     now.saturating_sub(modified.as_secs()) <= max_age_secs
 }
 
-pub fn write_flag(path: &Path) {
+/// Atomic flag write: temp file in the same directory, fsync,
+/// rename over the target. A plain fs::write truncates the live
+/// flag first, and a watchdog reading it mid-write saw an empty
+/// file, called it stale and deleted the intentional stop.
+pub fn write_flag_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::write(path, format!("{}\n", now_unix()));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Windows rename cannot replace an existing file in
+            // some states; one remove-and-retry, still atomic
+            // enough because readers treat a fresh missing or
+            // unparseable flag conservatively.
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path).map_err(|_| e)
+        }
+    }
+}
+
+pub fn write_flag(path: &Path) {
+    let _ = write_flag_atomic(path, &format!("{}\n", now_unix()));
 }
 
 /// Agent startup: a manual launch is intent to run, so clear the
@@ -290,6 +319,17 @@ pub fn stop_flag_active(dir: &Path, now: u64) -> bool {
         return false;
     };
     if stop_flag_is_stale(&contents, &current_boot_id(), now) {
+        // A fresh unparseable flag is a write in flight or a
+        // torn read, not a previous boot leftover: honor it and
+        // let a later poll re-read the finished contents.
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|t| now.saturating_sub(t.as_secs()) <= 10);
+        if fresh && contents.trim().is_empty() {
+            return true;
+        }
         let _ = std::fs::remove_file(&path);
         log_line(
             dir,
@@ -306,12 +346,28 @@ pub fn stop_flag_active(dir: &Path, now: u64) -> bool {
 /// carries this boot id, so it stops supervision for this boot
 /// only; after a reboot autostart wins again unless the user
 /// stops it again. Starting the agent by hand also re-arms.
-pub fn request_stop(dir: &Path) {
+pub fn request_stop(dir: &Path) -> std::io::Result<()> {
+    // Errors propagate: callers must not exit on a failed flag
+    // write, or the watchdog reads the exit as a crash and
+    // respawns the agent the user just told to stop.
     let path = stop_flag(dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let contents = format!("{}\n{}\n", now_unix(), current_boot_id());
+    let mut last = None;
+    for _ in 0..5 {
+        match write_flag_atomic(&path, &contents) {
+            Ok(()) => {
+                // Read back: an AV lock or a racing clear must
+                // not turn Exit into a silent respawn.
+                if std::fs::read_to_string(&path).is_ok_and(|c| c == contents) {
+                    return Ok(());
+                }
+                last = Some(std::io::Error::other("stop flag read-back mismatch"));
+            }
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = std::fs::write(path, format!("{}\n{}\n", now_unix(), current_boot_id()));
+    Err(last.expect("five attempts ran"))
 }
 
 /// Short pause while the agent relaunches itself (elevated
@@ -957,7 +1013,14 @@ pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
                     dir,
                     &format!("{reason} (restart {} total)", policy.restart_count),
                 );
-                match spawn_detached(&exe, &["--wait-port"]) {
+                // Recheck immediately before respawn: Exit may have
+                // landed during the health poll above.
+                if stop_flag_active(dir, now_unix()) {
+                    log_line(dir, "watchdog stop flag seen before respawn, exiting");
+                    write_status_stopped(dir, &policy, now_unix());
+                    std::process::exit(0);
+                }
+                match spawn_detached(&exe, &["--wait-port", "--supervised"]) {
                     Ok(()) => log_line(dir, "agent restart spawned"),
                     Err(e) => log_line(dir, &format!("agent restart spawn failed: {e}")),
                 }
@@ -974,7 +1037,11 @@ pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
         write_status(dir, &policy, now);
         // An update swapped the exe under this watchdog: hand over
         // to the new binary so supervision code stays current.
-        if healthy && stamp_at_start.is_some() && exe_stamp(&exe) != stamp_at_start {
+        if healthy
+            && !stop_flag_active(dir, now_unix())
+            && stamp_at_start.is_some()
+            && exe_stamp(&exe) != stamp_at_start
+        {
             log_line(dir, "exe changed on disk, handing over to new watchdog");
             let port_arg = port.to_string();
             let _ = spawn_detached(
@@ -1115,6 +1182,25 @@ mod tests {
         assert_eq!(p.on_poll(15, false, true, false), Action::ExitStop);
         // Stop wins over an update pause too.
         assert_eq!(p.on_poll(30, false, true, true), Action::ExitStop);
+    }
+
+    #[test]
+    fn request_stop_roundtrip_and_fresh_empty_flag_honored() {
+        let dir =
+            std::env::temp_dir().join(format!("muse-pc-use-stop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        request_stop(&dir).unwrap();
+        assert!(stop_flag_active(&dir, now_unix()));
+        // A fresh empty flag is a torn write, honored not deleted.
+        std::fs::write(stop_flag(&dir), "").unwrap();
+        assert!(stop_flag_active(&dir, now_unix()));
+        assert!(stop_flag(&dir).exists());
+        // Write errors propagate instead of exiting into respawn.
+        let file_dir = dir.join("not-a-dir");
+        std::fs::write(&file_dir, "x").unwrap();
+        assert!(request_stop(&file_dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
