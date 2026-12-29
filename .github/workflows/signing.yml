@@ -33,7 +33,7 @@ jobs:
 
       - name: Upload unsigned artifact
         id: upload-unsigned
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: muse-host-agent-unsigned
           path: agent/target/x86_64-pc-windows-msvc/release/muse-host-agent.exe
