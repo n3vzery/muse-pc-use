@@ -662,9 +662,13 @@ impl Backend {
                     return Err(format!("sandbox prepare: {e}"));
                 }
             };
-            let spec = crate::sandbox::SpawnSpec::new("powershell.exe")
+            let mut spec = crate::sandbox::SpawnSpec::new("powershell.exe")
                 .args(["-NoLogo", "-NoProfile"])
                 .cwd(cwd.to_path_buf());
+            // CREATE_NO_WINDOW breaks the pseudoconsole: the
+            // ConPTY attribute is the child's console and no
+            // window is created for it.
+            spec.extra_creation_flags = 0;
             let spawned = prepared.spawn_with_startup(
                 &spec,
                 &mut startup.StartupInfo,
