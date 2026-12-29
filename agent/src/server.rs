@@ -984,7 +984,6 @@ pub(crate) fn check_dashboard_write_parts(
         let allowed = [
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
-            format!("http://[::1]:{port}"),
         ];
         // Some browsers send Origin: null for a local page while
         // still proving same-origin via Sec-Fetch-Site. Accept
@@ -2910,7 +2909,10 @@ pub(crate) fn handle_with_origin(
     if method == "GET" && path == "/" && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
         expire_shown_keys(&mut state);
-        return HttpResponse::html(dashboard_html(&mut state));
+        let notice = query_value(&request.url, "dashboard_write")
+            .filter(|v| v == "forbidden")
+            .map(|_| "That dashboard action was rejected (origin or CSRF check). Reload the page and try again; nothing was applied.");
+        return HttpResponse::html(dashboard_html_notice(&mut state, notice));
     }
     // Timeline replay, local dashboard only: the guard above
     // already 404s relay and remote traffic on /dashboard/*,
@@ -2994,8 +2996,20 @@ pub(crate) fn handle_with_origin(
             check_dashboard_write_parts(port, &csrf_token, request, &check_form)
         {
             // A browser form must never land on a raw JSON page;
-            // the JS timeline-undo fetch keeps its 403 JSON.
-            if path == "/dashboard/timeline-undo" {
+            // fetch callers keep their 403 JSON so success logic
+            // never runs on a rejection.
+            let is_fetch = path == "/dashboard/timeline-undo"
+                || header_value(request, "sec-fetch-mode")
+                .map(|v| !v.trim().eq_ignore_ascii_case("navigate"))
+                .unwrap_or(false)
+                || header_value(request, "accept")
+                    .map(|v| v.contains("application/json"))
+                    .unwrap_or(false);
+            {
+                let mut state = state_mutex.lock().unwrap();
+                state.log("dashboard", &format!("write rejected {path}"), "error");
+            }
+            if is_fetch {
                 return json_response(status, body);
             }
             return HttpResponse::redirect("/?dashboard_write=forbidden");
@@ -3060,6 +3074,14 @@ pub(crate) fn handle_with_origin(
             // are privilege writes; Pause and guide-on are safe
             // direction and never need the PIN.
             || ((path == "/dashboard/pause" || path == "/dashboard/guide")
+                && form_value(&body_text, "enabled").as_deref() != Some("1"))
+            || (path == "/dashboard/control"
+                && matches!(
+                    form_value(&body_text, "action").as_deref(),
+                    Some("allow") | Some("return")
+                ))
+            || (path == "/dashboard/control"
+                && form_value(&body_text, "action").as_deref() == Some("overlay")
                 && form_value(&body_text, "enabled").as_deref() != Some("1"));
         let pin_unlocked = state
             .owner_pin_unlocked_until
@@ -5844,7 +5866,7 @@ mod tests {
             TransportOrigin::LocalDashboard,
         );
         assert_eq!(denied.status, 303);
-        assert!(!denied.body.contains("cross-origin"));
+        assert!(denied.headers.iter().any(|(k, v)| k == "Location" && v == "/?dashboard_write=forbidden"));
         assert_eq!(
             post("/dashboard/pause", "csrf=test-csrf&enabled=1").status,
             303

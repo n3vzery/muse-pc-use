@@ -722,6 +722,9 @@ pub(crate) fn client_keys_html(state: &State, csrf: &str) -> String {
 }
 
 pub(crate) fn dashboard_html(state: &mut State) -> String {
+    dashboard_html_notice(state, None)
+}
+pub(crate) fn dashboard_html_notice(state: &mut State, notice: Option<&str>) -> String {
     let csrf = state.csrf_token.clone();
     let mode = state.effective_mode();
     let mode_label = match mode.as_str() {
@@ -792,18 +795,22 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         ),
         (false, false) => String::new(),
     };
-    let overlay_state = crate::overlay::health_value()["control_session"]
-        .as_str()
-        .unwrap_or("idle")
-        .to_string();
-    let control_buttons = match overlay_state.as_str() {
-        "pending_allow" => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"allow\"><button type=\"submit\">Allow control</button></form><form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"deny\"><button type=\"submit\">Deny</button></form>"),
-        "agent_controlling" => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"take\"><button type=\"submit\">Take control</button></form>"),
-        "user_took_control" => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"return\"><button type=\"submit\">Return control</button></form>"),
-        _ => String::new(),
+    let overlay_session = crate::overlay::snapshot().1;
+    let overlay_state = match overlay_session {
+        crate::overlay::Session::Idle => "idle",
+        crate::overlay::Session::Pending => "waiting for Allow",
+        crate::overlay::Session::Active => "Muse agent is controlling",
+        crate::overlay::Session::TakenOver => "you have control",
     };
+    let control_buttons = match overlay_session {
+        crate::overlay::Session::Pending => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"allow\"><button type=\"submit\">Allow control</button></form><form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"deny\"><button type=\"submit\">Deny</button></form>"),
+        crate::overlay::Session::Active => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"take\"><button type=\"submit\">Take control</button></form>"),
+        crate::overlay::Session::TakenOver => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"return\"><button type=\"submit\">Return control</button></form>"),
+        crate::overlay::Session::Idle => String::new(),
+    };
+    let notice_html = notice.map(|n| format!("<p class=\"safety-banner\" role=\"alert\">{}</p>", escape_html(n))).unwrap_or_default();
     let safety_html = format!(
-        "{safety_banner}\
+        "{notice_html}{safety_banner}\
          <div class=\"row\">\
          <form method=\"post\" action=\"/dashboard/pause\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\

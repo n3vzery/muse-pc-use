@@ -29,6 +29,7 @@ pub struct Control {
     pub y: i32,
     pub visible_until: Option<Instant>,
     pub thread_started: bool,
+    pub granted: bool,
 }
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
@@ -40,6 +41,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
     y: 0,
     visible_until: None,
     thread_started: false,
+    granted: false,
 });
 
 pub fn set_enabled(enabled: bool) {
@@ -92,6 +94,7 @@ pub fn ensure_session(mode: &str, turbo_persistent: bool) -> Result<(), (&'stati
             Session::Pending => {}
             Session::Idle => {
                 if !prompt_required(mode, turbo_persistent) {
+                    c.granted = true;
                     c.session = Session::Active;
                     c.status = "controlling".to_string();
                     ensure_thread(&mut c);
@@ -121,10 +124,12 @@ pub fn ensure_session(mode: &str, turbo_persistent: bool) -> Result<(), (&'stati
         }
         if let Some(allowed) = c.decision.take() {
             if allowed {
+                c.granted = true;
                 c.session = Session::Active;
                 c.status = "controlling".to_string();
                 return Ok(());
             }
+            c.granted = false;
             c.session = Session::Idle;
             c.status = "denied by user".to_string();
             return Err((
@@ -167,13 +172,19 @@ pub fn take_control() {
 pub fn return_control() {
     let mut c = CONTROL.lock().unwrap();
     if c.session == Session::TakenOver {
-        c.session = Session::Active;
-        c.status = "controlling".to_string();
+        if c.granted {
+            c.session = Session::Active;
+            c.status = "controlling".to_string();
+        } else {
+            c.session = Session::Idle;
+            c.status = "waiting for Allow".to_string();
+        }
         ensure_thread(&mut c);
     }
 }
 pub fn end_session() {
     let mut c = CONTROL.lock().unwrap();
+    c.granted = false;
     c.session = Session::Idle;
     c.decision = None;
     c.status.clear();

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.2
+
+### Fixed
+- Rejected dashboard writes show a banner and are logged;
+  fetch callers keep 403 JSON, forms redirect with notice.
+- Pending then Take then Return no longer grants control
+  without Allow. Owner PIN gates Allow, Return, overlay off.
+
 ## v1.1.1
 
 ### Fixed
