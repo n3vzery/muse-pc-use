@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.5
+
+### Fixed
+- Child spawns get null stdin by default: inherited dead
+  console stdin made PowerShell spawns fail with os error 50
+  after tray detach, which broke self-update from v1.1.3.
+
 ## v1.1.4
 
 ### Fixed

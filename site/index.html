@@ -51,7 +51,7 @@ footer{padding:32px 0 48px;border-top:1px solid var(--line);color:var(--mut);fon
 </head>
 <body>
 <div class="wrap">
-<header><div class="logo">muse<span>-pc-use</span></div><div class="pill">v1.1.4 · Windows · MIT</div></header>
+<header><div class="logo">muse<span>-pc-use</span></div><div class="pill">v1.1.5 · Windows · MIT</div></header>
 
 <div class="hero">
 <h1>Your agent.<br>Your <em>Windows PC</em>.</h1>
@@ -77,12 +77,12 @@ footer{padding:32px 0 48px;border-top:1px solid var(--line);color:var(--mut);fon
 <h2>Install, then connect</h2>
 <p class="lead">The command above is step one, not the whole setup. Tailscale is required for a cloud agent to reach the PC; a client on the same PC can skip it and use loopback.</p>
 <ol class="steps">
-<li><b>Run the installer</b> in PowerShell. It is pinned to v1.1.4 and its SHA-256 (filled in on main after the release build; while empty it refuses to run). The exe is unsigned, the SignPath application has not been submitted, so SmartScreen warns: More info, Run anyway.</li>
+<li><b>Run the installer</b> in PowerShell. It is pinned to v1.1.5 and its SHA-256 (filled in on main after the release build; while empty it refuses to run). The exe is unsigned, the SignPath application has not been submitted, so SmartScreen warns: More info, Run anyway.</li>
 <li><b>Know the side effects:</b> installs to <code>%LOCALAPPDATA%\muse-pc-use</code>, creates a desktop shortcut, enables HKCU Run autostart for the watchdog (clearing a StartupApproved block), starts the agent hidden and detached, and opens the dashboard in your browser. Upgrades stop the running agent and back up the previous exe first.</li>
 <li><b>Pick a mode</b> in the dashboard that opens. Observe is a read-only first trial, Approve is the default.</li>
 <li><b>Install Tailscale</b>, log in, approve the agent device in your tailnet, then run <code>tailscale serve --bg http://127.0.0.1:8765</code> once. The dashboard Connection checklist shows each step live.</li>
 <li><b>Pair a key:</b> create a scoped client key in the dashboard Keys panel (read, gui, files, shell, admin or full) and paste it into the connector card only, never in chat. The master pairing key is full access. Keys have no expiry, so revoke or rotate them when done.</li>
-<li><b>Verify:</b> the first health call should report version 1.1.4 and your chosen mode. The way out is one uninstall command in the README.</li>
+<li><b>Verify:</b> the first health call should report version 1.1.5 and your chosen mode. The way out is one uninstall command in the README.</li>
 </ol>
 </section>
 

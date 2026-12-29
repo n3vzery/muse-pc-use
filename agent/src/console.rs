@@ -48,6 +48,10 @@ pub fn health_value() -> serde_json::Value {
 /// CREATE_NO_WINDOW for child spawns: agent commands must
 /// never flash a terminal window on screen.
 pub fn no_window(cmd: &mut std::process::Command) {
+    // Inherited stdin can be a dead console handle after
+    // detach and CreateProcess fails with os error 50.
+    // Callers that need stdin set it after this call.
+    cmd.stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
