@@ -94,9 +94,9 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 The installer is pinned to one concrete release (the `$PinnedVersion`
 variable at the top of install.ps1, currently v1.0.0) and to that
 release's SHA-256 (`$PinnedSha256` in the same script, filled
-in a follow-up commit on main after the release build; while
-that placeholder is empty the pinned install refuses to run
-and installs nothing). It never takes
+from the published release exe; while that placeholder is
+empty in a future release tag the pinned install refuses to
+run and installs nothing). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
 install.ps1 and run it with `-Version vX.Y.Z`; the hash then comes from
