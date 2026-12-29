@@ -2,6 +2,8 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+fn default_true() -> bool { true }
+
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Config {
     pub(crate) port: u16,
@@ -33,6 +35,9 @@ pub(crate) struct Config {
     /// back into executions. Dashboard only, never via the API.
     #[serde(default)]
     pub(crate) guide_mode: bool,
+    /// Agent cursor overlay (v1.1.0), default on for GUI actions.
+    #[serde(default = "default_true")]
+    pub(crate) overlay_enabled: bool,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     pub(crate) key_hash: String,
     /// Folders Muse may access. Hard deny rules apply inside them too.
@@ -419,6 +424,7 @@ pub(crate) fn load_or_create_config(
         elevated_opt_in: false,
         paused: false,
         guide_mode: false,
+        overlay_enabled: true,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
@@ -491,6 +497,7 @@ mod tests {
             elevated_opt_in: false,
             paused: false,
             guide_mode: false,
+        overlay_enabled: true,
             key_hash: sha256_hex("test-key"),
             allowlist: Vec::new(),
             autostart_asked: false,

@@ -18,6 +18,7 @@ mod hooks;
 mod jobs;
 mod keys;
 mod mcp;
+mod overlay;
 mod patch;
 mod perf;
 mod plan;
@@ -721,6 +722,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    crate::overlay::set_enabled(config.overlay_enabled);
     let restored_paused = config.paused;
     let restored_guide_mode = config.guide_mode;
     if restored_paused || restored_guide_mode {
@@ -907,6 +909,7 @@ mod tests {
             elevated_opt_in: false,
             paused: false,
             guide_mode: false,
+            overlay_enabled: true,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("old-key"),

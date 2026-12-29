@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.1.0
+
+### Added
+- Muse agent cursor overlay (AnyDesk style): a click-through
+  topmost label follows agent GUI actions (click, typing,
+  scroll, move) and hides after 1.5 s idle. Excluded from
+  screenshots where Windows allows (WDA_EXCLUDEFROMCAPTURE).
+  Dashboard toggle, on by default.
+- Control session: the first GUI action asks Allow in the
+  overlay pill and dashboard (120 s wait, Deny blocks GUI
+  until the next request). Turbo with the persistent
+  checkbox acts immediately with no prompt, overlay only.
+- Take control back any time: overlay pill button, dashboard
+  button, or Ctrl+Alt+M. GUI input then refuses with
+  paused_by_user until Return control. Reads, files and
+  shell keep running. Health reports overlay/control state.
+- Honest limits: the overlay may not show over exclusive
+  fullscreen games or the UAC secure desktop.
+
 ## v1.0.1
 
 ### Fixed

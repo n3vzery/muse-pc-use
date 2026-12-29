@@ -1366,6 +1366,7 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         "mode": state.effective_mode(),
         "paused": state.paused,
         "guide_mode": state.guide_mode,
+        "overlay": crate::overlay::health_value(),
         "dry_run": {"per_call_param": "dry_run", "guide_mode_forces_dry_run": state.guide_mode},
         "readiness": {
             "ready": readiness["ready"],
@@ -2402,6 +2403,18 @@ fn execute_tool_inner(
     } else {
         None
     };
+    // Control session (v1.1.0): first GUI action asks Allow
+    // unless Turbo+persistent; takeover refuses GUI input.
+    if safety::pausable(tool, body) && mode_now != "observe" {
+        let turbo_persistent = state_mutex.lock().unwrap().config.turbo_persistent;
+        if let Err((code, message)) = crate::overlay::ensure_session(&mode_now, turbo_persistent) {
+            let mut state = state_mutex.lock().unwrap();
+            state.log(tool, &summary, code);
+            tl(&state, "tool", Some(tool), &summary, code);
+            return Err(fail(409, code, message));
+        }
+        crate::overlay::note_action(tool, body);
+    }
     let mut result = run_tool(
         tool,
         body,
@@ -3166,6 +3179,25 @@ pub(crate) fn handle_with_origin(
                     bump_batch_epoch();
                 }
                 refresh_readiness(&mut state);
+            }
+            "/dashboard/control" => {
+                match form_value(&body_text, "action").as_deref() {
+                    Some("allow") => crate::overlay::allow(),
+                    Some("deny") => crate::overlay::deny(),
+                    Some("take") => crate::overlay::take_control(),
+                    Some("return") => crate::overlay::return_control(),
+                    Some("overlay") => {
+                        let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
+                        let mut config = state.config.clone();
+                        config.overlay_enabled = enabled;
+                        if save_or_notice(&mut state, &config).is_ok() {
+                            state.config = config;
+                            crate::overlay::set_enabled(enabled);
+                        }
+                    }
+                    _ => {}
+                }
+                state.log("dashboard", "control session updated", "ok");
             }
             "/dashboard/guide" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
@@ -4520,6 +4552,7 @@ mod tests {
             elevated_opt_in: false,
             paused: false,
             guide_mode: false,
+            overlay_enabled: true,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("test-key-0123456789abcdef0123456789"),
