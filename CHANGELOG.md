@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.1
+
+### Fixed
+- Dashboard control buttons match the session state: Allow/Deny
+  only while pending, Take control while agent_controlling,
+  Return control after takeover. No stale Allow in Turbo.
+- Dashboard form writes accept Origin: null with Sec-Fetch-Site
+  same-origin (CSRF still required) and a forbidden form write
+  redirects back to the dashboard instead of raw JSON.
+
 ## v1.1.0
 
 ### Added

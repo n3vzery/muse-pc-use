@@ -980,11 +980,20 @@ pub(crate) fn check_dashboard_write_parts(
     form: &str,
 ) -> Result<(), (u16, String)> {
     if let Some(origin) = header_value(request, "origin") {
+        let normalized = origin.trim().trim_end_matches('/').to_lowercase();
         let allowed = [
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
         ];
-        if !allowed.iter().any(|a| a == origin) {
+        // Some browsers send Origin: null for a local page while
+        // still proving same-origin via Sec-Fetch-Site. Accept
+        // only that exact proof; CSRF token still required.
+        let fetch_same_origin = normalized == "null"
+            && header_value(request, "sec-fetch-site")
+                .map(|v| v.trim().eq_ignore_ascii_case("same-origin"))
+                .unwrap_or(false);
+        if !allowed.iter().any(|a| a == &normalized) && !fetch_same_origin {
             return Err((
                 403,
                 error_json("forbidden", "cross-origin dashboard write", false),
@@ -2984,7 +2993,12 @@ pub(crate) fn handle_with_origin(
         if let Err((status, body)) =
             check_dashboard_write_parts(port, &csrf_token, request, &check_form)
         {
-            return json_response(status, body);
+            // A browser form must never land on a raw JSON page;
+            // the JS timeline-undo fetch keeps its 403 JSON.
+            if path == "/dashboard/timeline-undo" {
+                return json_response(status, body);
+            }
+            return HttpResponse::redirect("/?dashboard_write=forbidden");
         }
         let pin_matches = |pin: &str| {
             !pin_hash.is_empty()
@@ -5791,6 +5805,46 @@ mod tests {
                 TransportOrigin::LocalDashboard,
             )
         };
+        // Origin: null with Sec-Fetch-Site same-origin (some
+        // browsers on a local page) still works with CSRF.
+        let null_origin = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "null"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        assert_eq!(
+            handle_with_origin(
+                &state,
+                &request(
+                    "POST",
+                    "/dashboard/control",
+                    null_origin,
+                    "csrf=test-csrf&action=take"
+                ),
+                TransportOrigin::LocalDashboard,
+            )
+            .status,
+            303
+        );
+        // Cross-site fetch proof never passes, and a browser
+        // form error redirects back instead of raw JSON.
+        let cross = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "https://evil.example"),
+            ("sec-fetch-site", "cross-site"),
+        ];
+        let denied = handle_with_origin(
+            &state,
+            &request(
+                "POST",
+                "/dashboard/control",
+                cross,
+                "csrf=test-csrf&action=allow",
+            ),
+            TransportOrigin::LocalDashboard,
+        );
+        assert_eq!(denied.status, 303);
+        assert!(!denied.body.contains("cross-origin"));
         assert_eq!(
             post("/dashboard/pause", "csrf=test-csrf&enabled=1").status,
             303
