@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.1
+
+### Fixed
+- Dashboard timeline now scrolls inside its own panel
+  (max-height 480px, styled scrollbar) instead of
+  stretching the whole page with 100 events. The kind
+  filter, thumbnails toggle and Refresh stay fixed
+  above the scroll area.
+- Allowlist folders moved to the right column under
+  Watchdog, balancing the dashboard columns.
+
 ## v1.0.0
 
 First stable release. API v1 is the contract (docs/API.md);

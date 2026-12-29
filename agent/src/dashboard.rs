@@ -628,7 +628,7 @@ pub(crate) fn timeline_panel_html(state: &State) -> String {
          <input type=\"checkbox\" id=\"timeline-thumbs\" aria-label=\"Timeline thumbnails\"{checked} \
          onchange=\"setTimelineThumbs(this)\"> {image} Thumbnails</label>\
          <button type=\"button\" class=\"small\" onclick=\"fetchTimeline()\">{refresh} Refresh</button></div>\
-         <div id=\"timeline-list\" class=\"timeline-list\">\
+         <div id=\"timeline-list\" class=\"timeline-list\" tabindex=\"0\" role=\"region\" aria-label=\"Timeline events, scrollable\">\
          <div class=\"muted\">Loading recent actions.</div></div></section>",
         history = icon("history"),
         image = icon("image"),
@@ -1316,16 +1316,17 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
          config) stay denied in every mode, Turbo included. The mode \
          changes only here or in config.json, never through the API.</p></details>\
          <h2 class=\"sub-h\">Approval rules</h2>{approval_rules_html}<h2 class=\"sub-h\">Shell sandbox</h2>{sandbox_html}<h2 class=\"sub-h\">Owner approval PIN</h2>{owner_pin_html}<h2 class=\"sub-h\">Hooks</h2>{hooks_html}</section>\
-         <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
-         <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
-         Turbo included: .ssh, .gnupg, AppData, credential and key files, \
-         the agent config.</p></section></div>\
+         </div>\
          <div class=\"stack\">\
          <section class=\"panel\" id=\"conn-panel\"><h2>{} Connection</h2>\
          <div id=\"tailscale-status\">{tailscale_html}</div>{relay_html}{tunnel_html}</section>\
          <section class=\"panel\" id=\"pair-panel\"><h2>{} Keys</h2>{rotate_html}\n         <h2 class=\"sub-h\">Client keys</h2>{client_keys_html}\
          <h2 class=\"sub-h\">{} Autostart</h2>{autostart_html}\
-         <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section></div></div>\
+         <h2 class=\"sub-h\">{} Watchdog</h2>{watchdog_html}</section>\
+         <section class=\"panel\" id=\"allow-panel\"><h2>{} Allowlist folders</h2>{allowlist_html}\
+         <p class=\"muted\">Confines Observe, Approve and Auto. Always denied, \
+         Turbo included: .ssh, .gnupg, AppData, credential and key files, \
+         the agent config.</p></section></div></div>\
          {terminal_html_section}{timeline_html}\
          <div class=\"grid\">{update_html}\
          <section class=\"panel\"><h2>{} Recent actions</h2>\
@@ -1337,11 +1338,11 @@ pub(crate) fn dashboard_html(state: &mut State) -> String {
         state.port,
         if state.watch_active() { "on" } else { "off" },
         icon("shield"),
-        icon("folder"),
         icon("plug"),
         icon("key"),
         icon("power"),
         icon("activity"),
+        icon("folder"),
         icon("activity")
     )
 }
@@ -2209,7 +2210,16 @@ border-radius:14px;padding:13px 14px;margin:10px 0}
 .timeline-controls{align-items:center}
 .timeline-thumbs-label{font-weight:600;font-size:14px}
 .timeline-thumbs-label .ic{width:16px;height:16px}
-.timeline-list{display:flex;flex-direction:column}
+.timeline-list{display:flex;flex-direction:column;max-height:480px;
+overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;
+padding-right:8px;margin-right:-8px;scrollbar-width:thin;
+scrollbar-color:var(--control-line) transparent}
+.timeline-list::-webkit-scrollbar{width:10px}
+.timeline-list::-webkit-scrollbar-track{background:transparent}
+.timeline-list::-webkit-scrollbar-thumb{background:var(--control-line);
+border-radius:8px;border:2px solid var(--panel)}
+.timeline-list::-webkit-scrollbar-thumb:hover{background:var(--muted)}
+.timeline-list:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .timeline-row{display:flex;gap:12px;align-items:flex-start;padding:9px 0;
 border-bottom:1px solid var(--line)}
 .timeline-row:last-child{border-bottom:0}
