@@ -294,6 +294,7 @@ impl SessionManager {
         Ok(serde_json::json!({"ok": true, "name": name, "chars": text.chars().count()}))
     }
 
+    #[cfg(test)]
     pub fn read(&self, name: &str, offset: u64, wait_ms: u64) -> Result<serde_json::Value, String> {
         self.read_page(name, offset, wait_ms, None)
     }
@@ -1157,7 +1158,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1000));
         // Ctrl+C can land before the sleep starts on a slow runner;
         // retry until the prompt comes back.
-        let mut offset = offset;
         for _ in 0..12 {
             manager.interrupt(DEFAULT_SESSION).unwrap();
             let (next, seen) = wait_for_polls(&manager, offset, "PS ", 25);

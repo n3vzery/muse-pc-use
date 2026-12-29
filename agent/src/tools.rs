@@ -490,6 +490,7 @@ pub(crate) fn redacted_command(command: &str) -> String {
 /// glob for shell, parent folder glob for files, exact subject
 /// otherwise. Approving one git command no longer approves all
 /// shell commands for the session.
+#[cfg(test)]
 pub(crate) fn approval_pattern(tool: &str, body: &serde_json::Value) -> String {
     let subject = approval_subject(tool, body);
     match tool {
@@ -1498,6 +1499,7 @@ pub(crate) fn run_tool(
 
 /// Background job and process tools. Mode gating happens in the
 /// caller like run_command; job cwd is allowlist-checked the same.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_job_tool(
     tool: &str,
     body: &serde_json::Value,

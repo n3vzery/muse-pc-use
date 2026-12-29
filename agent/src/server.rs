@@ -564,12 +564,14 @@ fn deny_equivalents(tool: &str, body: &serde_json::Value) -> Vec<(String, String
     out
 }
 
+type DenyPush<'a> = &'a mut dyn FnMut(&mut Vec<(String, String)>, &str, String);
+
 fn deny_equivalents_into(
     tool: &str,
     body: &serde_json::Value,
     depth: usize,
     out: &mut Vec<(String, String)>,
-    push: &mut dyn FnMut(&mut Vec<(String, String)>, &str, String),
+    push: DenyPush,
 ) {
     let subject = approval_subject(tool, body);
     push(out, tool, subject.clone());
@@ -772,10 +774,7 @@ pub(crate) fn approval_gate_plans(
     // above) skip the card. Approve, Observe and any unknown
     // mode string need one, so a typo like "Approve" in the
     // config can never bypass approval.
-    let needs_card = match mode {
-        "auto" if !gui_auto_needs_approval(tool, body) => false,
-        _ => true,
-    };
+    let needs_card = !(mode == "auto" && !gui_auto_needs_approval(tool, body));
     if needs_card {
         // Plan last: budget is spent only when a card would
         // otherwise show. Deny and destructive already returned.
@@ -1533,8 +1532,7 @@ fn checkpoint_ids(agent_dir: &std::path::Path) -> Vec<String> {
 fn new_checkpoint_id(agent_dir: &std::path::Path, before: &[String]) -> Option<String> {
     checkpoint_ids(agent_dir)
         .into_iter()
-        .filter(|id| !before.contains(id))
-        .last()
+        .rfind(|id| !before.contains(id))
 }
 
 /// One query-string field from a request URL, URL-decoded once.
@@ -2708,29 +2706,29 @@ pub(crate) fn handle_mcp(
     match rpc_method {
         "initialize" => {
             let requested = params.get("protocolVersion").and_then(|v| v.as_str());
-            return respond(
+            respond(
                 200,
                 mcp::rpc_result(id, mcp::initialize_result(requested, VERSION)).to_string(),
-            );
+            )
         }
         "server/discover" => {
-            return respond(
+            respond(
                 200,
                 mcp::rpc_result(id, mcp::discover_result(VERSION)).to_string(),
-            );
+            )
         }
         "ping" => {
-            return respond(200, mcp::rpc_result(id, serde_json::json!({})).to_string());
+            respond(200, mcp::rpc_result(id, serde_json::json!({})).to_string())
         }
         "tools/list" => {
-            return respond(
+            respond(
                 200,
                 mcp::rpc_result(id, serde_json::json!({"tools": mcp::tool_definitions().into_iter().filter(|tool| identity.allows_tool_name(tool["name"].as_str().unwrap_or(""))).collect::<Vec<_>>()}))
                     .to_string(),
-            );
+            )
         }
         "resources/list" => {
-            return respond(
+            respond(
                 200,
                 mcp::rpc_result(
                     id,
@@ -2740,7 +2738,7 @@ pub(crate) fn handle_mcp(
             )
         }
         "resources/templates/list" => {
-            return respond(
+            respond(
                 200,
                 mcp::rpc_result(
                     id,
@@ -2809,14 +2807,14 @@ pub(crate) fn handle_mcp(
                     )
                 }),
             };
-            return respond(
+            respond(
                 200,
                 match result {
                     Ok(v) => mcp::rpc_result(id, v).to_string(),
                     Err(f) => mcp::rpc_error(id, -32000, &format!("{}: {}", f.code, f.message))
                         .to_string(),
                 },
-            );
+            )
         }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -2839,13 +2837,13 @@ pub(crate) fn handle_mcp(
             match execute_tool(state_mutex, &identity, name, &arguments) {
                 Ok(value) => {
                     schedule_exit_if_updated(name, &value);
-                    return respond(
+                    respond(
                         200,
                         mcp::rpc_result(id, mcp::tool_result_content(name, value)).to_string(),
-                    );
+                    )
                 }
                 Err(failure) => {
-                    return respond(
+                    respond(
                         200,
                         mcp::rpc_result(
                             id,
@@ -2855,15 +2853,15 @@ pub(crate) fn handle_mcp(
                             )),
                         )
                         .to_string(),
-                    );
+                    )
                 }
             }
         }
         _ => {
-            return respond(
+            respond(
                 404,
                 mcp::rpc_error(id, -32601, &format!("method not found: {rpc_method}")).to_string(),
-            );
+            )
         }
     }
 }
@@ -2872,6 +2870,7 @@ pub(crate) fn handle_mcp(
 /// listener context, then dispatch. Relay traffic must use
 /// handle_with_origin with TransportOrigin::Relay instead, so
 /// its origin comes from code, not from forwarded headers.
+#[cfg(test)]
 pub(crate) fn handle(
     state_mutex: &std::sync::Arc<Mutex<State>>,
     request: &HttpRequest,
@@ -4279,7 +4278,7 @@ pub(crate) fn handle_with_origin(
         return json_response(404, error_json("not_found", "no such route", false));
     }
 
-    return json_response(404, error_json("not_found", "no such route", false));
+    json_response(404, error_json("not_found", "no such route", false))
 }
 
 /// Best-effort Tailscale detection for the dashboard connection
@@ -4452,9 +4451,7 @@ async fn mcp_streaming(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if tool_is_read(&name).is_none() {
-        return None;
-    }
+    tool_is_read(&name)?;
     let arguments = params
         .get("arguments")
         .cloned()
@@ -4537,11 +4534,12 @@ async fn mcp_streaming(
     Some(axum::response::Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response())
 }
 
-pub(crate) static CANCEL_REGISTRY: std::sync::OnceLock<
+type CancelRegistry = std::sync::OnceLock<
     Mutex<
         std::collections::HashMap<(String, String), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     >,
-> = std::sync::OnceLock::new();
+>;
+pub(crate) static CANCEL_REGISTRY: CancelRegistry = std::sync::OnceLock::new();
 
 fn cancel_registry() -> &'static Mutex<
     std::collections::HashMap<(String, String), std::sync::Arc<std::sync::atomic::AtomicBool>>,

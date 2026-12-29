@@ -453,7 +453,7 @@ pub(crate) fn load_or_create_config(
     Ok((config, path, Some(key)))
 }
 
-pub(crate) fn save_config(path: &PathBuf, config: &Config) -> Result<(), String> {
+pub(crate) fn save_config(path: &Path, config: &Config) -> Result<(), String> {
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     atomic_write(path, text.as_bytes()).map_err(|e| format!("write config: {e}"))?;
     // config.json.bak mirrors the config just saved, never the

@@ -110,17 +110,6 @@ impl Perf {
         }
     }
 
-    /// Legacy entry point: no tool name, no approval split.
-    /// The sample lands in the generic tool series and includes
-    /// whatever approval wait the caller measured.
-    pub fn record(&mut self, ms: u64) {
-        self.tool.record(ms);
-    }
-
-    pub fn record_class(&mut self, class: PerfClass, ms: u64) {
-        self.series_mut(class).record(ms);
-    }
-
     /// One health call, measured by the health handler itself.
     /// Until a caller records these, the health series reports
     /// zero samples and null percentiles, not a borrowed value.
@@ -187,7 +176,7 @@ mod tests {
         );
         assert_eq!(p.health_json()["observed_ms"]["health"]["samples"], 0);
         for ms in [10, 20, 30, 100] {
-            p.record(ms);
+            p.tool.record(ms);
         }
         assert_eq!(p.tool.percentile(50), Some(20));
         assert_eq!(p.tool.percentile(95), Some(100));

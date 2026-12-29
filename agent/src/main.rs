@@ -27,6 +27,8 @@ mod relay_client;
 mod resources;
 mod safety;
 mod sandbox;
+// Shared with muse-relay: each bin uses half the module.
+#[allow(dead_code)]
 mod sealed;
 mod server;
 mod stdio_bridge;

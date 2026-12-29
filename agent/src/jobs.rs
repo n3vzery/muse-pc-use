@@ -229,6 +229,7 @@ pub struct JobManager {
 }
 
 impl JobManager {
+    #[cfg(test)]
     pub fn new() -> Self {
         JobManager {
             jobs: Mutex::new(HashMap::new()),
@@ -565,7 +566,7 @@ impl JobManager {
         // the kill also fails, keep the job tracked in memory and
         // name its id, never drop a running process silently.
         if let Err(e) = self.persist() {
-            let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+            let guard_killed = job.guard.as_ref().is_some_and(|g| g.terminate(1));
             let killed = guard_killed || kill_tree(pid);
             let finished = wait_finished(&job, Duration::from_millis(500));
             if killed || finished {
@@ -654,7 +655,7 @@ impl JobManager {
             // claim a cancel that never happened.
             return Ok(status_json(&job));
         }
-        let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+        let guard_killed = job.guard.as_ref().is_some_and(|g| g.terminate(1));
         let killed = guard_killed || kill_tree(job.pid);
         // Honest result: cancelled only when the kill landed or
         // the job finished on its own in the meantime. A failed
@@ -688,7 +689,7 @@ impl JobManager {
         for job in jobs {
             let running = job.state.lock().unwrap().running;
             if running {
-                let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+                let guard_killed = job.guard.as_ref().is_some_and(|g| g.terminate(1));
                 if guard_killed || kill_tree(job.pid) {
                     job.state.lock().unwrap().cancelled = true;
                 }
@@ -779,7 +780,11 @@ fn wait_finished(job: &Job, wait: Duration) -> bool {
 fn kill_tree(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        Command::new("taskkill.exe")
+        {
+            let mut kill = Command::new("taskkill.exe");
+            crate::console::no_window(&mut kill);
+            kill
+        }
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -846,7 +851,9 @@ fn collect_processes() -> Result<Vec<serde_json::Value>, String> {
     let script = "$p = Get-Process; $p | ForEach-Object { \
         [pscustomobject]@{pid=$_.Id; name=$_.ProcessName; \
         memory_bytes=$_.WorkingSet64; cpu_secs=$_.CPU} } | ConvertTo-Json";
-    let output = Command::new(crate::files::shell_program())
+    let mut list_cmd = Command::new(crate::files::shell_program());
+    crate::console::no_window(&mut list_cmd);
+    let output = list_cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .output()

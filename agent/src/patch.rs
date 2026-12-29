@@ -153,6 +153,7 @@ pub struct PatchPlan {
 impl PatchPlan {
     /// Every path the plan touches, writes first then deletes, so
     /// the caller can gate and checkpoint them all before writing.
+    #[cfg(test)]
     pub fn paths(&self) -> Vec<&str> {
         self.writes
             .iter()
@@ -500,6 +501,7 @@ fn validate_patch(patch: &Patch) -> Result<(), String> {
 }
 
 /// Parse and plan in one call. Writes nothing; see module docs.
+#[cfg(test)]
 pub fn plan_patch_text<S: FileSource + ?Sized>(
     text: &str,
     source: &S,

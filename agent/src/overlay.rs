@@ -182,14 +182,6 @@ pub fn return_control() {
         ensure_thread(&mut c);
     }
 }
-pub fn end_session() {
-    let mut c = CONTROL.lock().unwrap();
-    c.granted = false;
-    c.session = Session::Idle;
-    c.decision = None;
-    c.status.clear();
-}
-
 /// Record a GUI action for the cursor overlay.
 pub fn note_action(tool: &str, body: &serde_json::Value) {
     let status = match tool {
@@ -243,7 +235,7 @@ mod win_overlay {
     use super::{allow, deny, return_control, snapshot, take_control, Session, CONTROL, LABEL};
     use std::time::Instant;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, InvalidateRect, CreateSolidBrush, DeleteObject, EndPaint, FillRect, SelectObject,
         SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,

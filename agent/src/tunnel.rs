@@ -77,7 +77,9 @@ fn download_cloudflared(agent_dir: &Path, target: &Path) -> Result<(), String> {
         CLOUDFLARED_URL,
         temp.display().to_string().replace('\'', "''")
     );
-    let mut child = Command::new("powershell.exe")
+    let mut download = Command::new("powershell.exe");
+    crate::console::no_window(&mut download);
+    let mut child = download
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -183,7 +185,9 @@ fn tailscale_program() -> PathBuf {
 /// Run a tailscale probe with a deadline: a hung CLI must not
 /// stall the tunnel supervisor loop that rides this thread.
 fn run_tailscale(args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut child = Command::new(tailscale_program())
+    let mut probe = Command::new(tailscale_program());
+    crate::console::no_window(&mut probe);
+    let mut child = probe
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -281,8 +285,11 @@ pub fn supervise(state_mutex: Arc<Mutex<State>>) {
             }
         };
         let origin = format!("http://127.0.0.1:{port}");
-        let spawned = Command::new(&binary)
+        let mut tunnel_cmd = Command::new(&binary);
+        crate::console::no_window(&mut tunnel_cmd);
+        let spawned = tunnel_cmd
             .args(["tunnel", "--url", &origin, "--no-autoupdate"])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();

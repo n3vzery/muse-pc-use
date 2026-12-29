@@ -176,10 +176,10 @@ pub fn seal_request(
         agent_public,
         &format!("muse-pc-use sealed v{SEALED_VERSION} request {agent_id}"),
     );
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
     let ct = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::try_from(nonce.as_slice()).expect("12 byte nonce"),
             Payload {
                 msg: &plaintext,
                 aad: &aad(agent_id, "request"),
@@ -226,10 +226,10 @@ impl SealedCall {
                 b64(&self.request_nonce)
             ),
         );
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::try_from(nonce.as_slice()).expect("12 byte nonce"),
                 Payload {
                     msg: &unb64(&envelope.ct)?,
                     aad: &aad(agent_id, "response"),
@@ -268,10 +268,10 @@ pub fn open_request(
         &agent_public,
         &format!("muse-pc-use sealed v{SEALED_VERSION} request {agent_id}"),
     );
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::try_from(nonce.as_slice()).expect("12 byte nonce"),
             Payload {
                 msg: &unb64(&envelope.ct)?,
                 aad: &aad(agent_id, "request"),
@@ -312,10 +312,10 @@ impl OpenedCall {
                 b64(&self.request_nonce)
             ),
         );
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::try_from(key.as_slice()).expect("32 byte key"));
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::try_from(nonce.as_slice()).expect("12 byte nonce"),
                 Payload {
                     msg: &plaintext,
                     aad: &aad(agent_id, "response"),

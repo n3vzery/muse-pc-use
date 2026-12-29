@@ -656,6 +656,7 @@ fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         let mut cmd = Command::new(crate::files::shell_program());
+        crate::console::no_window(&mut cmd);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
         cmd
     }
@@ -729,7 +730,9 @@ fn drain_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle
 fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill.exe")
+        let mut kill = Command::new("taskkill.exe");
+        crate::console::no_window(&mut kill);
+        let _ = kill
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -629,7 +629,7 @@ impl SpawnSpec {
             stdout: StdioKind::Piped,
             stderr: StdioKind::Piped,
             extra_env: Vec::new(),
-            extra_creation_flags: 0,
+            extra_creation_flags: if cfg!(windows) { 0x0800_0000 } else { 0 },
         }
     }
 

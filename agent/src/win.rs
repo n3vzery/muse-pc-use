@@ -791,6 +791,7 @@ pub fn create_desktop_shortcut() -> Result<std::path::PathBuf, String> {
             .map_err(|e| format!("shortcut workdir: {e}"))?;
         link.SetIconLocation(PCWSTR(wide(&exe.to_string_lossy()).as_ptr()), 0)
             .map_err(|e| format!("shortcut icon: {e}"))?;
+        let _ = link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE);
         link.SetDescription(PCWSTR(wide("muse-pc-use agent dashboard").as_ptr()))
             .map_err(|e| format!("shortcut description: {e}"))?;
         let persist: IPersistFile = link.cast().map_err(|e| format!("IPersistFile: {e}"))?;
@@ -1278,7 +1279,7 @@ fn relaunch(elevated: bool) -> Result<(), String> {
             windows::core::PCWSTR(file.as_ptr()),
             windows::core::PCWSTR(params.as_ptr()),
             None,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
         )
     };
     // ShellExecuteW returns > 32 on success, an error code otherwise

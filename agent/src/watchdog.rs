@@ -909,6 +909,12 @@ fn config_port(dir: &Path) -> u16 {
 /// Never returns on success; duplicates and stop-flag exits are
 /// clean process exits.
 pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
+    // Autostart launches the watchdog directly; it logs to a
+    // file and must not hang as a visible console at logon.
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Console::FreeConsole();
+    }
     let Some(_singleton) = acquire_singleton(wait) else {
         std::process::exit(0);
     };

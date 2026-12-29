@@ -212,40 +212,7 @@ pub(crate) fn relay_url_allowed(url: &str) -> bool {
     scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn relay_url_https_only() {
-        assert!(super::relay_url_allowed("https://relay.example.com"));
-        assert!(super::relay_url_allowed("http://127.0.0.1:9000"));
-        assert!(!super::relay_url_allowed("http://relay.example.com"));
-        assert!(!super::relay_url_allowed("ftp://relay.example.com"));
-        assert!(!super::relay_url_allowed("http://127.0.0.1@evil.example"));
-        assert!(!super::relay_url_allowed("http://localhost.evil.example"));
-        assert!(!super::relay_url_allowed("https://user@relay.example.com"));
-    }
 
-    #[test]
-    fn request_id_is_url_escaped() {
-        assert_eq!(super::escape_path_segment("42"), "42");
-        assert_eq!(
-            super::escape_path_segment("../respond/1?x=2"),
-            "..%2Frespond%2F1%3Fx%3D2"
-        );
-        assert_eq!(super::escape_path_segment("a b#c"), "a%20b%23c");
-    }
-
-    #[test]
-    fn in_flight_dispatch_is_bounded() {
-        let mut guards = Vec::new();
-        for _ in 0..super::MAX_IN_FLIGHT_JOBS {
-            guards.push(super::InFlightGuard::acquire().expect("slot under cap"));
-        }
-        assert!(super::InFlightGuard::acquire().is_none());
-        guards.pop();
-        assert!(super::InFlightGuard::acquire().is_some());
-    }
-}
 
 /// One relay job: sealed envelope, sealed-only refusal, or the
 /// plaintext path. Sealed inner requests dispatch with the same
@@ -445,4 +412,39 @@ fn save_replay_cache(state: &State) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("replay cache could not be persisted: {e}")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_url_https_only() {
+        assert!(super::relay_url_allowed("https://relay.example.com"));
+        assert!(super::relay_url_allowed("http://127.0.0.1:9000"));
+        assert!(!super::relay_url_allowed("http://relay.example.com"));
+        assert!(!super::relay_url_allowed("ftp://relay.example.com"));
+        assert!(!super::relay_url_allowed("http://127.0.0.1@evil.example"));
+        assert!(!super::relay_url_allowed("http://localhost.evil.example"));
+        assert!(!super::relay_url_allowed("https://user@relay.example.com"));
+    }
+
+    #[test]
+    fn request_id_is_url_escaped() {
+        assert_eq!(super::escape_path_segment("42"), "42");
+        assert_eq!(
+            super::escape_path_segment("../respond/1?x=2"),
+            "..%2Frespond%2F1%3Fx%3D2"
+        );
+        assert_eq!(super::escape_path_segment("a b#c"), "a%20b%23c");
+    }
+
+    #[test]
+    fn in_flight_dispatch_is_bounded() {
+        let mut guards = Vec::new();
+        for _ in 0..super::MAX_IN_FLIGHT_JOBS {
+            guards.push(super::InFlightGuard::acquire().expect("slot under cap"));
+        }
+        assert!(super::InFlightGuard::acquire().is_none());
+        guards.pop();
+        assert!(super::InFlightGuard::acquire().is_some());
+    }
 }

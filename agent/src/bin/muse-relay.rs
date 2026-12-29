@@ -25,6 +25,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+// Shared with the agent: each bin uses half the module.
+#[allow(dead_code)]
 #[path = "../sealed.rs"]
 mod sealed;
 
@@ -489,7 +491,7 @@ async fn agent_poll(
             if relay
                 .queues
                 .get(&agent_id)
-                .map_or(false, |queue| queue.is_empty())
+                .is_some_and(|queue| queue.is_empty())
             {
                 relay.queues.remove(&agent_id);
             }

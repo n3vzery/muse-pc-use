@@ -185,11 +185,8 @@ fn forward(agent: &ureq::Agent, port: u16, key: Option<&str>, line: &str, writer
     if content_type.contains("text/event-stream") {
         let mut reader = BufReader::new(response.body_mut().as_reader());
         let mut saw_final = false;
-        loop {
-            let raw = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
-                Some(Ok(raw)) => raw.trim_end().to_string(),
-                _ => break,
-            };
+        while let Some(Ok(raw)) = read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            let raw = raw.trim_end().to_string();
             let Some(data) = raw.strip_prefix("data:") else {
                 continue;
             };

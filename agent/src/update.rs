@@ -577,7 +577,9 @@ pub fn mark_first_health_ok() {
 #[cfg(windows)]
 fn powershell_to_file(script: &str, timeout_secs: u64) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new("powershell.exe")
+    let mut download = Command::new("powershell.exe");
+    crate::console::no_window(&mut download);
+    let mut child = download
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -677,7 +679,7 @@ fn watchdog_script(
          Log 'watchdog start, waiting for old agent pid {pid}'\n\
          Wait-Process -Id {pid} -Timeout 30\n\
          Log 'old agent exited, starting new agent'\n\
-         Start-Process -FilePath {exe}\n\
+         Start-Process -WindowStyle Hidden -FilePath {exe}\n\
          $ok=$false\n\
          for ($i=0; $i -lt 60; $i++) {{\n\
          \x20 Start-Sleep -Milliseconds 500\n\
@@ -689,7 +691,7 @@ fn watchdog_script(
          Start-Sleep -Milliseconds 500\n\
          Move-Item -Force {exe} {failed}\n\
          Move-Item -Force {old} {exe}\n\
-         Start-Process -FilePath {exe}\n\
+         Start-Process -WindowStyle Hidden -FilePath {exe}\n\
          Log 'rollback started'\n\
          Remove-Item -Force {flag}\n\
          Remove-Item -Force $MyInvocation.MyCommand.Path\n",

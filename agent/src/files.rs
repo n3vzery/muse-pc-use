@@ -374,6 +374,7 @@ fn bounded_children(dir: &Path, cap: usize) -> Option<(Vec<std::fs::DirEntry>, b
 /// List with optional recursion depth (1 = flat, cap 5) and a name
 /// substring filter, so one call can map a small tree instead of
 /// many flat calls. Deny dirs are never descended into.
+#[cfg(test)]
 pub fn list_dir_opts(
     path: &Path,
     depth: usize,
@@ -429,7 +430,7 @@ fn list_dir_capped(
         let total = children.len();
         for (index, entry) in children.into_iter().enumerate() {
             if scanned >= scan_cap
-                || (scanned % 1024 == 0 && scanned > 0 && Instant::now() > deadline)
+                || (scanned.is_multiple_of(1024) && scanned > 0 && Instant::now() > deadline)
             {
                 truncated = true;
                 break 'walk;
@@ -759,6 +760,7 @@ fn checked_edit_result_len(
 /// Validate an exact-string edit and render a small diff preview for
 /// the Approve card. The preview is dashboard-only; it must never be
 /// written to the persisted log (file contents stay out of the log).
+#[cfg(test)]
 pub fn edit_preview(path: &Path, old: &str, new: &str) -> Result<String, String> {
     edit_preview_opts(path, old, new, false)
 }
@@ -812,6 +814,7 @@ fn edit_diff_preview(content: &str, old: &str, new: &str, count: usize) -> Strin
 }
 
 /// Exact string replace, exactly one occurrence, atomic write.
+#[cfg(test)]
 pub fn edit_file(path: &Path, old: &str, new: &str) -> Result<serde_json::Value, String> {
     edit_file_opts(path, old, new, false)
 }
@@ -1078,11 +1081,6 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Name search under a checked root, capped, deny dirs skipped.
-pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
-    search_files_report(root, query).0
-}
-
 /// search_files with the truncation facts: (entries, truncated,
 /// scanned). The scan cap and deadline count entries examined,
 /// so a query matching nothing in a huge tree still stops.
@@ -1117,7 +1115,7 @@ fn search_files_capped(
         let total = children.len();
         for (index, entry) in children.into_iter().enumerate() {
             if scanned >= scan_cap
-                || (scanned % 1024 == 0 && scanned > 0 && Instant::now() > deadline)
+                || (scanned.is_multiple_of(1024) && scanned > 0 && Instant::now() > deadline)
             {
                 truncated = true;
                 break 'walk;
@@ -1462,11 +1460,7 @@ fn history_detail(tool: &str, rest: &str) -> String {
     }
     // The trailing result word is not part of the command.
     let command = match after.rsplit_once(' ') {
-        Some((head, last))
-            if matches!(last, "ok" | "error" | "approved" | "rejected" | "timeout") =>
-        {
-            head
-        }
+        Some((head, "ok" | "error" | "approved" | "rejected" | "timeout")) => head,
         _ => after,
     };
     format!("{prefix}{}", crate::redacted_command(command))
@@ -1618,7 +1612,7 @@ pub fn grep_files_opts(
         }
         for entry in children {
             if entries_scanned >= SCAN_ENTRY_CAP
-                || (entries_scanned % 1024 == 0 && entries_scanned > 0 && Instant::now() > deadline)
+                || (entries_scanned.is_multiple_of(1024) && entries_scanned > 0 && Instant::now() > deadline)
             {
                 truncated = true;
                 break 'walk;
@@ -2198,6 +2192,7 @@ pub fn undo_to(agent_dir: &Path, id: &str) -> Result<serde_json::Value, String> 
 /// only the skipped counter moves. Symlinks not followed, build
 /// and VCS directories skipped by name (mapping one directly as
 /// root still works).
+#[allow(clippy::too_many_arguments)]
 pub fn repo_map(
     root: &Path,
     max_depth: usize,
@@ -2490,6 +2485,29 @@ fn extract_symbols(
         }
     }
     Some((language, lines.len(), symbols, truncated))
+}
+
+
+
+/// Prefer PowerShell 7 (pwsh) when installed: its JSON and error
+/// shapes are saner than Windows PowerShell 5.1. Fallback stays
+/// powershell.exe, which always exists on Windows.
+pub fn shell_program() -> &'static str {
+    pick_shell(pwsh_on_path())
+}
+
+pub fn pick_shell(pwsh_available: bool) -> &'static str {
+    if pwsh_available {
+        "pwsh.exe"
+    } else {
+        "powershell.exe"
+    }
+}
+
+fn pwsh_on_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pwsh.exe").is_file()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -3333,25 +3351,4 @@ mod tests {
             PathBuf::from("proj/a.txt")
         );
     }
-}
-
-/// Prefer PowerShell 7 (pwsh) when installed: its JSON and error
-/// shapes are saner than Windows PowerShell 5.1. Fallback stays
-/// powershell.exe, which always exists on Windows.
-pub fn shell_program() -> &'static str {
-    pick_shell(pwsh_on_path())
-}
-
-pub fn pick_shell(pwsh_available: bool) -> &'static str {
-    if pwsh_available {
-        "pwsh.exe"
-    } else {
-        "powershell.exe"
-    }
-}
-
-fn pwsh_on_path() -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pwsh.exe").is_file()))
-        .unwrap_or(false)
 }

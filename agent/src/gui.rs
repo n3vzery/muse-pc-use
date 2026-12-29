@@ -71,6 +71,7 @@ pub fn scale_rgba(frame: &RawFrame, scale: f64) -> RawFrame {
 /// Monitor origin is physical and may be negative; scale is
 /// percent (100, 125, 150). Rounding is nearest, ties away
 /// from zero via f64 round, matching screenshot scale math.
+#[cfg(test)]
 pub fn logical_to_physical(
     origin_x: i32,
     origin_y: i32,
@@ -285,6 +286,7 @@ pub fn frame_hash(frame: &RawFrame) -> String {
 /// Fraction of pixels that differ by more than a small per-channel
 /// tolerance (8/255, absorbs JPEG-ish noise and dithering). None
 /// when dimensions differ, which is itself a change.
+#[cfg(test)]
 pub fn visual_change_ratio(a: &RawFrame, b: &RawFrame) -> Option<f64> {
     if a.width != b.width || a.height != b.height {
         return None;

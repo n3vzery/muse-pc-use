@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.4
+
+### Fixed
+- Tray Open terminal now shows the real agent console window
+  (v1.1.3 used a custom log window); closing it hides back to
+  the tray and the agent keeps running.
+- Child processes never flash terminal windows:
+  CREATE_NO_WINDOW on shell, hooks, jobs, tunnel, update and
+  sandbox spawns. Watchdog frees its console at logon,
+  elevated relaunch and update restart start hidden, shortcut
+  starts minimized.
+- Zero compiler and clippy warnings on the Windows target:
+  deprecated aes_gcm from_slice replaced, dead code deleted
+  or cfg(test), shared sealed module allowance narrowed to
+  the two bins.
+
 ## v1.1.3
 
 ### Added

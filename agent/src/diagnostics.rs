@@ -114,7 +114,6 @@ struct Checker {
     label: String,
     program: Option<PathBuf>,
     args: Vec<String>,
-    configured: bool,
 }
 
 fn checker_for(config: &DiagnosticsConfig, path: &Path) -> Option<Checker> {
@@ -138,7 +137,6 @@ fn checker_for(config: &DiagnosticsConfig, path: &Path) -> Option<Checker> {
                     None
                 },
                 args: checker.args.clone(),
-                configured: true,
             });
         }
     }
@@ -149,7 +147,6 @@ fn checker_for(config: &DiagnosticsConfig, path: &Path) -> Option<Checker> {
                 label: "builtin:json".into(),
                 program: None,
                 args: vec![],
-                configured: false,
             })
         }
         "py" => {
@@ -194,7 +191,6 @@ fn checker_for(config: &DiagnosticsConfig, path: &Path) -> Option<Checker> {
         label: label.to_string(),
         program: Some(program),
         args,
-        configured: false,
     })
 }
 
@@ -496,7 +492,7 @@ mod tests {
         let path = dir.join("bad.json");
         std::fs::write(&path, "{\n  \"a\": }").unwrap();
         let policy = crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off);
-        let out = diagnose(&DiagnosticsConfig::default(), &[path.clone()], &policy).unwrap();
+        let out = diagnose(&DiagnosticsConfig::default(), std::slice::from_ref(&path), &policy).unwrap();
         assert_eq!(out["status"], "errors");
         assert_eq!(out["files"][0]["diagnostics"][0]["line"], 2);
         std::fs::write(&path, "{\"a\": 1}").unwrap();
