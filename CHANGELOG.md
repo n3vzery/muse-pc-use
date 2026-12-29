@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.3
+
+### Added
+- Tray console: the agent starts hidden in the tray with no
+  console window on the desktop. Tray menu Open terminal shows
+  the log window, its close button hides it back to the tray,
+  and tray Exit stops the agent fully (watchdog stays down).
+  `--console` keeps the old visible console for debugging.
+
 ## v1.1.2
 
 ### Fixed

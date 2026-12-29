@@ -1375,6 +1375,7 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
         "paused": state.paused,
         "guide_mode": state.guide_mode,
         "overlay": crate::overlay::health_value(),
+        "console": crate::console::health_value(),
         "dry_run": {"per_call_param": "dry_run", "guide_mode_forces_dry_run": state.guide_mode},
         "readiness": {
             "ready": readiness["ready"],

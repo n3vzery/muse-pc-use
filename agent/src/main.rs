@@ -10,6 +10,7 @@
 //!   and no CORS headers are ever sent.
 
 mod config;
+mod console;
 mod dashboard;
 mod diagnostics;
 mod files;
@@ -663,6 +664,7 @@ fn main() {
         println!("  --version     print version");
         println!("  --mcp-stdio   MCP stdio bridge to the running agent");
         println!("  --watchdog    supervisor mode, normally spawned by the agent");
+        println!("  --console     keep the visible console instead of the tray terminal");
         return;
     }
     if args.iter().any(|a| a == "--watchdog") {
@@ -674,6 +676,11 @@ fn main() {
         let wait = args.iter().any(|a| a == "--watchdog-wait");
         watchdog::run(&config_dir(), port, wait);
     }
+
+    // Tray console: detach from the real console into a hidden
+    // log window before any agent-mode print. CLI and watchdog
+    // modes returned above and keep their terminal.
+    console::init();
 
     #[cfg(windows)]
     win::init_dpi();
@@ -708,8 +715,14 @@ fn main() {
         .unwrap_or(config.port);
 
     if let Some(key) = &pairing_key {
-        println!("Pairing key, shown once, copy it into the Muse connector card:");
-        println!("{key}");
+        if console::is_active() {
+            // The log window must never retain the key; the
+            // dashboard shows it once with a TTL instead.
+            println!("Pairing key created: open the dashboard Pairing section to copy it once.");
+        } else {
+            println!("Pairing key, shown once, copy it into the Muse connector card:");
+            println!("{key}");
+        }
     }
 
     // Fail closed: without real randomness there is no CSRF

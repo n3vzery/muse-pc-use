@@ -891,6 +891,7 @@ const TRAY_TIMER: usize = 1;
 const MENU_OPEN: usize = 101;
 const MENU_KILL: usize = 102;
 const MENU_QUIT: usize = 103;
+const MENU_CONSOLE: usize = 104;
 
 fn make_dot_icon(mode: &str) -> windows::Win32::UI::WindowsAndMessaging::HICON {
     use windows::Win32::Foundation::COLORREF;
@@ -1053,6 +1054,17 @@ extern "system" fn tray_wndproc(
                         100,
                         windows::core::PCWSTR(header.as_ptr()),
                     );
+                    let console_label = wide(if crate::console::is_visible() {
+                        "Hide terminal"
+                    } else {
+                        "Open terminal"
+                    });
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_CONSOLE,
+                        windows::core::PCWSTR(console_label.as_ptr()),
+                    );
                     let open = wide("Open dashboard");
                     let _ = AppendMenuW(
                         menu,
@@ -1067,7 +1079,7 @@ extern "system" fn tray_wndproc(
                         MENU_KILL,
                         windows::core::PCWSTR(kill.as_ptr()),
                     );
-                    let quit = wide("Quit muse-pc-use");
+                    let quit = wide("Exit muse-pc-use");
                     let _ = AppendMenuW(
                         menu,
                         MF_STRING,
@@ -1098,6 +1110,13 @@ extern "system" fn tray_wndproc(
             WM_COMMAND => {
                 match wparam.0 & 0xffff {
                     MENU_OPEN => open_dashboard(cb.port),
+                    MENU_CONSOLE => {
+                        if crate::console::is_visible() {
+                            crate::console::hide();
+                        } else {
+                            crate::console::show();
+                        }
+                    }
                     MENU_KILL => {
                         (cb.kill)();
                         tray_notify(hwnd, NIM_MODIFY, &(cb.mode)());
@@ -1140,7 +1159,7 @@ pub fn open_dashboard(port: u16) {
 
 /// Spawn the tray thread: hidden window, Shell_NotifyIcon, mode
 /// polled every 2 seconds so dashboard changes recolor the dot.
-/// Menu: open dashboard, kill switch to Observe, quit. The tray
+/// Menu: open terminal, open dashboard, kill switch to Observe, exit. The tray
 /// is local UI only; it never touches the API surface.
 pub fn spawn_tray(
     port: u16,
