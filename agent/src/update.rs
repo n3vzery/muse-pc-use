@@ -795,11 +795,57 @@ fn spawn_watchdog(watchdog: &Path, log: &Path) -> Result<(), String> {
     Err(last_error)
 }
 
+/// Single-flight guard for perform_update: two parallel calls
+/// would race the same download files, journal and exe swap.
+/// The server adds its own single-flight at the call site; this
+/// one keeps the invariant inside update.rs for every caller.
+static UPDATE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct UpdateGuard;
+
+impl UpdateGuard {
+    fn acquire() -> Option<Self> {
+        UPDATE_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| UpdateGuard)
+    }
+}
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Download, verify, swap, and hand over to the watchdog. On success
 /// the caller schedules this process to exit; the watchdog starts the
 /// new agent (or rolls back). Returns the installed tag.
 #[cfg(windows)]
 pub fn perform_update(
+    agent_dir: &Path,
+    port: u16,
+    current_version: &str,
+    allow_downgrade: bool,
+) -> Result<String, String> {
+    let guard = UpdateGuard::acquire()
+        .ok_or_else(|| "update: an update is already in progress".to_string())?;
+    let result = perform_update_inner(agent_dir, port, current_version, allow_downgrade);
+    if result.is_ok() {
+        // The swap landed and this process is about to exit for
+        // the watchdog: never allow a second update in-process.
+        std::mem::forget(guard);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn perform_update_inner(
     agent_dir: &Path,
     port: u16,
     current_version: &str,
@@ -950,6 +996,14 @@ mod tests {
             .unwrap()
             .starts_with("https://github.com/n3vzery/muse-pc-use/releases/download/v0.4.1/"));
         assert!(asset_url("v0.4.1", "evil.exe").is_err());
+    }
+
+    #[test]
+    fn update_guard_is_single_flight() {
+        let guard = UpdateGuard::acquire().expect("first acquire");
+        assert!(UpdateGuard::acquire().is_none());
+        drop(guard);
+        assert!(UpdateGuard::acquire().is_some());
     }
 
     #[test]

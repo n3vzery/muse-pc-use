@@ -166,23 +166,65 @@ pub fn serve_mentions_port(status_text: &str, port: u16) -> bool {
     status_text.contains(&format!("127.0.0.1:{port}"))
 }
 
-fn reprobe_tailscale(state_mutex: &Arc<Mutex<State>>) {
-    let output = Command::new("tailscale")
-        .args(["status", "--json"])
-        .output();
-    let (dns, label) = match output {
-        Ok(out) if out.status.success() => {
-            match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                Ok(parsed) => parse_tailscale_status(&parsed),
-                Err(_) => (None, "not detected".to_string()),
-            }
+/// Tailscale CLI location. The Windows installer does not
+/// always put tailscale.exe on PATH for the agent process, so
+/// probe the absolute install path first and fall back to PATH.
+fn tailscale_program() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let absolute = PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe");
+        if absolute.exists() {
+            return absolute;
         }
-        _ => (None, "not detected".to_string()),
+    }
+    PathBuf::from("tailscale")
+}
+
+/// Run a tailscale probe with a deadline: a hung CLI must not
+/// stall the tunnel supervisor loop that rides this thread.
+fn run_tailscale(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut child = Command::new(tailscale_program())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait()? {
+            Some(_) => return child.wait_with_output(),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "tailscale probe timed out",
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+pub(crate) fn reprobe_tailscale(state_mutex: &Arc<Mutex<State>>) {
+    // Honest labels: "not detected" only when the CLI is absent.
+    // A present CLI that errors or needs login says so, instead
+    // of looking identical to a missing install. Status JSON is
+    // parsed even on a nonzero exit: NeedsLogin prints it.
+    let (dns, label) = match run_tailscale(&["status", "--json"]) {
+        Ok(out) => match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            Ok(parsed) => parse_tailscale_status(&parsed),
+            Err(_) if out.status.success() => (None, "probe error: bad status output".to_string()),
+            Err(_) => (
+                None,
+                format!("probe error: tailscale exited {}", out.status),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, "not detected".to_string()),
+        Err(e) => (None, format!("probe error: {e}")),
     };
     let port = state_mutex.lock().unwrap().port;
-    let serve = Command::new("tailscale")
-        .args(["serve", "status"])
-        .output()
+    let serve = run_tailscale(&["serve", "status"])
         .ok()
         .filter(|out| out.status.success())
         .map(|out| serve_mentions_port(&String::from_utf8_lossy(&out.stdout), port));

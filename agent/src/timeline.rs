@@ -6,7 +6,9 @@
 //! key combos and secrets never reach this file: tool name,
 //! path, counts and result only.
 //!
-//! Caps: 2000 events and 8 MiB, pruned oldest first. Corrupt
+//! Caps: 2000 events and 8 MiB, pruned oldest first with
+//! hysteresis down to 1500 events and 6 MiB, so a store sitting
+//! at the cap is not rewritten on every new event. Corrupt
 //! lines are skipped on read and surfaced through the degraded
 //! flag; a prune rewrite drops them. Thumbnails are opt-in
 //! (config key timeline_thumbnails, default off), small JPEGs in
@@ -21,6 +23,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_EVENTS: usize = 2000;
 pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Prune targets: a prune triggered past the caps above keeps
+/// only this much, leaving headroom for roughly 500 events or
+/// 2 MiB of appends before the next rewrite.
+pub(crate) const PRUNE_TARGET_EVENTS: usize = 1500;
+pub(crate) const PRUNE_TARGET_BYTES: u64 = 6 * 1024 * 1024;
 pub(crate) const THUMB_MAX_FILES: usize = 100;
 pub(crate) const THUMB_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const THUMB_MAX_DIM: u32 = 320;
@@ -95,98 +102,205 @@ fn clean(text: &str, max_chars: usize) -> String {
 }
 
 /// Second redaction pass over an already redacted summary.
-/// params_summary keeps element labels, key combos and process
-/// filters, which can carry screen or secret text, so those
-/// fields are dropped here; secret-looking assignments are
-/// masked wherever they appear.
+/// Allowlist, like hooks::redact_summary: only known-safe
+/// key=value fields survive, with the value shape checked per
+/// key. Unknown fields, sensitive fields and bare tokens are
+/// dropped together with any space-separated tail up to the
+/// next safe field, because values like element labels and
+/// filters can contain spaces and a first-token-only redaction
+/// leaks the tail. Known-sensitive keys keep a redacted marker
+/// so the dashboard still shows the field was there; unknown
+/// keys vanish whole. A shell summary keeps only the program
+/// name after cmd=, never its arguments, and a key combo keeps
+/// only its key count. The few bare phrases the agent itself
+/// records for mode events pass through an exact-match list.
 pub(crate) fn scrub_summary(tool: Option<&str>, summary: &str) -> String {
-    // Values can contain spaces (element labels, filters, key
-    // combos), so redacting only the first token leaks the tail.
-    // Once a sensitive key opens, following tokens are dropped
-    // until a known-safe key=value field starts; unknown fields
-    // stay dropped, privacy over completeness.
-    const SAFE_KEYS: &[&str] = &[
-        "path",
-        "cwd",
+    const NUMERIC_KEYS: &[&str] = &[
         "chars",
-        "sha256",
+        "old_chars",
+        "new_chars",
+        "pattern_chars",
+        "title_chars",
         "count",
         "bytes",
         "offset",
         "limit",
         "depth",
-        "recursive",
-        "format",
-        "scale",
-        "quality",
+        "max_depth",
         "monitor",
         "pid",
-        "mode",
-        "result",
         "exit",
         "ms",
         "wait_ms",
+        "timeout_ms",
         "max_results",
+        "watch_id",
+        "job_id",
+        "plan_id",
+        "x",
+        "y",
+        "keys",
+        "edits",
+        "actions",
+        "files",
+        "quality",
+    ];
+    const BOOL_KEYS: &[&str] = &[
+        "recursive",
         "case_sensitive",
         "regex",
         "append",
+        "allow_downgrade",
+    ];
+    // Word-shaped values only. "session" is deliberately not
+    // here: a session label is caller-chosen text and can carry
+    // anything, so it is treated as sensitive below.
+    const WORD_KEYS: &[&str] = &[
+        "format",
         "encoding",
         "tool",
         "kind",
+        "result",
         "checkpoint_id",
-        "watch_id",
-        "job_id",
-        "session",
+        "root",
     ];
+    const PATH_KEYS: &[&str] = &["path", "cwd", "paths"];
+    // Exact internal phrases recorded for mode and system
+    // events. Anything else bare is dropped.
+    const SAFE_PHRASES: &[&str] = &[
+        "-",
+        "kill switch to observe",
+        "paused",
+        "resumed",
+        "guide mode on",
+        "guide mode off",
+    ];
+    let trimmed = summary.trim();
+    if SAFE_PHRASES.contains(&trimmed) {
+        return clean(trimmed, SUMMARY_MAX_CHARS);
+    }
     let sensitive = |key_lc: &str| {
         matches!(
             key_lc,
-            "element" | "combo" | "filter" | "id" | "name" | "query" | "title"
+            "element"
+                | "filter"
+                | "id"
+                | "name"
+                | "query"
+                | "title"
+                | "session"
+                | "key"
+                | "auth"
+                | "authorization"
+                | "cookie"
+                | "pwd"
+                | "private_key"
+                | "x-api-key"
         ) || key_lc.contains("token")
             || key_lc.contains("password")
             || key_lc.contains("passwd")
             || key_lc.contains("secret")
             || key_lc.contains("api_key")
             || key_lc.contains("apikey")
-            || key_lc == "key"
-            || key_lc == "auth"
-            || key_lc == "authorization"
+            || key_lc.contains("private")
+            || key_lc.contains("credential")
     };
     let mut out: Vec<String> = Vec::new();
-    let mut dropping = false;
-    let mut mask_next = false;
     for token in summary.split_whitespace() {
-        if mask_next {
-            out.push("<redacted>".to_string());
-            mask_next = false;
+        let Some((key, value)) = token.split_once('=') else {
+            // Bare token: a label tail, a shell argument, file
+            // or clipboard text. Never kept.
+            continue;
+        };
+        let key_lc = key.to_ascii_lowercase();
+        if key_lc == "combo" {
+            let keys = value.split('+').filter(|k| !k.is_empty()).count();
+            out.push(format!("keys={keys}"));
             continue;
         }
-        let key = token.split_once('=').map(|(k, _)| k.to_ascii_lowercase());
-        if let Some(key_lc) = &key {
-            if sensitive(key_lc) {
-                if key_lc == "combo" {
-                    let value = token.split_once('=').map(|(_, v)| v).unwrap_or("");
-                    let keys = value.split('+').filter(|k| !k.is_empty()).count();
-                    out.push(format!("keys={keys}"));
-                } else {
-                    out.push(format!("{}=<redacted>", token.split_once('=').unwrap().0));
-                }
-                dropping = true;
-                continue;
+        if sensitive(&key_lc) {
+            out.push(format!("{key}=<redacted>"));
+            continue;
+        }
+        if key_lc == "cmd" {
+            // Program name only, and only when it looks like
+            // one; an assignment or credentialed URL in that
+            // slot is dropped to a marker.
+            let program = value.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+            if !program.is_empty()
+                && program.len() <= 64
+                && program.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '\\' | '/' | ':')
+                })
+            {
+                out.push(format!("cmd={program}"));
+            } else {
+                out.push("cmd=<redacted>".to_string());
             }
-            if SAFE_KEYS.contains(&key_lc.as_str()) {
-                dropping = false;
+            continue;
+        }
+        if key_lc == "mode" {
+            // Mode is a closed set; any other value is not a
+            // mode and does not pass as one.
+            if matches!(value, "observe" | "approve" | "auto" | "turbo") {
+                out.push(token.to_string());
+            } else {
+                out.push("mode=<redacted>".to_string());
             }
-        }
-        if dropping {
             continue;
         }
-        if token.eq_ignore_ascii_case("bearer") {
-            out.push("bearer".to_string());
-            mask_next = true;
-            continue;
+        let kept: Option<String> = if NUMERIC_KEYS.contains(&key_lc.as_str()) {
+            if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                Some(token.to_string())
+            } else {
+                Some(format!("{key}=<redacted>"))
+            }
+        } else if BOOL_KEYS.contains(&key_lc.as_str()) {
+            if matches!(value, "true" | "false") {
+                Some(token.to_string())
+            } else {
+                Some(format!("{key}=<redacted>"))
+            }
+        } else if key_lc == "scale" {
+            if value.parse::<f64>().is_ok() {
+                Some(token.to_string())
+            } else {
+                Some(format!("{key}=<redacted>"))
+            }
+        } else if key_lc == "sha256" {
+            if (value.len() == 12 || value.len() == 64)
+                && value.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                Some(token.to_string())
+            } else {
+                Some(format!("{key}=<redacted>"))
+            }
+        } else if WORD_KEYS.contains(&key_lc.as_str()) {
+            if !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                Some(token.to_string())
+            } else {
+                Some(format!("{key}=<redacted>"))
+            }
+        } else if PATH_KEYS.contains(&key_lc.as_str()) {
+            // A path is the point of a file event, but a value
+            // shaped like a credentialed URL is not a path.
+            if value.is_empty() || value.contains("://") || value.contains('@') {
+                Some(format!("{key}=<redacted>"))
+            } else {
+                Some(token.to_string())
+            }
+        } else {
+            // Unknown field: scrubbed by default.
+            None
+        };
+        if let Some(field) = kept {
+            out.push(field);
         }
-        out.push(token.to_string());
     }
     let _ = tool;
     clean(&out.join(" "), SUMMARY_MAX_CHARS)
@@ -270,23 +384,41 @@ fn count_lines(path: &Path) -> usize {
     }
 }
 
-/// Rewrite the store keeping the newest events that fit both
-/// caps. Corrupt lines are dropped by the rewrite. Caller holds
+/// Rewrite the store keeping the newest events that fit the
+/// prune targets, not the caps: hysteresis, so the next
+/// rewrite is hundreds of events away instead of on the very
+/// next append. Corrupt and unknown-kind lines are dropped by
+/// the rewrite, and kept lines are re-scrubbed with the
+/// current rules, so a summary written before a scrub rule
+/// existed does not survive a prune verbatim. Caller holds
 /// the store lock.
 fn prune_locked(agent_dir: &Path) {
     let path = timeline_path(agent_dir);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut kept_bytes: u64 = 0;
     for line in text.lines().rev() {
         let line = line.trim();
-        if line.is_empty() || serde_json::from_str::<Event>(line).is_err() {
+        if line.is_empty() {
             continue;
         }
+        let Ok(mut event) = serde_json::from_str::<Event>(line) else {
+            continue;
+        };
+        if !valid_kind(&event.kind) {
+            continue;
+        }
+        event.summary = scrub_summary(event.tool.as_deref(), &event.summary);
+        event.result = clean(&event.result, RESULT_MAX_CHARS);
+        event.thumb_before = event.thumb_before.filter(|n| valid_thumb_name(n));
+        event.thumb_after = event.thumb_after.filter(|n| valid_thumb_name(n));
+        let Ok(line) = serde_json::to_string(&event) else {
+            continue;
+        };
         let cost = line.len() as u64 + 1;
-        if kept.len() >= MAX_EVENTS || kept_bytes + cost > MAX_BYTES {
+        if kept.len() >= PRUNE_TARGET_EVENTS || kept_bytes + cost > PRUNE_TARGET_BYTES {
             break;
         }
         kept_bytes += cost;
@@ -559,7 +691,9 @@ mod tests {
         .unwrap();
         let (events, degraded) = read(&dir, MAX_EVENTS, None);
         assert!(!degraded);
-        assert_eq!(events.len(), MAX_EVENTS);
+        // Hysteresis: the rewrite lands on the prune target,
+        // not back at the cap.
+        assert_eq!(events.len(), PRUNE_TARGET_EVENTS);
         assert_eq!(events[0].kind, "system");
         // Oldest seeds are gone, the newest seed survives.
         assert!(events.iter().all(|e| e.id != "seed-000000"));
@@ -567,8 +701,80 @@ mod tests {
             .iter()
             .any(|e| e.id == format!("seed-{:06}", MAX_EVENTS + 24)));
         let bytes = std::fs::metadata(&path).unwrap().len();
-        assert!(bytes <= MAX_BYTES, "{bytes}");
+        assert!(bytes <= PRUNE_TARGET_BYTES, "{bytes}");
+        // The next appends do not rewrite the file again: the
+        // oldest kept event is still there after one more.
+        let oldest_kept = events.last().unwrap().id.clone();
+        record(&dir, "system", None, "mode=auto", "ok", None, None, None).unwrap();
+        let (events, _) = read(&dir, MAX_EVENTS, None);
+        assert_eq!(events.len(), PRUNE_TARGET_EVENTS + 1);
+        assert!(events.iter().any(|e| e.id == oldest_kept));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_prune_rescrubs_kept_lines() {
+        let dir = temp_dir("prune-scrub");
+        let path = timeline_path(&dir);
+        let mut body = String::new();
+        for i in 0..(MAX_EVENTS + 5) {
+            let event = Event {
+                ts: 1_700_000_000 + i as u64,
+                id: format!("seed-{i:06}"),
+                kind: "tool".to_string(),
+                tool: Some("run_command".to_string()),
+                // Written before the current scrub rules: the
+                // secret must not survive the prune rewrite.
+                summary: "private_key=SEEDSECRET session=SEEDSESSION chars=3".to_string(),
+                result: "ok".to_string(),
+                checkpoint_id: None,
+                thumb_before: Some("../evil.jpg".to_string()),
+                thumb_after: None,
+            };
+            body.push_str(&serde_json::to_string(&event).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(&path, body).unwrap();
+        record(&dir, "system", None, "mode=auto", "ok", None, None, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("SEEDSECRET"), "{text}");
+        assert!(!text.contains("SEEDSESSION"), "{text}");
+        assert!(!text.contains("evil.jpg"), "{text}");
+        assert!(text.contains("chars=3"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_scrub_allowlist_drops_unknown_and_sensitive() {
+        let scrubbed = scrub_summary(
+            Some("run_command"),
+            "cwd=C:/proj cmd=git private_key=AAA cookie=BBB pwd=CCC x-api-key=DDD \
+             session=EEE unknown_field=FFF bearer GGG chars=42",
+        );
+        for leaked in ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG"] {
+            assert!(!scrubbed.contains(leaked), "leaked {leaked}: {scrubbed}");
+        }
+        assert!(scrubbed.contains("private_key=<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("cookie=<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("x-api-key=<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("session=<redacted>"), "{scrubbed}");
+        assert!(!scrubbed.contains("unknown_field"), "{scrubbed}");
+        assert!(scrubbed.contains("cmd=git"), "{scrubbed}");
+        assert!(scrubbed.contains("chars=42"), "{scrubbed}");
+        // Value shapes are checked, not just key names.
+        assert_eq!(scrub_summary(None, "chars=notanumber"), "chars=<redacted>");
+        assert_eq!(scrub_summary(None, "mode=turbo"), "mode=turbo");
+        assert_eq!(scrub_summary(None, "mode=secretword"), "mode=<redacted>");
+        assert_eq!(
+            scrub_summary(None, "path=https://user:pass@host/x"),
+            "path=<redacted>"
+        );
+        // Internal mode phrases survive; other bare text does not.
+        assert_eq!(
+            scrub_summary(None, "kill switch to observe"),
+            "kill switch to observe"
+        );
+        assert_eq!(scrub_summary(None, "some free text here"), "");
     }
 
     #[test]

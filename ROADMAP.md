@@ -319,7 +319,8 @@ and health answers again within about a minute, in the same mode
       clamped server-side, actual region reported in the answer
 - [x] MUSE.md accuracy pass: cwd requirement, binary chunking,
       region crop, watchdog live kill test (about 45 s revival),
-      full 43-tool list checked against the registry
+      full 43-tool list checked against the registry (count at
+      that release; 57 tools in v1.0.0)
 
 Exit criterion: binary roundtrip with zero bytes and a region
 screenshot verified live on a real PC after self-update.
@@ -491,18 +492,33 @@ Exit criterion: shell in Approve/Auto never spawns outside the
 job, and a plan-covered session runs without per-call cards
 while a deny rule still hard-blocks.
 
-## v1.0.0
+## v1.0.0 (shipped with the limits below unchecked)
 
-- [ ] Windows sandbox level 3 for shell in Approve and Auto
-      (dedicated users, firewall, broker proxy); Turbo stays
-      bypass by explicit choice. v0.17 ships the fail-closed
-      spike gate and proof checklist, docs/SANDBOX-LEVEL3.md
+- [x] Stable API v1 promise and docs/API.md (v0.17), 57 tools
 - [x] MCP progress notifications and cancellation (v0.11.0, SSE)
-- [ ] Public tunnel or relay mode hardened after a separate security audit
-- [x] Stable API v1 promise and docs/API.md (v0.17)
+- [ ] Windows sandbox level 3 isolation for shell in Approve
+      and Auto (dedicated users, firewall, broker proxy);
+      Turbo stays bypass by explicit choice. v1.0.0 ships
+      only the fail-closed gate and proof checklist,
+      docs/SANDBOX-LEVEL3.md. Level 2 is not a boundary
+      against a malicious shell command.
+- [ ] Code signing: SignPath application not submitted,
+      owner-only step, exe unsigned, SmartScreen warns, no
+      SignPath attribution.
+- [ ] Phone approve: not implemented, dashboard
+      localhost-only.
+- [ ] Blind relay for the Muse cloud connector (issue #5):
+      sealed envelopes cover proxy clients only.
+- [ ] Key expiry: pairing and scoped keys work until
+      revoked or rotated.
+- [ ] Cold reboot autostart recovery proven end to end on a
+      real PC.
+- [ ] Public tunnel or relay mode hardened after a separate
+      security audit
 - [ ] Full docs
 
-Exit criterion: the API is documented and versioned.
+Exit criterion: the API is documented and versioned. The
+unchecked items above are not part of the v1.0.0 claim.
 
 ## v0.15.0 Stdio bridge, scoped keys, repo map, diagnostics
 
@@ -515,7 +531,8 @@ Exit criterion: the API is documented and versioned.
 - [x] Post-edit syntax diagnostics in edit answers, not an LSP
       client (docs/DIAGNOSTICS.md)
 - [x] Blind relay design spike (docs/RELAY-BLIND.md), relay URL
-      https enforced; blind itself waits for a client encryptor
+      https enforced; blind itself waited for a client encryptor (shipped
+      v0.16.0 for proxy clients, not the Muse connector)
 
 ## v0.16.0 Blind relay sealed envelopes, P2 hardening
 
@@ -554,7 +571,8 @@ Exit criterion: the API is documented and versioned.
 - [x] Owner approval PIN local-only, WebAuthn design-only
 - [x] Latency budget and observed p50/p95 in health
 - [x] Multi-monitor scaling geometry tests and manual harness
-- [x] SignPath packet refreshed, still owner-submitted
+- [x] SignPath packet refreshed, still not submitted;
+      submitting is the owner-only step
 
 ## v0.18.0 Freefall port: safety gates, readiness, demo, SBOM
 

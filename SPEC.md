@@ -2,6 +2,16 @@
 
 Статус: исторический черновик v0.1, 2026-12-15. Актуальный API контракт: docs/API.md. Проект неофициальный, не связан с Meta.
 
+v1.0.0 honest limits (current, superseding plans below):
+SignPath application not submitted (owner-only step), exe
+unsigned, SmartScreen warns; sandbox level 3 is a
+fail-closed gate, not isolation, and level 2 is not a
+boundary against a malicious shell; phone approve is not
+implemented and the dashboard is localhost-only; the blind
+relay does not cover the Muse cloud connector (issue #5);
+keys have no expiry; cold reboot autostart recovery is not
+proven end to end.
+
 ## 1. Цель
 
 Дать Muse, которая работает в облачной VM, руки на Windows-ПК пользователя:

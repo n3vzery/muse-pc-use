@@ -154,11 +154,25 @@ pub(crate) fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
         ".ssh",
         ".gnupg",
         "appdata",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".env",
+        ".npmrc",
         "id_rsa",
         "id_ed25519",
+        "id_ecdsa",
+        "id_*",
         ".pem",
+        ".key",
+        ".pfx",
+        ".p12",
+        ".kdbx",
+        ".ppk",
         "login data",
+        "local state",
         "key4.db",
+        "cert9.db",
         "logins.json",
         "web data",
         "credential",
@@ -262,8 +276,105 @@ pub(crate) fn is_destructive(tool: &str, body: &serde_json::Value) -> bool {
         if VERBS.contains(&verb) {
             return true;
         }
+        if shell_segment_destructive(segment) {
+            return true;
+        }
     }
     false
+}
+
+/// One shell segment against the named bypass shapes: interpreter
+/// wrappers that hide the real verb from command position
+/// (cmd /c, powershell -Command/-e and friends), destructive
+/// git subcommands, robocopy mirroring, and wildcard reads of
+/// secret-shaped paths (gc with a wildcard). Best effort by
+/// design: this routes to the Approve card, it is not a sandbox.
+fn shell_segment_destructive(segment: &str) -> bool {
+    let tokens: Vec<String> = segment
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c| matches!(c, '"' | '\'' | ',' | '(' | ')' | '{' | '}'))
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let verb = first.rsplit(['\\', '/']).next().unwrap_or(first);
+    let verb = verb.strip_suffix(".exe").unwrap_or(verb);
+    let args = &tokens[1..];
+    match verb {
+        // The wrapper itself is the bypass: the inner command
+        // never sits in command position of the outer segment.
+        "cmd" => args.iter().any(|a| matches!(a.as_str(), "/c" | "/k")),
+        "powershell" | "pwsh" => args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-command" | "-c" | "-e" | "-enc" | "-encodedcommand" | "-file" | "-f"
+            ) || a.starts_with("-command:")
+                || a.starts_with("-encodedcommand:")
+        }),
+        "git" => git_segment_destructive(args),
+        "robocopy" => args.iter().any(|a| matches!(a.as_str(), "/mir" | "/purge")),
+        // Wildcard read of a secret-shaped path: gc ~\.s*\* and
+        // gc .*\* evade the literal secret markers, the dotfile
+        // wildcard shape does not. Plain gc *.txt stays safe.
+        "gc" | "get-content" | "cat" | "type" => {
+            let joined = tokens.join(" ");
+            joined.contains('*')
+                && (joined.contains("\\.")
+                    || joined.contains("/.")
+                    || joined.contains(".*")
+                    || joined.contains("id_"))
+        }
+        _ => false,
+    }
+}
+
+/// git clean -fdx, git reset --hard and git push --force are
+/// destructive; git status, git clean -n and a plain push are
+/// not. Global git options that take a value are skipped so
+/// git -C repo clean -fd still lands on the subcommand.
+fn git_segment_destructive(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if matches!(
+            arg,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(subcommand) = args.get(index).map(|a| a.as_str()) else {
+        return false;
+    };
+    let rest = &args[index + 1..];
+    let has_short_flag = |flag: char| {
+        rest.iter().any(|a| {
+            a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| c == flag)
+        })
+    };
+    match subcommand {
+        "clean" => has_short_flag('f') || rest.iter().any(|a| a == "--force"),
+        "reset" => rest.iter().any(|a| a == "--hard"),
+        "push" => {
+            has_short_flag('f')
+                || rest.iter().any(|a| {
+                    a == "--force"
+                        || a.starts_with("--force-with-lease")
+                        || (a.starts_with('+') && a.len() > 1)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Subject an approval rule matches against: command text for
@@ -732,6 +843,43 @@ pub(crate) fn apply_patch_plan(
     Ok((plan, checked))
 }
 
+/// Resolve the optional cwd of run_command, job_start and
+/// term_start. Missing or empty cwd defaults like term_start
+/// always did: the first allowlist root, else the home
+/// directory. A relative cwd resolves from home (check_path
+/// absolutizes relative paths from home), and the result passes
+/// the same allowlist and hard deny gate as any path.
+pub(crate) fn resolve_cwd(
+    body: &serde_json::Value,
+    allowlist: &[String],
+    agent_dir: &std::path::Path,
+    bypass: bool,
+    tool: &str,
+) -> Result<std::path::PathBuf, String> {
+    let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+    if cwd_raw.trim().is_empty() {
+        let first = allowlist
+            .first()
+            .cloned()
+            .or_else(|| files::default_allowlist().into_iter().next())
+            .ok_or_else(|| format!("bad_request: {tool} needs a cwd, allowlist is empty"))?;
+        files::check_path(allowlist, agent_dir, &first, false, bypass)
+    } else {
+        files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)
+    }
+}
+
+/// Parse kill_process pid without truncation: a pid over
+/// u32::MAX is a caller error, never a wrapped small pid that
+/// kills the wrong process.
+pub(crate) fn parse_pid(body: &serde_json::Value) -> Result<u32, String> {
+    let pid = body
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "bad_request: kill_process needs a numeric pid".to_string())?;
+    u32::try_from(pid).map_err(|_| format!("bad_request: pid {pid} is out of range"))
+}
+
 pub(crate) fn run_file_tool(
     tool: &str,
     body: &serde_json::Value,
@@ -749,8 +897,14 @@ pub(crate) fn run_file_tool(
             let depth = body.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let filter = body.get("filter").and_then(|v| v.as_str());
             checked(false)
-                .and_then(|p| files::list_dir_opts(&p, depth, filter))
-                .map(|entries| serde_json::json!({"entries": entries}))
+                .and_then(|p| files::list_dir_opts_report(&p, depth, filter))
+                .map(|(entries, truncated, scanned)| {
+                    serde_json::json!({
+                        "entries": entries,
+                        "truncated": truncated,
+                        "scanned": scanned,
+                    })
+                })
         }
         "read_file" => {
             let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -848,9 +1002,45 @@ pub(crate) fn run_file_tool(
                         )),
                     };
                     decoded.and_then(|bytes| {
+                        // Validate before the checkpoint: write-cap
+                        // and target-shape refusals must not leave
+                        // a checkpoint behind, and a checkpoint
+                        // failure refuses the mutation itself, the
+                        // same policy as apply_patch.
+                        let payload_len = bytes
+                            .as_ref()
+                            .map(|b| b.len())
+                            .unwrap_or_else(|| text.len());
+                        if payload_len > files::WRITE_CAP_BYTES {
+                            return Err(format!(
+                                "bad_request: content over {} byte cap",
+                                files::WRITE_CAP_BYTES
+                            ));
+                        }
                         checked(true).and_then(|p| {
-                            let checkpointed =
-                                files::checkpoint_before(agent_dir, &p, "write_file");
+                            if p.is_dir() {
+                                return Err(
+                                    "bad_request: path is a directory, use create_dir or delete_file"
+                                        .to_string(),
+                                );
+                            }
+                            if p.parent().map(|parent| !parent.is_dir()).unwrap_or(true) {
+                                return Err(
+                                    "bad_request: parent directory does not exist, use create_dir first"
+                                        .to_string(),
+                                );
+                            }
+                            let checkpointed = if files::checkpoint_possible(&p) {
+                                if !files::checkpoint_before(agent_dir, &p, "write_file") {
+                                    return Err(format!(
+                                        "write_file refused: checkpoint failed for {}, nothing was changed",
+                                        p.display()
+                                    ));
+                                }
+                                true
+                            } else {
+                                false
+                            };
                             let result = match (append, bytes) {
                                 (true, Some(bytes)) => files::append_file_bytes(&p, &bytes)
                                     .map(|size| serde_json::json!({"ok": true, "size": size})),
@@ -886,7 +1076,13 @@ pub(crate) fn run_file_tool(
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                     )?;
-                    let checkpointed = files::checkpoint_before(agent_dir, &p, "edit_file");
+                    if !files::checkpoint_before(agent_dir, &p, "edit_file") {
+                        return Err(format!(
+                            "edit_file refused: checkpoint failed for {}, nothing was changed",
+                            p.display()
+                        ));
+                    }
+                    let checkpointed = true;
                     files::edit_file_opts(
                         &p,
                         old,
@@ -907,7 +1103,29 @@ pub(crate) fn run_file_tool(
             .and_then(|p| files::create_dir(&p))
             .map(|_| serde_json::json!({"ok": true})),
         "delete_file" => checked(false).and_then(|p| {
-            let checkpointed = files::checkpoint_before(agent_dir, &p, "delete_file");
+            // Validate first: a non-empty directory refusal
+            // leaves no checkpoint, and a checkpoint failure
+            // refuses the delete, like apply_patch.
+            if p.is_dir() {
+                let mut children = std::fs::read_dir(&p).map_err(|e| e.to_string())?;
+                if children.next().is_some() {
+                    return Err(
+                        "bad_request: directory is not empty, recursive delete is not supported"
+                            .to_string(),
+                    );
+                }
+            }
+            let checkpointed = if files::checkpoint_possible(&p) {
+                if !files::checkpoint_before(agent_dir, &p, "delete_file") {
+                    return Err(format!(
+                        "delete_file refused: checkpoint failed for {}, nothing was changed",
+                        p.display()
+                    ));
+                }
+                true
+            } else {
+                false
+            };
             files::delete_file(&p)
                 .map(|_| serde_json::json!({"ok": true, "checkpointed": checkpointed}))
         }),
@@ -1026,11 +1244,12 @@ pub(crate) fn run_file_tool(
             Ok((plan, checked)) => {
                 let mut checkpoint_failed: Option<String> = None;
                 for write in &plan.writes {
-                    if write.original.is_some() {
-                        if let Some(path) = checked.get(&write.path) {
-                            if !files::checkpoint_before(agent_dir, path, "apply_patch") {
-                                checkpoint_failed = Some(write.path.clone());
-                            }
+                    // New files checkpoint too (existed=false), so
+                    // undo can remove what the patch created, and
+                    // a checkpoint failure refuses the patch.
+                    if let Some(path) = checked.get(&write.path) {
+                        if !files::checkpoint_before(agent_dir, path, "apply_patch") {
+                            checkpoint_failed = Some(write.path.clone());
                         }
                     }
                 }
@@ -1114,13 +1333,18 @@ pub(crate) fn run_file_tool(
             if query.is_empty() {
                 Err("bad_request: empty query".to_string())
             } else {
-                checked(false)
-                    .map(|p| serde_json::json!({"entries": files::search_files(&p, query)}))
+                checked(false).map(|p| {
+                    let (entries, truncated, scanned) = files::search_files_report(&p, query);
+                    serde_json::json!({
+                        "entries": entries,
+                        "truncated": truncated,
+                        "scanned": scanned,
+                    })
+                })
             }
         }
         "run_command" => {
             let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let timeout = body
                 .get("timeout_secs")
                 .and_then(|v| v.as_u64())
@@ -1128,7 +1352,7 @@ pub(crate) fn run_file_tool(
             if command.trim().is_empty() {
                 Err("bad_request: empty command".to_string())
             } else {
-                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass).and_then(|cwd| {
+                resolve_cwd(body, allowlist, agent_dir, bypass, "run_command").and_then(|cwd| {
                     // Stream into the dashboard Terminal as output
                     // arrives; the API response shape is unchanged.
                     let id = terminal
@@ -1288,11 +1512,10 @@ pub(crate) fn run_job_tool(
     match tool {
         "job_start" => {
             let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             if command.trim().is_empty() {
                 return Err("bad_request: empty command".to_string());
             }
-            let cwd = files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?;
+            let cwd = resolve_cwd(body, allowlist, agent_dir, bypass, "job_start")?;
             // Same dashboard Terminal stream as run_command.
             let session_id = terminal
                 .lock()
@@ -1341,10 +1564,7 @@ pub(crate) fn run_job_tool(
                 .unwrap_or(200);
             jobs::list_processes(filter, limit)
         }
-        "kill_process" => {
-            let pid = body.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-            jobs::kill_process(pid as u32)
-        }
+        "kill_process" => jobs::kill_process(parse_pid(body)?),
         _ => Err(format!("bad_request: unknown tool {tool}")),
     }
 }
@@ -1367,19 +1587,7 @@ pub(crate) fn run_term_tool(
         .unwrap_or(term::DEFAULT_SESSION);
     match tool {
         "term_start" => {
-            let cwd_raw = body.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd = if cwd_raw.trim().is_empty() {
-                let first = allowlist
-                    .first()
-                    .cloned()
-                    .or_else(|| files::default_allowlist().into_iter().next())
-                    .ok_or_else(|| {
-                        "bad_request: term_start needs a cwd, allowlist is empty".to_string()
-                    })?;
-                files::check_path(allowlist, agent_dir, &first, false, bypass)?
-            } else {
-                files::check_path(allowlist, agent_dir, cwd_raw, false, bypass)?
-            };
+            let cwd = resolve_cwd(body, allowlist, agent_dir, bypass, "term_start")?;
             term_session.start(name, &cwd, sandbox_policy)
         }
         "term_send" => {
@@ -1393,7 +1601,13 @@ pub(crate) fn run_term_tool(
         "term_read" => {
             let offset = body.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let wait_ms = body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-            term_session.read(name, offset, wait_ms)
+            // Optional page size; absent keeps the default page.
+            // read_page clamps it to 1..=READ_PAGE_MAX_BYTES.
+            let limit = body
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+            term_session.read_page(name, offset, wait_ms, limit)
         }
         "term_interrupt" => term_session.interrupt(name),
         "term_stop" => Ok(term_session.stop(name)),
@@ -1761,4 +1975,129 @@ pub(crate) fn is_elevated() -> bool {
 #[cfg(not(windows))]
 pub(crate) fn is_elevated() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(command: &str) -> serde_json::Value {
+        serde_json::json!({"command": command})
+    }
+
+    #[test]
+    fn destructive_named_bypasses_are_caught() {
+        for dangerous in [
+            // Interpreter wrappers hide the verb from command position.
+            r"cmd /c del /s build",
+            r"cmd.exe /c dir",
+            r"powershell -Command Remove-Item build -Recurse",
+            r"powershell -Command Get-Date",
+            r"powershell -e aGVsbG8=",
+            r"pwsh -c rm build",
+            r"echo hi; cmd /c rd /s out",
+            // Destructive git subcommands.
+            "git clean -fdx",
+            "git clean -fd",
+            "git -C repo clean --force -d",
+            "git reset --hard HEAD~1",
+            "git push --force origin main",
+            "git push -f origin main",
+            "git push --force-with-lease origin main",
+            // Robocopy mirroring deletes at the destination.
+            r"robocopy C:\src C:\dst /MIR",
+            r"robocopy C:\src C:\dst /purge",
+            // Wildcard reads of secret-shaped paths.
+            r"gc $env:USERPROFILE\.ssh\*",
+            r"gc ~\.s*\*",
+            r"gc .env*",
+            r"Get-Content *.key",
+            r"gc id_*",
+            r"cat ~/.aws/credentials",
+            r"gc C:\Users\you\.npmrc",
+        ] {
+            assert!(
+                is_destructive("run_command", &cmd(dangerous)),
+                "{dangerous}"
+            );
+            assert!(
+                is_destructive("job_start", &cmd(dangerous)),
+                "job_start {dangerous}"
+            );
+        }
+        for safe in [
+            "git status",
+            "git clean -n",
+            "git clean -ndx",
+            "git reset --soft HEAD~1",
+            "git push origin main",
+            r"robocopy C:\src C:\dst /E",
+            r"gc *.txt",
+            r"gc .\notes.txt",
+            "cargo build --release",
+            "Get-ChildItem .",
+        ] {
+            assert!(!is_destructive("run_command", &cmd(safe)), "{safe}");
+        }
+    }
+
+    #[test]
+    fn kill_pid_is_not_truncated() {
+        assert_eq!(parse_pid(&serde_json::json!({"pid": 42})).unwrap(), 42);
+        assert_eq!(
+            parse_pid(&serde_json::json!({"pid": u32::MAX})).unwrap(),
+            u32::MAX
+        );
+        // One past u32::MAX used to wrap to pid 0.
+        let err = parse_pid(&serde_json::json!({"pid": u64::from(u32::MAX) + 1})).unwrap_err();
+        assert!(err.starts_with("bad_request: "), "got: {err}");
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"pid": -1}),
+            serde_json::json!({"pid": "42"}),
+            serde_json::json!({"pid": 1.5}),
+        ] {
+            assert!(parse_pid(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cwd_defaults_to_allowlist_root() {
+        let root =
+            std::env::temp_dir().join(format!("muse-pc-use-cwd-test-{}", std::process::id()));
+        // temp_dir lives under AppData on Windows, which the hard
+        // deny list rejects; use the crate target dir like the
+        // files tests do.
+        let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap()
+                    .join("target")
+                    .join("test-fixtures")
+            })
+            .join(root.file_name().unwrap());
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        for body in [
+            serde_json::json!({"command": "git status"}),
+            serde_json::json!({"command": "git status", "cwd": ""}),
+            serde_json::json!({"command": "git status", "cwd": "  "}),
+        ] {
+            let cwd = resolve_cwd(&body, &allowlist, &agent_dir, false, "run_command").unwrap();
+            assert_eq!(
+                cwd.file_name().unwrap(),
+                root.file_name().unwrap(),
+                "{body}"
+            );
+        }
+        let explicit = serde_json::json!({
+            "command": "git status",
+            "cwd": root.join("sub").to_string_lossy(),
+        });
+        let cwd = resolve_cwd(&explicit, &allowlist, &agent_dir, false, "job_start").unwrap();
+        assert_eq!(cwd.file_name().unwrap(), "sub");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

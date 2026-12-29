@@ -6,6 +6,24 @@ machine within the mode you set. Keep it in the connector's
 secure storage, never in chat, files or screenshots. Rotate it
 in the dashboard if it ever leaks; the old key dies at once.
 
+## Known limits in v1.0.0
+
+- The exe is unsigned and SmartScreen warns. The SignPath
+  Foundation application has not been submitted; submitting
+  it is the repository owner's step only, and no SignPath
+  attribution applies.
+- Sandbox level 3 is a fail-closed gate, not isolation.
+  Level 2 is not a boundary against a malicious shell
+  command: writes are gated, reads and network stay open.
+- Phone approve is not implemented. The dashboard is
+  localhost-only and approvals happen on the PC itself.
+- The blind relay does not cover the Muse cloud connector
+  (issue #5); sealed envelopes need a proxy client.
+- Pairing and scoped client keys have no expiry. They work
+  until revoked or rotated in the dashboard.
+- Cold reboot autostart recovery through the watchdog has
+  not been proven end to end on a real PC yet.
+
 ## What the modes actually guarantee
 
 - **Observe** is read only. Mutating tools are refused, including
@@ -82,9 +100,11 @@ verbs, aliases, .NET file APIs, encoded commands and denied
 paths to a card still applies on top. Level 2 gates writes
 only and needs ACL grants on writable folders. So Approve is
 still the mode where the boundary is you, Auto is convenience
-with containment, and the Codex-style level (dedicated users,
-firewall, broker proxy) remains planned for v1.0.0. Do not
-describe Auto as confined.
+with containment. The Codex-style level (dedicated users,
+firewall, broker proxy) did not ship in v1.0.0: level 3 is a
+fail-closed gate that refuses shell calls, not isolation. Do
+not describe Auto as confined, and do not describe level 2
+as a boundary against a malicious shell command.
 
 ## Checkpoints
 
@@ -127,7 +147,10 @@ Since v0.15.0 the dashboard Keys panel mints per-client keys
 with scopes read, gui, files, shell, admin or full. A scope is a
 ceiling: mode, deny rules, allowlist, hard deny, sandbox and
 hooks still apply inside it, and Turbo never widens it. Only
-hashes are stored. Session approvals and plans are bound to the
+hashes are stored. Keys have no expiry: a scoped key and
+the master pairing key work until revoked or rotated, so
+revoke clients that are gone. Session approvals and plans
+are bound to the
 client they were approved for; revoking a key purges its pending
 approvals, session grants and plans, and a call waiting on a card
 rechecks the key before running. Honest limits: shell, gui and
@@ -182,7 +205,8 @@ ciphertext plus a later private-key compromise decrypts past
 requests including the pairing key inside; rotate both keys
 on suspected compromise. Generic clients that cannot run the
 proxy, including the Muse cloud connector, remain on the
-plaintext path and get no blind claim.
+plaintext path and get no blind claim. That includes the
+Muse cloud connector; closing that gap is issue #5.
 The dashboard relay token field holds the per-agent token and
 is write-only: the saved value is never rendered back or
 logged. The client token never lives in the agent config.
@@ -318,7 +342,8 @@ Open a GitHub issue for vulnerabilities that do not need a
 secret to describe. Never paste a pairing key into an issue.
 
 
-v0.17: sandbox level3 is a fail-closed gate, not isolation.
+v1.0.0 keeps the v0.17 position: sandbox level3 is a
+fail-closed gate, not isolation.
 Naming dedicated users does not enable cross-user spawn; shell
 calls refuse until broker, firewall and ACL proof pass on the
 owner PC. Owner PIN, when set, is a second local factor for

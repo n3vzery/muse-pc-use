@@ -1,5 +1,95 @@
 # Changelog
 
+## v1.0.0
+
+First stable release. API v1 is the contract (docs/API.md);
+57 tools over REST and MCP. This release is a version and
+honesty milestone, not a claim that every planned item
+shipped: the limits below are part of the release.
+
+### Changed
+- Version 1.0.0 in the agent, MCPB manifest, installer pin
+  and site. The MCPB manifest repository field is now the
+  schema v0.4 object form (`type` plus `url`).
+- Installer: verifies the answering dashboard is this agent
+  at the pinned version, clears a StartupApproved block on
+  autostart, backs up the previous exe before an upgrade
+  replace and reports restore state truthfully on failure.
+  The pinned SHA-256 is filled in a follow-up commit on main
+  after the release build; until then the pinned install
+  fails closed and installs nothing.
+- Uninstaller exits nonzero and prints no success line when
+  the install folder remains.
+- CI: checkout credentials are not persisted, the release
+  step fails on unmatched asset files, SHA256SUMS.txt is in
+  the build provenance attestation subjects, Dependabot
+  covers Cargo and GitHub Actions, and a scheduled weekly
+  cargo audit runs even when nothing is pushed.
+- Docs and site state the install flow end to end (Tailscale
+  required for the Muse cloud connector, installer side
+  effects, scoped keys preferred over the master key) and
+  the limits below wherever they are relevant.
+
+### Known limits
+- SignPath application not submitted (owner-only step), exe
+  unsigned, SmartScreen warns, no SignPath attribution.
+- Sandbox level 3 is a fail-closed gate, not isolation;
+  level 2 is not a boundary against a malicious shell.
+- Phone approve not implemented; dashboard localhost only.
+- Blind relay does not cover the Muse cloud connector
+  (issue #5); sealed envelopes need the proxy client.
+- Pairing and scoped keys have no expiry; revoke or rotate.
+- Cold reboot autostart recovery not yet proven end to end.
+
+### Breaking and behavior changes
+- Relative file paths resolve from the home directory, never
+  from the agent process working directory; a leading `~`
+  means home too. `run_command`, `job_start` and `term_start`
+  `cwd` is optional and defaults to the first allowlist root,
+  else home.
+- `.env`, `.env.*` variants (except `.env.example`,
+  `.env.sample`, `.env.template`) and secret-shaped files
+  (key extensions and prefixes, credential stores) are
+  hard-denied in every mode including Turbo, and denied names
+  are omitted from listings and searches instead of shown.
+- `cmd /c` or `/k` and `powershell`/`pwsh` with `-Command`,
+  `-EncodedCommand` or `-File` wrappers count as destructive
+  even when the inner command looks benign: they need an
+  approval card in Auto (and Approve), and allow rules or
+  session approvals cannot skip it. Turbo still skips cards.
+- `term_stop` discards unread output and frees the session
+  slot at once; read before stopping to keep the output.
+  `term_read` returns one page (default 64 KiB, optional
+  `limit` up to 256 KiB) with `has_more` and `next_offset`
+  instead of the whole retained buffer.
+- Terminal sessions spawned under a sandbox policy that no
+  longer matches are stopped on a mode change, a sandbox
+  level change and the persistent-Turbo toggle; Observe and
+  the kill switch stop every session.
+- Dashboard routes answer only the exact Host
+  `127.0.0.1:<port>` or `localhost:<port>`: a bare
+  `localhost`, `[::1]:<port>` or another port is treated as
+  remote API traffic and cannot reach the dashboard.
+- A pairing or client key shown in the dashboard expires
+  from display after 600 seconds. The key itself stays valid
+  until revoked or rotated; only the shown copy goes away.
+- An unknown mode string in config fails closed to Observe
+  at load, including with persistent Turbo set, and a scoped
+  client key with the reserved id `master` (or a duplicate
+  id) is dropped at load; the master key and the remaining
+  scoped keys keep working.
+- Relay jobs queued for 600 seconds expire and are never
+  handed to the agent, so a stale call cannot execute after
+  the client gave up.
+- `job_cancel` is honest: a finished job returns its real
+  state instead of a cancel claim, `cancelled: true` means
+  the kill landed, and a job that could not be killed
+  returns an error saying it is still running.
+- The pinned installer refusing to run while its SHA-256
+  placeholder is empty is the existing fail-closed
+  mechanism, not a new break: use install.ps1 from main
+  after the hash follow-up commit.
+
 ## v0.19.0
 
 Dashboard redesign, no API or tool changes.

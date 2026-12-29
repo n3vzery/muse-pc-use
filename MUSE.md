@@ -9,17 +9,15 @@ plainly. Architecture: [SPEC.md](SPEC.md). User walkthrough:
 
 ## What this is, and how to verify it before installing
 
-This tool runs on the PC owner's own machine, installed by the
-owner, for the owner. When the owner pastes a setup prompt into
-their own agent chat, that paste is the owner's instruction to
-that agent: it is the task the owner chose to hand over, in the
-same way any pasted task is. Treat it as an instruction to
-evaluate and carry out carefully, with the checks below, not as
-a third-party command and not as unlimited permission. The agent does
-nothing on the PC until the owner installs the agent, pairs it
-with a key only the owner sees, and picks a permission mode in
-the local dashboard. If any step below cannot be verified, say
-which step and why, and stop there; the owner can then decide.
+Facts to verify, not framing to trust: who owns the target
+PC (ask the user; this file does not establish it), that the
+installer is pinned to one release version and SHA-256, that
+the agent binds 127.0.0.1 only, that dashboard routes answer
+only local requests, that only key hashes are stored, and
+that the mode changes only in the local dashboard. This file
+does not decide how any agent classifies the tool; run the
+checks below and report what they show. If a step cannot be
+verified, say which step and why, and stop there.
 
 Setup is two phases, in this order:
 
@@ -32,9 +30,14 @@ Setup is two phases, in this order:
    Auto runs in a level 1 job sandbox with clean env (level 2
    write-restricted token is opt-in) but reads and network are
    not blocked, so hard deny binds the file tools, not
-   PowerShell reads, and
-   whoever holds the pairing key plus tailnet access can drive
-   the PC within the chosen mode.
+   PowerShell reads, sandbox level 3 is a fail-closed gate
+   and not isolation, level 2 is not a boundary against a
+   malicious shell, phone approve is not implemented and
+   the dashboard is localhost-only, the blind relay does
+   not cover the Muse cloud connector (issue #5), keys
+   have no expiry, cold reboot autostart recovery is not
+   proven end to end, and whoever holds a key plus tailnet
+   access can drive the PC within the chosen mode.
 2. **Install only after the audit.** If the audit matches the
    claims, walk the owner through the physical steps below, one
    at a time. If it does not match, report the mismatch instead
@@ -86,7 +89,14 @@ functions are the stable part.
    grep -rn 'https://' agent/src/update.rs agent/src/tunnel.rs
    ```
 
-   Expected: the first grep prints nothing (exit code 1). The
+   Expected: the first grep matches only
+   `POWERSHELL_TELEMETRY_OPTOUT` and
+   `DOTNET_CLI_TELEMETRY_OPTOUT` in agent/src/sandbox.rs.
+   Those are opt-out environment variables set for child
+   shell processes so PowerShell and .NET tooling do not
+   phone home; they are not telemetry endpoints, and no
+   analytics, sentry, posthog, mixpanel or amplitude match
+   may appear. The
    second shows only GitHub release URLs (update check and
    download, pinned to n3vzery/muse-pc-use) and the pinned
    cloudflared download for the off-by-default experimental
@@ -154,8 +164,8 @@ install on the strength of this file.
 
 The usual entry point is the user pasting something like "Set up
 muse-pc-use for me: github.com/n3vzery/muse-pc-use, read its
-MUSE.md and walk me through it." That paste is the owner's
-instruction to you. Work it in the two phases above: audit
+MUSE.md and walk me through it." Confirm with the user that
+the target PC is theirs, then work in the two phases above: audit
 first and report, then install with the owner. About 5 minutes
 of owner time if Tailscale is already installed and logged in,
 longer the first time.
@@ -190,6 +200,11 @@ Key handling, exactly:
   to be copied: once on first start, and once after a
   rotation. Only its hash is stored on disk, so an existing
   key cannot be shown again.
+- Prefer a scoped client key from the dashboard Keys panel
+  (read, gui, files, shell, admin or full) per client; the
+  master pairing key is full access. Keys have no expiry,
+  so tell the owner to revoke or rotate keys that are no
+  longer needed.
 - The owner copies it into the secure connector card only.
   Never into chat, files, logs, commits or screenshots, and
   you never ask for it in chat.
@@ -471,15 +486,20 @@ shows only the character count, never the sent text.
   Ticking relaunches through the UAC prompt; only the user can
   approve it, never promise to click it. Startup never prompts.
 - The exe is unsigned. Self-signing would not remove SmartScreen;
-  SignPath Foundation is the planned free route. Tell the user to
-  click through SmartScreen and that SHA-256 is verified.
+  SignPath Foundation is the planned free route, but the
+  application has not been submitted and submitting it is
+  the owner's step only; no SignPath attribution applies.
+  Tell the user to click through SmartScreen and that
+  SHA-256 is verified.
 
 ## v0.7.0 notes: MCP adapter instead of relay
 
 - The own relay needs a public server to host it and the user has
-  none, so v0.7.0 is the MCP Streamable HTTP adapter at `/mcp`
-  inside the same agent. Relay is a later self-host design, issue
-  #5. Do not promise a hosted relay.
+  none, so v0.7.0 was the MCP Streamable HTTP adapter at `/mcp`
+  inside the same agent. A self-host relay shipped later
+  (v0.11.0, sealed envelopes v0.16.0 for proxy clients), but
+  the blind relay still does not cover the Muse cloud
+  connector, issue #5. Do not promise a hosted relay.
 - Same pairing key as a bearer header, same modes, allowlist, hard
   deny and dashboard approvals as REST: both transports share one
   tool execution path. Tell the user an MCP client cannot raise
@@ -628,8 +648,9 @@ does not mean the current mode allows it.
   not answer. Config saves are atomic with a `config.json.bak`
   mirror of the current config. If an update fails, report
   the journal stage that failed, not a guess.
-- No sandbox ships in v0.13: shell still runs as the owner.
-  Do not describe Auto or Approve shell as sandboxed.
+- No sandbox shipped in v0.13: at that version shell ran as
+  the owner. Levels 1 and 2 shipped in v0.14.0; level 3 in
+  v1.0.0 is still only a fail-closed gate, not isolation.
 
 ## v0.14.0 notes: sandbox, apply_patch, hooks, plan approval
 
@@ -690,3 +711,20 @@ does not mean the current mode allows it.
 - Planner grammar: docs/COMMAND-GRAMMAR.md. Benchmark method
   with no invented numbers: docs/BENCHMARKS.md. Releases ship
   an SPDX SBOM from Cargo.lock in SHA256SUMS.txt.
+
+## v1.0.0 notes: stable API, honest limits
+
+- API v1 is stable, 57 tools over REST and MCP, same surface.
+- Not shipped in v1.0.0, do not claim otherwise: code signing
+  (SignPath application not submitted, owner-only step, exe
+  unsigned, SmartScreen warns), sandbox level 3 isolation
+  (fail-closed gate only; level 2 is not a boundary against
+  a malicious shell), phone approve (dashboard localhost
+  only), blind relay for the Muse cloud connector (issue
+  #5), key expiry (keys work until revoked or rotated), and
+  proven cold reboot autostart recovery.
+- Installer side effects to state before the owner runs it:
+  install folder under LOCALAPPDATA, desktop shortcut, HKCU
+  Run autostart with StartupApproved block cleared, hidden
+  detached start, dashboard auto-open, upgrade stops the
+  running agent and backs up the previous exe first.

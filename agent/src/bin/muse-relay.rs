@@ -44,13 +44,66 @@ struct JobResponse {
     body: String,
 }
 
+/// How long a client call waits for the agent answer.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(660);
+/// A queued job older than this is dropped, never handed to the
+/// agent: it must not start executing after the client gave up.
+/// The margin below CLIENT_TIMEOUT covers poll-to-dispatch time.
+const JOB_TTL: Duration = Duration::from_secs(600);
+/// Queued jobs per agent. Beyond this the client gets 503 at
+/// once instead of an unbounded queue of stale work.
+const MAX_QUEUED_PER_AGENT: usize = 32;
+/// Distinct agent queues. A global client token must not let a
+/// caller mint unbounded queues with arbitrary agent ids.
+const MAX_AGENT_QUEUES: usize = 64;
+
+struct QueuedJob {
+    job: Job,
+    enqueued: std::time::Instant,
+}
+
 #[derive(Default)]
 struct Relay {
-    queues: HashMap<String, VecDeque<Job>>,
+    queues: HashMap<String, VecDeque<QueuedJob>>,
     /// request_id -> (owning agent id, client waiter). The owner
     /// binding stops one agent answering another agent's call.
     waiting: HashMap<String, (String, tokio::sync::oneshot::Sender<JobResponse>)>,
     next_id: u64,
+}
+
+impl Relay {
+    /// Drop expired jobs from one queue, releasing their client
+    /// waiters (the client then fails fast instead of hanging
+    /// until its own timeout), and prune the queue if empty.
+    fn expire_queue(&mut self, agent_id: &str, now: std::time::Instant) {
+        let mut expired_ids = Vec::new();
+        if let Some(queue) = self.queues.get_mut(agent_id) {
+            queue.retain(|queued| {
+                let fresh = now.duration_since(queued.enqueued) < JOB_TTL;
+                if !fresh {
+                    expired_ids.push(queued.job.request_id.clone());
+                }
+                fresh
+            });
+            if queue.is_empty() {
+                self.queues.remove(agent_id);
+            }
+        }
+        for request_id in expired_ids {
+            self.waiting.remove(&request_id);
+        }
+    }
+
+    /// Remove one queued job (client timed out or disconnected
+    /// its wait): a job nobody waits for must never execute.
+    fn remove_queued(&mut self, agent_id: &str, request_id: &str) {
+        if let Some(queue) = self.queues.get_mut(agent_id) {
+            queue.retain(|queued| queued.job.request_id != request_id);
+            if queue.is_empty() {
+                self.queues.remove(agent_id);
+            }
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Relay>>;
@@ -80,17 +133,28 @@ fn parse_token_map(spec: &str, var_name: &str) -> Result<HashMap<String, String>
         if entry.is_empty() {
             continue;
         }
+        // Never echo the entry or its left side in an error: a
+        // malformed entry can be a bare token, and this message
+        // lands in service logs.
         let (agent_id, token) = entry
             .split_once('=')
-            .ok_or_else(|| format!("{var_name}: entry {entry:?} is not agent-id=token"))?;
+            .ok_or_else(|| format!("{var_name}: an entry is not agent-id=token"))?;
         let agent_id = agent_id.trim();
         let token = token.trim();
         if !valid_agent_id(agent_id) {
-            return Err(format!("{var_name}: bad agent id {agent_id:?}"));
+            return Err(format!("{var_name}: an entry has a bad agent id"));
         }
         if token.len() < 16 {
             return Err(format!(
                 "{var_name}: token for {agent_id} is under 16 characters"
+            ));
+        }
+        if map.contains_key(agent_id) {
+            return Err(format!("{var_name}: duplicate agent id {agent_id}"));
+        }
+        if map.values().any(|existing| existing == token) {
+            return Err(format!(
+                "{var_name}: token for {agent_id} is shared with another agent"
             ));
         }
         map.insert(agent_id.to_string(), token.to_string());
@@ -139,6 +203,7 @@ impl RelayAuth {
         if auth.legacy.is_none() && auth.agent_by_id.is_empty() {
             return Err("no agent tokens: set RELAY_AGENT_TOKENS".into());
         }
+        auth.validate_distinct_tokens()?;
         Ok(auth)
     }
 
@@ -148,6 +213,45 @@ impl RelayAuth {
             legacy: Some(token.to_string()),
             ..Default::default()
         }
+    }
+
+    /// Split tokens only split anything if they differ. A client
+    /// token equal to an agent token (or to the legacy token)
+    /// silently collapses the two sides into one credential, so
+    /// refuse to start instead of running with a false boundary.
+    /// The legacy token alone is exempt: being both sides is its
+    /// documented migration behavior.
+    fn validate_distinct_tokens(&self) -> Result<(), String> {
+        let mut client_tokens: Vec<&str> = Vec::new();
+        if let Some(token) = &self.client {
+            client_tokens.push(token);
+        }
+        client_tokens.extend(self.client_by_agent.values().map(|t| t.as_str()));
+        for client_token in &client_tokens {
+            if self.agent_by_id.values().any(|t| t == client_token) {
+                return Err(
+                    "a client token equals an agent token; use distinct split tokens".into(),
+                );
+            }
+            if self.legacy.as_deref() == Some(client_token) {
+                return Err("a client token equals RELAY_TOKEN; use distinct split tokens".into());
+            }
+        }
+        if let Some(legacy) = &self.legacy {
+            if self.agent_by_id.values().any(|t| t == legacy) {
+                return Err("an agent token equals RELAY_TOKEN; use distinct split tokens".into());
+            }
+        }
+        // One token bound to two agents in the client map would
+        // let one client credential reach both agents.
+        let mut seen: Vec<&str> = Vec::new();
+        for token in self.client_by_agent.values() {
+            if seen.contains(&token.as_str()) {
+                return Err("RELAY_CLIENT_TOKENS: one token is bound to two agents".into());
+            }
+            seen.push(token);
+        }
+        Ok(())
     }
 
     fn uses_legacy(&self) -> bool {
@@ -281,21 +385,44 @@ async fn client_call(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let request_id = {
         let mut relay = relay.lock().unwrap();
+        relay.expire_queue(&agent_id, std::time::Instant::now());
+        let queue_len = relay.queues.get(&agent_id).map_or(0, |q| q.len());
+        if queue_len >= MAX_QUEUED_PER_AGENT {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "agent queue full, retry later",
+            )
+                .into_response();
+        }
+        if queue_len == 0 && relay.queues.len() >= MAX_AGENT_QUEUES {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "too many agent queues",
+            )
+                .into_response();
+        }
         relay.next_id += 1;
         let request_id = relay.next_id.to_string();
         relay
             .waiting
             .insert(request_id.clone(), (agent_id.clone(), tx));
-        relay.queues.entry(agent_id).or_default().push_back(Job {
-            request_id: request_id.clone(),
-            method,
-            path: format!("/{path}{query}"),
-            headers,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-        });
+        relay
+            .queues
+            .entry(agent_id.clone())
+            .or_default()
+            .push_back(QueuedJob {
+                job: Job {
+                    request_id: request_id.clone(),
+                    method,
+                    path: format!("/{path}{query}"),
+                    headers,
+                    body: String::from_utf8_lossy(&bytes).into_owned(),
+                },
+                enqueued: std::time::Instant::now(),
+            });
         request_id
     };
-    match tokio::time::timeout(Duration::from_secs(660), rx).await {
+    match tokio::time::timeout(CLIENT_TIMEOUT, rx).await {
         Ok(Ok(resp)) => {
             let mut builder = axum::http::Response::builder().status(resp.status);
             for (k, v) in &resp.headers {
@@ -311,7 +438,11 @@ async fn client_call(
                 .into_response()
         }
         _ => {
-            relay.lock().unwrap().waiting.remove(&request_id);
+            // Client gave up: pull the job out of the queue too,
+            // so it can never execute stale after this timeout.
+            let mut relay = relay.lock().unwrap();
+            relay.waiting.remove(&request_id);
+            relay.remove_queued(&agent_id, &request_id);
             (
                 axum::http::StatusCode::GATEWAY_TIMEOUT,
                 "agent did not answer",
@@ -348,10 +479,22 @@ async fn agent_poll(
     for _ in 0..60 {
         {
             let mut relay = relay.lock().unwrap();
-            if let Some(queue) = relay.queues.get_mut(&agent_id) {
-                if let Some(job) = queue.pop_front() {
-                    return axum::Json(job).into_response();
-                }
+            // Expired jobs are dropped here, never handed out:
+            // the client already timed out on them.
+            relay.expire_queue(&agent_id, std::time::Instant::now());
+            let popped = relay
+                .queues
+                .get_mut(&agent_id)
+                .and_then(|queue| queue.pop_front());
+            if relay
+                .queues
+                .get(&agent_id)
+                .map_or(false, |queue| queue.is_empty())
+            {
+                relay.queues.remove(&agent_id);
+            }
+            if let Some(queued) = popped {
+                return axum::Json(queued.job).into_response();
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -400,6 +543,15 @@ async fn agent_respond(
     }
 }
 
+/// True only for an explicit loopback bind. Hostnames and
+/// wildcard binds count as exposed: the warning is the safe side.
+fn bind_is_loopback(bind: &str) -> bool {
+    match bind.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr.ip().is_loopback(),
+        Err(_) => false,
+    }
+}
+
 fn router(auth: RelayAuth) -> axum::Router {
     let state: (Shared, RelayAuth) = (Arc::new(Mutex::new(Relay::default())), auth);
     axum::Router::new()
@@ -434,6 +586,13 @@ async fn main() {
         );
     }
     let bind = std::env::var("RELAY_BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
+    if !bind_is_loopback(&bind) {
+        eprintln!(
+            "muse-relay: WARNING: RELAY_BIND {bind} is not loopback and this relay \
+             speaks plain HTTP: relay tokens and plaintext jobs are visible on the \
+             network. Bind loopback behind a TLS reverse proxy you control."
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&bind).await.expect("bind");
     println!("muse-relay on {bind}");
     axum::serve(listener, router(auth)).await.expect("serve");
@@ -672,6 +831,86 @@ mod tests {
         assert!(parse_token_map("pc1=short", "X").is_err());
         assert!(parse_token_map("bad id=agent-token-123456", "X").is_err());
         assert!(parse_token_map("noequals", "X").is_err());
+    }
+
+    #[test]
+    fn token_map_rejects_duplicates_and_never_echoes_tokens() {
+        assert!(parse_token_map("pc1=agent-token-pc1-123,pc1=agent-token-pc1-456", "X").is_err());
+        assert!(parse_token_map("pc1=shared-token-123456,pc2=shared-token-123456", "X").is_err());
+        // A malformed entry that is a bare token must not be
+        // echoed into the error (it lands in service logs).
+        let err = parse_token_map("bare-secret-token-123456", "X").unwrap_err();
+        assert!(!err.contains("bare-secret"), "{err}");
+        let err = parse_token_map("bad id!=agent-token-123456", "X").unwrap_err();
+        assert!(!err.contains("agent-token"), "{err}");
+    }
+
+    #[test]
+    fn identical_client_and_agent_tokens_refused() {
+        let auth = RelayAuth {
+            legacy: None,
+            client: Some("same-token-123456789".into()),
+            client_by_agent: HashMap::new(),
+            agent_by_id: parse_token_map("pc1=same-token-123456789", "X").unwrap(),
+        };
+        assert!(auth.validate_distinct_tokens().is_err());
+        let auth = RelayAuth {
+            legacy: Some("legacy-token-123456".into()),
+            client: None,
+            client_by_agent: parse_token_map("pc1=legacy-token-123456", "X").unwrap(),
+            agent_by_id: HashMap::new(),
+        };
+        assert!(auth.validate_distinct_tokens().is_err());
+        // Legacy alone stays legal: both sides is its migration job.
+        assert!(RelayAuth::legacy("legacy-token-123456")
+            .validate_distinct_tokens()
+            .is_ok());
+    }
+
+    #[test]
+    fn bind_loopback_detection() {
+        assert!(bind_is_loopback("127.0.0.1:8790"));
+        assert!(bind_is_loopback("[::1]:8790"));
+        assert!(!bind_is_loopback("0.0.0.0:8790"));
+        assert!(!bind_is_loopback("192.168.1.5:8790"));
+        assert!(!bind_is_loopback("localhost:8790"));
+    }
+
+    #[test]
+    fn expired_and_timed_out_jobs_leave_the_queue() {
+        let mut relay = Relay::default();
+        let job = |id: &str| Job {
+            request_id: id.to_string(),
+            method: "POST".into(),
+            path: "/v1/tools/health".into(),
+            headers: Vec::new(),
+            body: "{}".into(),
+        };
+        let now = std::time::Instant::now();
+        relay.queues.insert(
+            "pc1".into(),
+            VecDeque::from([
+                QueuedJob {
+                    job: job("1"),
+                    enqueued: now - JOB_TTL - Duration::from_secs(1),
+                },
+                QueuedJob {
+                    job: job("2"),
+                    enqueued: now,
+                },
+            ]),
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        relay.waiting.insert("1".into(), ("pc1".into(), tx));
+        relay.expire_queue("pc1", now);
+        let queue = &relay.queues["pc1"];
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].job.request_id, "2");
+        assert!(!relay.waiting.contains_key("1"));
+        // Client timeout path: the queued job is pulled too.
+        relay.remove_queued("pc1", "2");
+        assert!(!relay.queues.contains_key("pc1"));
+        assert!(JOB_TTL < CLIENT_TIMEOUT);
     }
 
     #[test]

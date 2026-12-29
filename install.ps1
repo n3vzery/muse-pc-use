@@ -13,11 +13,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
-$PinnedVersion = 'v0.19.0'
-# Filled from the published release in a follow-up commit on main.
-# While empty, the pinned install refuses to run (fail closed):
-# use install.ps1 from main, not from a release tag.
-$PinnedSha256 = '08f19cf9aa679512d99410ea13660b53fd1dc8815bd77825b7c8186a96e1158c'
+$PinnedVersion = 'v1.0.0'
+# Placeholder: filled from the published release exe in a
+# follow-up commit on main after the release build. While
+# empty, the pinned install refuses to run (fail closed):
+# use install.ps1 from main after that commit, not a tag copy.
+$PinnedSha256 = ''
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }
@@ -75,6 +76,24 @@ try {
     }
     Write-Host "Downloaded $ExeName $Version, SHA-256 OK ($actual). Installing..."
 
+    # Upgrade backup: keep the previous exe next to the new one
+    # before anything is stopped or replaced, so a failed copy
+    # can restore it and the failure text can say what remains.
+    $targetExeEarly = Join-Path $InstallDir $ExeName
+    $backupExe = Join-Path $InstallDir ($ExeName + '.bak')
+    $hadPrevious = Test-Path $targetExeEarly
+    $backupMade = $false
+    if ($hadPrevious) {
+        try {
+            Copy-Item $targetExeEarly $backupExe -Force -ErrorAction Stop
+            $backupMade = $true
+            Write-Host "Previous exe backed up to $backupExe"
+        } catch {
+            Fail "Could not back up the previous exe to $backupExe : $_ Nothing was updated."
+            return
+        }
+    }
+
     # 3. Install per-user, no admin rights needed.
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $targetExe = Join-Path $InstallDir $ExeName
@@ -108,7 +127,24 @@ try {
         }
     }
     if (-not $installed) {
-        Fail "Could not replace $targetExe (file in use?). Stop the agent from the dashboard (Stop agent and watchdog), then run the installer again. Nothing was updated."
+        $restored = $false
+        if ($backupMade -and -not (Test-Path $targetExe)) {
+            try {
+                Copy-Item $backupExe $targetExe -Force -ErrorAction Stop
+                $restored = $true
+            } catch {
+                Write-Host "Restore of the previous exe also failed: $_" -ForegroundColor Yellow
+            }
+        }
+        if ($restored) {
+            Fail "Could not replace $targetExe (file in use?). The previous exe was restored from $backupExe and nothing was updated. Stop the agent from the dashboard (Stop agent and watchdog), then run the installer again."
+        } elseif ($hadPrevious -and (Test-Path $targetExe)) {
+            Fail "Could not replace $targetExe (file in use?). The previous exe is still in place, a backup is at $backupExe, and nothing was updated. Stop the agent from the dashboard (Stop agent and watchdog), then run the installer again."
+        } elseif ($backupMade) {
+            Fail "Could not replace $targetExe and it is now missing. The previous exe backup is at $backupExe : copy it back to $targetExe by hand, then run the installer again."
+        } else {
+            Fail "Could not install $targetExe (file in use?). Nothing was installed. Stop anything using that path, then run the installer again."
+        }
         return
     }
     Write-Host "Installed to $targetExe, hash verified on disk."
@@ -136,6 +172,16 @@ try {
 try {
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     Set-ItemProperty -Path $runKey -Name 'muse-pc-use' -Value "`"$targetExe`" --watchdog"
+    # Clear a StartupApproved block (Task Manager / Settings
+    # Startup disable) so the Run entry really launches at logon.
+    $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+    if (Test-Path $approvedKey) {
+        $blocked = Get-ItemProperty -Path $approvedKey -Name 'muse-pc-use' -ErrorAction SilentlyContinue
+        if ($blocked) {
+            Remove-ItemProperty -Path $approvedKey -Name 'muse-pc-use' -ErrorAction Stop
+            Write-Host 'Cleared the StartupApproved block on autostart.'
+        }
+    }
     Write-Host 'Autostart enabled (HKCU Run, watchdog first).'
 } catch {
     Write-Host "Autostart failed: $_" -ForegroundColor Yellow
@@ -146,25 +192,39 @@ try {
 # controls live in the dashboard, the console window is not needed.
 Start-Process $targetExe -WindowStyle Hidden
 
-# 5. Verify the dashboard answers before claiming success.
+# 6. Verify the answering service is this agent at the
+# installed version before claiming success: any HTTP service
+# on the port is not enough, the dashboard must name
+# muse-pc-use and the version just installed.
 $dashboard = 'http://127.0.0.1:8765/'
+$versionNumber = $Version.TrimStart('v')
 $ready = $false
+$sawHttp = $false
 foreach ($attempt in 1..15) {
     try {
-        $null = Invoke-WebRequest -UseBasicParsing $dashboard -TimeoutSec 2
-        $ready = $true
-        break
+        $response = Invoke-WebRequest -UseBasicParsing $dashboard -TimeoutSec 2
+        $sawHttp = $true
+        $body = [string]$response.Content
+        if ($body -match 'muse-pc-use' -and $body -match [regex]::Escape($versionNumber)) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Seconds 1
     } catch {
         Start-Sleep -Seconds 1
     }
 }
 if ($ready) {
-    Write-Host 'Agent started and dashboard verified. Opening it for pairing.' -ForegroundColor Green
+    Write-Host "Agent started and dashboard verified as muse-pc-use $Version. Opening it for pairing." -ForegroundColor Green
     Start-Process $dashboard
+} elseif ($sawHttp) {
+    Write-Host "Something answers at $dashboard but it did not identify as muse-pc-use $Version, so success is not claimed." -ForegroundColor Yellow
+    Write-Host 'Another service may hold port 8765, or an older agent is still running. Stop it, then start the installed agent:'
+    Write-Host "Start-Process `"$targetExe`""
 } else {
     Write-Host "Agent installed but the dashboard did not answer at $dashboard yet." -ForegroundColor Yellow
     Write-Host "Start it manually: Start-Process `"$targetExe`""
 }
 Write-Host "Dashboard: $dashboard"
 Write-Host 'Connection: Tailscale Serve is the working transport (see docs/CONNECT.md).'
-Write-Host 'In the dashboard: copy the pairing key into the Muse custom connector card. Never paste the key in chat.'
+Write-Host 'In the dashboard: prefer a scoped client key from the Keys panel for each client (the master pairing key is full access, keys have no expiry, revoke or rotate when done). Paste the key into the Muse custom connector card only, never in chat.'

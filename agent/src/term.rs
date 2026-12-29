@@ -22,6 +22,11 @@ use std::time::{Duration, Instant};
 pub const SESSION_BUFFER_CAP: usize = 1024 * 1024;
 /// One term_send call may not paste more than this.
 pub const SEND_CAP_BYTES: usize = 64 * 1024;
+/// Default term_read page: at most this many raw bytes per
+/// call, however much the ring holds.
+pub const READ_PAGE_BYTES: usize = 64 * 1024;
+/// Hard ceiling for a caller-requested term_read page.
+pub const READ_PAGE_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub struct OutputBuffer {
@@ -53,18 +58,30 @@ impl OutputBuffer {
         }
     }
 
-    /// Bytes from `offset` to the end. Returns (bytes, next_offset,
-    /// truncated): truncated means offset had already fallen off the
-    /// ring, so the answer starts at the oldest byte still kept.
-    fn read(&self, offset: u64) -> (Vec<u8>, u64, bool) {
+    /// One page of bytes from `offset`, at most `limit` of
+    /// them. Returns (bytes, next_offset, truncated, has_more):
+    /// truncated means offset had already fallen off the ring,
+    /// so the page starts at the oldest byte still kept;
+    /// next_offset is the cursor for the following page and
+    /// has_more says bytes remain past it.
+    fn read_page(&self, offset: u64, limit: usize) -> (Vec<u8>, u64, bool, bool) {
         if offset >= self.total {
-            return (Vec::new(), self.total, false);
+            return (Vec::new(), self.total, false, false);
         }
         let truncated = offset < self.base;
         let start = offset.max(self.base);
         let skip = (start - self.base) as usize;
-        let bytes: Vec<u8> = self.data.iter().skip(skip).copied().collect();
-        (bytes, self.total, truncated)
+        let bytes: Vec<u8> = self.data.iter().skip(skip).take(limit).copied().collect();
+        let next = start + bytes.len() as u64;
+        (bytes, next, truncated, next < self.total)
+    }
+
+    /// Bytes from `offset` to the end, unpaged. Test helper;
+    /// the tool surface reads through read_page.
+    #[cfg(test)]
+    fn read(&self, offset: u64) -> (Vec<u8>, u64, bool) {
+        let (bytes, next, truncated, _) = self.read_page(offset, usize::MAX);
+        (bytes, next, truncated)
     }
 
     /// Display clear: drop kept bytes, keep absolute offsets moving.
@@ -76,10 +93,33 @@ impl OutputBuffer {
 
 struct Session {
     buffer: Arc<Mutex<OutputBuffer>>,
-    backend: Option<Backend>,
+    backend: Arc<Backend>,
     cwd: String,
     started: Instant,
     pid: Option<u32>,
+    /// Sandbox policy the shell was spawned under. A live
+    /// session keeps that policy until it stops; the manager
+    /// compares it against the current policy in
+    /// `invalidate_stale_sessions` so a mode or sandbox change
+    /// can retire sessions spawned under the old rules.
+    policy_fingerprint: String,
+    sandbox_level: &'static str,
+}
+
+/// Identity of the spawn-relevant policy fields. Two policies
+/// with the same fingerprint confine a shell the same way.
+fn policy_fingerprint(policy: &crate::sandbox::SandboxPolicy) -> String {
+    format!(
+        "{}|{}|{:?}|{}|{}|{}|{}|{}",
+        policy.level.as_str(),
+        policy.max_processes,
+        policy.memory_limit_bytes,
+        policy.ui_restrictions,
+        policy.extra_env_allow.join(","),
+        policy.level3_offline_user,
+        policy.level3_online_user,
+        policy.level3_network,
+    )
 }
 
 pub const MAX_SESSIONS: usize = 4;
@@ -105,20 +145,15 @@ impl SessionManager {
         }
     }
 
-    fn session_running(session: &Session) -> bool {
-        session
-            .backend
-            .as_ref()
-            .map(|b| b.is_running())
-            .unwrap_or(false)
-    }
-
     pub fn is_running(&self) -> bool {
-        self.sessions
+        let backends: Vec<Arc<Backend>> = self
+            .sessions
             .lock()
             .unwrap()
             .values()
-            .any(Self::session_running)
+            .map(|s| s.backend.clone())
+            .collect();
+        backends.iter().any(|b| b.is_running())
     }
 
     pub fn start(
@@ -132,30 +167,98 @@ impl SessionManager {
                 "bad_request: session name must be 1-32 chars of a-z, 0-9, - or _".to_string(),
             );
         }
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(existing) = sessions.get(name) {
-            if Self::session_running(existing) {
+        // Phase 1 under the lock: refuse a running same-name
+        // session, and collect dead sessions that stand in the
+        // way (the same name, or any dead session when the cap
+        // would otherwise reject the start). Dead sessions are
+        // removed from the map here and stopped outside the
+        // lock, so their handles and buffers are freed and the
+        // slot is reusable.
+        let mut retired: Vec<Arc<Backend>> = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(existing) = sessions.get(name) {
+                if existing.backend.is_running() {
+                    return Err(format!(
+                        "bad_request: terminal session '{name}' already running, use term_stop first"
+                    ));
+                }
+            }
+            if let Some(dead) = sessions.remove(name) {
+                retired.push(dead.backend);
+            }
+            if sessions.len() >= MAX_SESSIONS {
+                let mut dead_names: Vec<(Instant, String)> = sessions
+                    .iter()
+                    .filter(|(_, s)| !s.backend.is_running())
+                    .map(|(n, s)| (s.started, n.clone()))
+                    .collect();
+                dead_names.sort();
+                for (_, dead_name) in dead_names {
+                    if sessions.len() < MAX_SESSIONS {
+                        break;
+                    }
+                    if let Some(dead) = sessions.remove(&dead_name) {
+                        retired.push(dead.backend);
+                    }
+                }
+            }
+            if sessions.len() >= MAX_SESSIONS {
+                drop(sessions);
+                stop_backends(retired);
                 return Err(format!(
-                    "bad_request: terminal session '{name}' already running, use term_stop first"
+                    "bad_request: at most {MAX_SESSIONS} terminal sessions, stop one first"
                 ));
             }
-        } else if sessions.len() >= MAX_SESSIONS {
+        }
+        stop_backends(retired);
+        // Phase 2: spawn without holding the sessions lock, so
+        // a slow shell start cannot stall reads and sends on
+        // other sessions.
+        let buffer = Arc::new(Mutex::new(OutputBuffer::new(SESSION_BUFFER_CAP)));
+        let (backend, pid) = Backend::spawn(cwd, buffer.clone(), sandbox_policy)?;
+        let backend = Arc::new(backend);
+        // Phase 3: insert, rechecking the races phase 1 could
+        // not see. A loser stops its fresh shell instead of
+        // leaking it or evicting the winner.
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .get(name)
+            .map(|s| s.backend.is_running())
+            .unwrap_or(false)
+        {
+            drop(sessions);
+            backend.stop();
+            return Err(format!(
+                "bad_request: terminal session '{name}' already running, use term_stop first"
+            ));
+        }
+        if !sessions.contains_key(name) && sessions.len() >= MAX_SESSIONS {
+            drop(sessions);
+            backend.stop();
             return Err(format!(
                 "bad_request: at most {MAX_SESSIONS} terminal sessions, stop one first"
             ));
         }
-        let buffer = Arc::new(Mutex::new(OutputBuffer::new(SESSION_BUFFER_CAP)));
-        let (backend, pid) = Backend::spawn(cwd, buffer.clone(), sandbox_policy)?;
-        sessions.insert(
+        let replaced = sessions.insert(
             name.to_string(),
             Session {
                 buffer,
-                backend: Some(backend),
+                backend,
                 cwd: cwd.to_string_lossy().to_string(),
                 started: Instant::now(),
                 pid,
+                policy_fingerprint: policy_fingerprint(sandbox_policy),
+                sandbox_level: sandbox_policy.level.as_str(),
             },
         );
+        drop(sessions);
+        if let Some(dead) = replaced {
+            // A same-name session that died during the spawn
+            // race: stop it so its handles are not leaked by
+            // the overwrite.
+            dead.backend.stop();
+        }
         Ok(serde_json::json!({
             "running": true,
             "name": name,
@@ -172,14 +275,17 @@ impl SessionManager {
                 "bad_request: term_send text over {SEND_CAP_BYTES} bytes"
             ));
         }
-        let mut sessions = self.sessions.lock().unwrap();
-        let Some(session) = sessions.get_mut(name) else {
-            return Err(format!(
-                "bad_request: no terminal session '{name}', call term_start first"
-            ));
-        };
-        let Some(backend) = session.backend.as_mut() else {
-            return Err("bad_request: terminal session stopped, call term_start".to_string());
+        // Clone the backend handle and write outside the
+        // sessions lock: a shell that stops reading its input
+        // pipe blocks this call, not every other session.
+        let backend = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get(name) else {
+                return Err(format!(
+                    "bad_request: no terminal session '{name}', call term_start first"
+                ));
+            };
+            session.backend.clone()
         };
         if !backend.is_running() {
             return Err("bad_request: terminal session exited, call term_start".to_string());
@@ -189,102 +295,198 @@ impl SessionManager {
     }
 
     pub fn read(&self, name: &str, offset: u64, wait_ms: u64) -> Result<serde_json::Value, String> {
+        self.read_page(name, offset, wait_ms, None)
+    }
+
+    /// One page of output from `offset`. The page is capped
+    /// (default READ_PAGE_BYTES, at most READ_PAGE_MAX_BYTES)
+    /// so a session with a full 1 MiB ring never serializes
+    /// the whole buffer per call; `next_offset` is the cursor
+    /// for the next page and `has_more` says whether bytes
+    /// remain past it. Existing fields keep their meaning.
+    pub fn read_page(
+        &self,
+        name: &str,
+        offset: u64,
+        wait_ms: u64,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, String> {
+        let page_limit = limit
+            .unwrap_or(READ_PAGE_BYTES)
+            .clamp(1, READ_PAGE_MAX_BYTES);
+        let (buffer, backend) = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get(name) else {
+                return Err(format!(
+                    "bad_request: no terminal session '{name}', call term_start first"
+                ));
+            };
+            (session.buffer.clone(), session.backend.clone())
+        };
         let deadline = Instant::now() + Duration::from_millis(wait_ms.min(10_000));
         loop {
-            let (value, has_new, running) = {
-                let sessions = self.sessions.lock().unwrap();
-                let Some(session) = sessions.get(name) else {
-                    return Err(format!(
-                        "bad_request: no terminal session '{name}', call term_start first"
-                    ));
-                };
-                let buffer = session.buffer.lock().unwrap();
-                let (bytes, next, truncated) = buffer.read(offset);
-                let running = Self::session_running(session);
-                let exit_code = session.backend.as_ref().and_then(|b| b.exit_code());
-                let value = serde_json::json!({
+            // Copy the page under the buffer lock, then clean
+            // and serialize outside every lock.
+            let (bytes, next, truncated, has_more, base) = {
+                let buffer = buffer.lock().unwrap();
+                let (bytes, next, truncated, has_more) = buffer.read_page(offset, page_limit);
+                (bytes, next, truncated, has_more, buffer.base)
+            };
+            let running = backend.is_running();
+            if !bytes.is_empty() || !running || Instant::now() >= deadline {
+                return Ok(serde_json::json!({
                     "name": name,
                     // ANSI stripped consistently, same as the dashboard.
                     // Offsets count raw stream bytes, so the cursor is
                     // stable even though the text is cleaned.
                     "output": crate::clean_terminal_text(&bytes),
                     "next_offset": next,
-                    "base_offset": buffer.base,
+                    "base_offset": base,
                     "truncated": truncated,
+                    "has_more": has_more,
+                    "page_limit": page_limit,
                     "running": running,
-                    "exit_code": exit_code,
-                });
-                (value, !bytes.is_empty(), running)
-            };
-            if has_new || !running || Instant::now() >= deadline {
-                return Ok(value);
+                    "exit_code": backend.exit_code(),
+                }));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     pub fn interrupt(&self, name: &str) -> Result<serde_json::Value, String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let Some(session) = sessions.get_mut(name) else {
-            return Err(format!("bad_request: no terminal session '{name}'"));
-        };
-        let Some(backend) = session.backend.as_mut() else {
-            return Err("bad_request: terminal session stopped".to_string());
+        let backend = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get(name) else {
+                return Err(format!("bad_request: no terminal session '{name}'"));
+            };
+            session.backend.clone()
         };
         backend.interrupt()?;
         Ok(serde_json::json!({"ok": true, "name": name}))
     }
 
+    /// Stop one session and free its slot and buffer at once.
+    /// The backend stop (terminate plus a brief exit wait)
+    /// runs outside the sessions lock. Final unread output is
+    /// gone with the buffer; read before stopping to keep it.
     pub fn stop(&self, name: &str) -> serde_json::Value {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(name) {
-            if let Some(backend) = session.backend.take() {
-                backend.stop();
-            }
+        let removed = self.sessions.lock().unwrap().remove(name);
+        if let Some(session) = removed {
+            session.backend.stop();
         }
         serde_json::json!({"ok": true, "name": name, "running": false})
     }
 
-    /// Kill switch and Observe transition: every session stops.
+    /// Kill switch and Observe transition: every session stops
+    /// and the map is emptied.
     pub fn stop_all(&self) {
-        let mut sessions = self.sessions.lock().unwrap();
-        for session in sessions.values_mut() {
-            if let Some(backend) = session.backend.take() {
-                backend.stop();
-            }
-        }
+        let drained: Vec<Session> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.drain().map(|(_, s)| s).collect()
+        };
+        stop_backends(drained.into_iter().map(|s| s.backend).collect());
     }
 
-    fn session_status(name: &str, session: &Session) -> serde_json::Value {
-        let running = Self::session_running(session);
-        let buffer = session.buffer.lock().unwrap();
+    /// Retire live sessions spawned under a different sandbox
+    /// policy than `current`, for example after a mode change
+    /// away from Turbo or a dashboard sandbox level change.
+    /// Sessions already matching the current policy keep
+    /// running. Returns how many sessions were stopped. The
+    /// caller owns mode and config state, so the caller must
+    /// invoke this with the policy it would spawn under now.
+    pub fn invalidate_stale_sessions(&self, current: &crate::sandbox::SandboxPolicy) -> usize {
+        let fingerprint = policy_fingerprint(current);
+        let stale: Vec<Arc<Backend>> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let names: Vec<String> = sessions
+                .iter()
+                .filter(|(_, s)| s.policy_fingerprint != fingerprint)
+                .map(|(n, _)| n.clone())
+                .collect();
+            names
+                .into_iter()
+                .filter_map(|n| sessions.remove(&n))
+                .map(|s| s.backend)
+                .collect()
+        };
+        let count = stale.len();
+        stop_backends(stale);
+        count
+    }
+
+    fn session_status(
+        name: &str,
+        cwd: &str,
+        pid: Option<u32>,
+        started: Instant,
+        sandbox_level: &str,
+        buffer: &Arc<Mutex<OutputBuffer>>,
+        backend: &Arc<Backend>,
+    ) -> serde_json::Value {
+        let running = backend.is_running();
+        let (total, base) = {
+            let buffer = buffer.lock().unwrap();
+            (buffer.total, buffer.base)
+        };
         serde_json::json!({
             "name": name,
             "running": running,
             "state": if running { "running" } else { "exited" },
-            "cwd": session.cwd,
-            "pid": session.pid,
-            "exit_code": session.backend.as_ref().and_then(|b| b.exit_code()),
-            "next_offset": buffer.total,
-            "base_offset": buffer.base,
-            "uptime_secs": session.started.elapsed().as_secs(),
+            "cwd": cwd,
+            "pid": pid,
+            "sandbox": sandbox_level,
+            "exit_code": backend.exit_code(),
+            "next_offset": total,
+            "base_offset": base,
+            "uptime_secs": started.elapsed().as_secs(),
         })
     }
 
     pub fn status(&self, name: &str) -> serde_json::Value {
-        let sessions = self.sessions.lock().unwrap();
-        let mut names: Vec<&String> = sessions.keys().collect();
-        names.sort();
-        let list: Vec<serde_json::Value> = names
+        // Snapshot the session handles under the lock, build
+        // the answer outside it.
+        type Snapshot = (
+            String,
+            String,
+            Option<u32>,
+            Instant,
+            &'static str,
+            Arc<Mutex<OutputBuffer>>,
+            Arc<Backend>,
+        );
+        let snapshots: Vec<Snapshot> = {
+            let sessions = self.sessions.lock().unwrap();
+            let mut names: Vec<&String> = sessions.keys().collect();
+            names.sort();
+            names
+                .into_iter()
+                .map(|n| {
+                    let s = &sessions[n];
+                    (
+                        n.clone(),
+                        s.cwd.clone(),
+                        s.pid,
+                        s.started,
+                        s.sandbox_level,
+                        s.buffer.clone(),
+                        s.backend.clone(),
+                    )
+                })
+                .collect()
+        };
+        let list: Vec<serde_json::Value> = snapshots
             .iter()
-            .map(|n| Self::session_status(n, &sessions[*n]))
+            .map(|(n, cwd, pid, started, level, buffer, backend)| {
+                Self::session_status(n, cwd, *pid, *started, level, buffer, backend)
+            })
             .collect();
-        match sessions.get(name) {
+        match snapshots.iter().find(|(n, ..)| n == name) {
             None => serde_json::json!({
                 "name": name, "running": false, "state": "none", "sessions": list
             }),
-            Some(session) => {
-                let mut value = Self::session_status(name, session);
+            Some((_, cwd, pid, started, level, buffer, backend)) => {
+                let mut value =
+                    Self::session_status(name, cwd, *pid, *started, level, buffer, backend);
                 value["sessions"] = serde_json::json!(list);
                 value
             }
@@ -295,27 +497,58 @@ impl SessionManager {
     /// cleaned output tail) of the default session, else any
     /// running one. Display only, never leaves localhost.
     pub fn dashboard_snapshot(&self) -> Option<(String, bool, String)> {
-        let sessions = self.sessions.lock().unwrap();
-        let session = sessions
-            .get(DEFAULT_SESSION)
-            .or_else(|| sessions.values().find(|s| Self::session_running(s)))
-            .or_else(|| sessions.values().next())?;
-        let running = Self::session_running(session);
-        let buffer = session.buffer.lock().unwrap();
-        let tail_start = buffer.total.saturating_sub(64 * 1024);
-        let (bytes, _, _) = buffer.read(tail_start);
-        Some((
-            session.cwd.clone(),
-            running,
-            crate::clean_terminal_text(&bytes),
-        ))
+        let (cwd, buffer, backend) = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions
+                .get(DEFAULT_SESSION)
+                .or_else(|| sessions.values().find(|s| s.backend.is_running()))
+                .or_else(|| sessions.values().next())?;
+            (
+                session.cwd.clone(),
+                session.buffer.clone(),
+                session.backend.clone(),
+            )
+        };
+        let running = backend.is_running();
+        let bytes = {
+            let buffer = buffer.lock().unwrap();
+            let tail_start = buffer.total.saturating_sub(64 * 1024);
+            buffer.read_page(tail_start, 64 * 1024).0
+        };
+        Some((cwd, running, crate::clean_terminal_text(&bytes)))
     }
 
     /// Clear display scrollback without killing sessions.
     pub fn clear_display(&self) {
-        for session in self.sessions.lock().unwrap().values() {
-            session.buffer.lock().unwrap().clear();
+        let buffers: Vec<Arc<Mutex<OutputBuffer>>> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| s.buffer.clone())
+            .collect();
+        for buffer in buffers {
+            buffer.lock().unwrap().clear();
         }
+    }
+}
+
+/// Stop backends in parallel: each stop waits briefly for its
+/// shell to exit, and four sequential waits would stall the
+/// kill switch path that calls this.
+fn stop_backends(backends: Vec<Arc<Backend>>) {
+    if backends.len() <= 1 {
+        for backend in backends {
+            backend.stop();
+        }
+        return;
+    }
+    let handles: Vec<_> = backends
+        .into_iter()
+        .map(|backend| std::thread::spawn(move || backend.stop()))
+        .collect();
+    for handle in handles {
+        let _ = handle.join();
     }
 }
 
@@ -324,15 +557,32 @@ impl SessionManager {
 // ---------------------------------------------------------------------
 
 #[cfg(windows)]
-struct Backend {
+struct WinHandles {
     hpcon: isize,
     input_write: isize,
     process: isize,
     guard: Option<crate::sandbox::JobGuard>,
 }
 
+/// Shared ConPTY backend. Handles sit behind an RwLock so a
+/// writer can hold a read lock across its blocking WriteFile
+/// while stop terminates the shell first and only closes the
+/// handles once no writer can still be using them; closing a
+/// handle under a blocked writer would risk the value being
+/// reused by an unrelated handle. Writes serialize on
+/// `write_lock` so two sends cannot interleave, except
+/// interrupt, which must not queue behind a blocked send.
+#[cfg(windows)]
+struct Backend {
+    handles: std::sync::RwLock<WinHandles>,
+    write_lock: Mutex<()>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
 #[cfg(windows)]
 unsafe impl Send for Backend {}
+#[cfg(windows)]
+unsafe impl Sync for Backend {}
 
 #[cfg(windows)]
 impl Backend {
@@ -455,52 +705,97 @@ impl Backend {
 
             Ok((
                 Backend {
-                    hpcon: hpcon.0,
-                    input_write: input_write.0 as isize,
-                    process: process_handle,
-                    guard,
+                    handles: std::sync::RwLock::new(WinHandles {
+                        hpcon: hpcon.0,
+                        input_write: input_write.0 as isize,
+                        process: process_handle,
+                        guard,
+                    }),
+                    write_lock: Mutex::new(()),
+                    stopped: std::sync::atomic::AtomicBool::new(false),
                 },
                 Some(pid),
             ))
         }
     }
 
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn write_raw(&self, bytes: &[u8], serialize: bool) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::WriteFile;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("bad_request: terminal session stopped, call term_start".to_string());
+        }
+        // Interrupt passes serialize=false: if a send is
+        // blocked on a full input pipe, Ctrl+C goes around it
+        // instead of queueing behind the very input it is
+        // meant to interrupt. One byte cannot interleave
+        // halfway.
+        let _write_guard = if serialize {
+            Some(self.write_lock.lock().unwrap())
+        } else {
+            self.write_lock.try_lock().ok()
+        };
+        let handles = self.handles.read().unwrap();
+        if handles.input_write == 0 || self.stopped.load(Ordering::SeqCst) {
+            return Err("bad_request: terminal session stopped, call term_start".to_string());
+        }
         unsafe {
-            let handle = HANDLE(self.input_write as *mut core::ffi::c_void);
-            let mut written: u32 = 0;
-            WriteFile(handle, Some(bytes), Some(&mut written), None)
-                .map_err(|e| format!("terminal write: {e}"))
+            let handle = HANDLE(handles.input_write as *mut core::ffi::c_void);
+            // WriteFile may accept part of the buffer; loop
+            // until everything is in or the pipe breaks. The
+            // read lock is held across the blocking write so
+            // stop cannot close the handle underneath it; stop
+            // terminates the shell first, which breaks the
+            // pipe and ends the write with an error.
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let mut written: u32 = 0;
+                WriteFile(handle, Some(&bytes[offset..]), Some(&mut written), None)
+                    .map_err(|e| format!("terminal write: {e}"))?;
+                if written == 0 {
+                    return Err("terminal write: pipe closed".to_string());
+                }
+                offset += written as usize;
+            }
+            Ok(())
         }
     }
 
-    fn write_input(&mut self, text: &str, enter: bool) -> Result<(), String> {
-        self.write_raw(text.as_bytes())?;
+    fn write_input(&self, text: &str, enter: bool) -> Result<(), String> {
+        // One serialized write for text plus Enter, so a
+        // concurrent send cannot slip between them.
         if enter {
+            let mut bytes = Vec::with_capacity(text.len() + 1);
+            bytes.extend_from_slice(text.as_bytes());
             // ConPTY input expects carriage return for Enter.
-            self.write_raw(b"\r")?;
+            bytes.push(b'\r');
+            self.write_raw(&bytes, true)
+        } else {
+            self.write_raw(text.as_bytes(), true)
         }
-        Ok(())
     }
 
-    fn interrupt(&mut self) -> Result<(), String> {
+    fn interrupt(&self) -> Result<(), String> {
         // Ctrl+C as a console input byte; ConPTY turns it into the
         // control event for the foreground command.
-        self.write_raw(&[0x03])
+        self.write_raw(&[0x03], false)
     }
 
     fn is_running(&self) -> bool {
-        self.exit_code().is_none()
+        !self.stopped.load(std::sync::atomic::Ordering::SeqCst) && self.exit_code().is_none()
     }
 
     fn exit_code(&self) -> Option<i32> {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Threading::GetExitCodeProcess;
+        let handles = self.handles.read().unwrap();
+        if handles.process == 0 {
+            return Some(-1);
+        }
         unsafe {
             let mut code: u32 = 0;
-            let handle = HANDLE(self.process as *mut core::ffi::c_void);
+            let handle = HANDLE(handles.process as *mut core::ffi::c_void);
             if GetExitCodeProcess(handle, &mut code).is_err() {
                 return Some(-1);
             }
@@ -514,29 +809,82 @@ impl Backend {
         }
     }
 
-    fn stop(self) {
-        use windows::Win32::Foundation::HANDLE;
+    /// Idempotent. Terminates the shell, waits briefly for it
+    /// to exit, then closes handles once no writer holds them.
+    /// If a writer is still blocked after the wait, the
+    /// handles are leaked on purpose: closing them could let
+    /// the values be reused while the writer still targets
+    /// them, which is worse than two leaked handles.
+    fn stop(&self) {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::Console::{ClosePseudoConsole, HPCON};
-        use windows::Win32::System::Threading::TerminateProcess;
+        use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (hpcon, process, guard) = {
+            let handles = self.handles.read().unwrap();
+            (handles.hpcon, handles.process, handles.guard.clone())
+        };
         unsafe {
-            if let Some(guard) = &self.guard {
+            if let Some(guard) = &guard {
                 guard.terminate(1);
             }
-            let process = HANDLE(self.process as *mut core::ffi::c_void);
-            let _ = TerminateProcess(process, 1);
-            ClosePseudoConsole(HPCON(self.hpcon));
-            let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
-                self.input_write as *mut core::ffi::c_void,
-            ));
-            let _ = windows::Win32::Foundation::CloseHandle(process);
+            let process_handle = HANDLE(process as *mut core::ffi::c_void);
+            if process != 0 {
+                let _ = TerminateProcess(process_handle, 1);
+            }
+            if hpcon != 0 {
+                ClosePseudoConsole(HPCON(hpcon));
+            }
+            if process != 0 {
+                // Brief wait so the slot is really free and
+                // the exit is observed, not assumed.
+                let _ = WaitForSingleObject(process_handle, 2000);
+            }
+        }
+        // Writers blocked on the input pipe error out once
+        // the shell and pseudo console are gone; give them a
+        // short window to release the read lock.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.handles.try_write() {
+                Ok(mut handles) => {
+                    unsafe {
+                        if handles.input_write != 0 {
+                            let _ =
+                                CloseHandle(HANDLE(handles.input_write as *mut core::ffi::c_void));
+                            handles.input_write = 0;
+                        }
+                        if handles.process != 0 {
+                            let _ = CloseHandle(HANDLE(handles.process as *mut core::ffi::c_void));
+                            handles.process = 0;
+                        }
+                        handles.hpcon = 0;
+                        handles.guard = None;
+                    }
+                    return;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
+            }
         }
     }
 }
 
+/// Shared pipe backend (development only). The stdin file is
+/// cloned per write so the write itself holds no lock except
+/// the per-session write serializer; interrupt skips that
+/// serializer when a send is blocked.
 #[cfg(not(windows))]
 struct Backend {
     child: Mutex<crate::sandbox::SandboxedChild>,
-    stdin: std::fs::File,
+    stdin: Mutex<Option<std::fs::File>>,
+    write_lock: Mutex<()>,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(not(windows))]
@@ -581,35 +929,55 @@ impl Backend {
         Ok((
             Backend {
                 child: Mutex::new(child),
-                stdin,
+                stdin: Mutex::new(Some(stdin)),
+                write_lock: Mutex::new(()),
+                stopped: std::sync::atomic::AtomicBool::new(false),
             },
             Some(pid),
         ))
     }
 
-    fn write_input(&mut self, text: &str, enter: bool) -> Result<(), String> {
+    fn stdin_clone(&self) -> Result<std::fs::File, String> {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("bad_request: terminal session stopped, call term_start".to_string());
+        }
+        let stdin = self.stdin.lock().unwrap();
+        match stdin.as_ref() {
+            Some(file) => file.try_clone().map_err(|e| format!("terminal write: {e}")),
+            None => Err("bad_request: terminal session stopped, call term_start".to_string()),
+        }
+    }
+
+    fn write_input(&self, text: &str, enter: bool) -> Result<(), String> {
         use std::io::Write;
-        self.stdin
+        let _write_guard = self.write_lock.lock().unwrap();
+        let mut stdin = self.stdin_clone()?;
+        stdin
             .write_all(text.as_bytes())
             .map_err(|e| format!("terminal write: {e}"))?;
         if enter {
-            self.stdin
+            stdin
                 .write_all(b"\n")
                 .map_err(|e| format!("terminal write: {e}"))?;
         }
-        self.stdin.flush().map_err(|e| e.to_string())
+        stdin.flush().map_err(|e| e.to_string())
     }
 
-    fn interrupt(&mut self) -> Result<(), String> {
+    fn interrupt(&self) -> Result<(), String> {
         // Development backend only: SIGINT to the shell process.
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("bad_request: terminal session stopped".to_string());
+        }
+        let pid = self.child.lock().unwrap().id();
         let _ = std::process::Command::new("kill")
-            .args(["-INT", &self.child.lock().unwrap().id().to_string()])
+            .args(["-INT", &pid.to_string()])
             .status();
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+        !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
     fn exit_code(&self) -> Option<i32> {
@@ -619,10 +987,32 @@ impl Backend {
         }
     }
 
-    fn stop(self) {
-        let mut child = self.child.lock().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
+    /// Idempotent. Closes stdin, kills the shell and waits
+    /// briefly for the exit, releasing the child lock between
+    /// polls so status calls are not stalled by the wait.
+    fn stop(&self) {
+        if self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        drop(self.stdin.lock().unwrap().take());
+        {
+            let mut child = self.child.lock().unwrap();
+            let _ = child.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let mut child = self.child.lock().unwrap();
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -792,6 +1182,84 @@ mod tests {
         }
         assert!(seen.contains("alive"), "after interrupt: {seen}");
         manager.stop(DEFAULT_SESSION);
+    }
+
+    #[test]
+    fn buffer_read_pages_with_cursor() {
+        let mut buffer = OutputBuffer::new(1024);
+        buffer.append(b"0123456789");
+        let (bytes, next, truncated, has_more) = buffer.read_page(0, 4);
+        assert_eq!(bytes, b"0123");
+        assert_eq!(next, 4);
+        assert!(!truncated);
+        assert!(has_more);
+        let (bytes, next, _, has_more) = buffer.read_page(next, 4);
+        assert_eq!(bytes, b"4567");
+        assert_eq!(next, 8);
+        assert!(has_more);
+        let (bytes, next, _, has_more) = buffer.read_page(next, 4);
+        assert_eq!(bytes, b"89");
+        assert_eq!(next, 10);
+        assert!(!has_more);
+        // A page behind the ring base starts at the base and
+        // still pages from there.
+        let mut buffer = OutputBuffer::new(4);
+        buffer.append(b"abcdefgh");
+        let (bytes, next, truncated, has_more) = buffer.read_page(0, 2);
+        assert!(truncated);
+        assert_eq!(bytes, b"ef");
+        assert_eq!(next, 6);
+        assert!(has_more);
+    }
+
+    #[test]
+    fn stop_frees_the_slot_and_restart_works() {
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let manager = SessionManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        let policy = crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off);
+        manager.start(DEFAULT_SESSION, &cwd, &policy).unwrap();
+        manager.stop(DEFAULT_SESSION);
+        // Freed from the map, not just marked stopped.
+        let status = manager.status(DEFAULT_SESSION);
+        assert_eq!(status["state"], "none");
+        assert_eq!(status["sessions"].as_array().unwrap().len(), 0);
+        assert!(manager.read(DEFAULT_SESSION, 0, 0).is_err());
+        // The slot is reusable at once.
+        manager.start(DEFAULT_SESSION, &cwd, &policy).unwrap();
+        assert!(manager.status(DEFAULT_SESSION)["running"]
+            .as_bool()
+            .unwrap());
+        manager.stop_all();
+        assert_eq!(
+            manager.status(DEFAULT_SESSION)["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn invalidate_stale_sessions_stops_only_mismatched_policy() {
+        let _guard = crate::SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let manager = SessionManager::new();
+        let cwd = std::env::current_dir().unwrap();
+        let off = crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Off);
+        manager.start(DEFAULT_SESSION, &cwd, &off).unwrap();
+        // Same policy: session keeps running.
+        assert_eq!(manager.invalidate_stale_sessions(&off), 0);
+        assert!(manager.is_running());
+        // A stricter policy retires the shell spawned under
+        // the old one.
+        let level1 = crate::sandbox::SandboxPolicy::new(crate::sandbox::SandboxLevel::Level1);
+        assert_eq!(manager.invalidate_stale_sessions(&level1), 1);
+        assert!(!manager.is_running());
+        assert_eq!(manager.status(DEFAULT_SESSION)["state"], "none");
     }
 
     #[test]

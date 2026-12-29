@@ -354,6 +354,29 @@ struct PendingApproval {
 
 impl State {
     fn effective_mode(&mut self) -> String {
+        // Defense in depth behind load-time validation: a mode
+        // that is not one of the four known modes (hand-edited
+        // config, a future bug) fails closed to Observe instead
+        // of falling through the approval gate without cards.
+        if !is_known_mode(&self.config.mode) {
+            let unknown = self.config.mode.clone();
+            self.config.mode = "observe".to_string();
+            self.config.turbo_until = None;
+            let path = self.config_path.clone();
+            let config = self.config.clone();
+            match save_config(&path, &config) {
+                Ok(()) => self.log(
+                    "mode",
+                    &format!("unknown mode {unknown:?}, failing closed to observe"),
+                    "error",
+                ),
+                Err(e) => self.log(
+                    "mode",
+                    &format!("unknown mode {unknown:?}, observe in memory, config not saved: {e}"),
+                    "error",
+                ),
+            }
+        }
         if self.config.mode == "turbo" {
             if let Some(until) = self.config.turbo_until {
                 let now = SystemTime::now()
@@ -365,8 +388,19 @@ impl State {
                     self.config.turbo_until = None;
                     let path = self.config_path.clone();
                     let config = self.config.clone();
-                    let _ = save_config(&path, &config);
-                    self.log("mode", "turbo expired, back to approve", "ok");
+                    // Approve applies in memory either way (the
+                    // safe direction); a failed save is logged
+                    // as an error, never claimed as ok. On the
+                    // next start the expired deadline lands in
+                    // Approve again.
+                    match save_config(&path, &config) {
+                        Ok(()) => self.log("mode", "turbo expired, back to approve", "ok"),
+                        Err(e) => self.log(
+                            "mode",
+                            &format!("turbo expired, approve in memory, config not saved: {e}"),
+                            "error",
+                        ),
+                    }
                 }
             }
         }
@@ -509,8 +543,20 @@ pub(crate) fn header_value<'a>(request: &'a HttpRequest, name: &str) -> Option<&
         .map(|(_, v)| v.as_str())
 }
 
+/// Delay applied after a failed auth attempt, so bad-key
+/// guessing stays slow. Callers must sleep AFTER releasing the
+/// State lock (see auth_failure_delay): sleeping inside
+/// check_auth held the global lock and stalled every other
+/// request, the dashboard included, behind each bad key.
+pub(crate) fn auth_failure_delay(status: u16) {
+    if status == 401 {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Check the bearer key. Returns Err(status, body) on failure and applies
-/// rate limiting after repeated failures.
+/// rate limiting after repeated failures. Never sleeps: the
+/// caller applies auth_failure_delay outside the State lock.
 pub(crate) fn check_auth(
     state: &mut State,
     request: &HttpRequest,
@@ -566,7 +612,6 @@ pub(crate) fn check_auth(
     if state.auth_failures >= AUTH_FAIL_LIMIT {
         state.auth_locked_until = Some(Instant::now() + AUTH_LOCKOUT);
     }
-    std::thread::sleep(Duration::from_millis(200));
     Err((
         401,
         error_json("unauthorized", "bad or missing API key", false),
@@ -650,7 +695,9 @@ fn main() {
     let (mut config, config_path, pairing_key) = (config, config_path, pairing_key);
     apply_startup_mode(&mut config);
     ensure_desktop_integration(&mut config);
-    let _ = save_config(&config_path, &config);
+    if let Err(e) = save_config(&config_path, &config) {
+        eprintln!("muse-host-agent: startup config not saved: {e}");
+    }
     if config.turbo_persistent {
         println!("Persistent Turbo is on (dashboard opt-in), mode is Turbo.");
     }
@@ -664,6 +711,16 @@ fn main() {
         println!("{key}");
     }
 
+    // Fail closed: without real randomness there is no CSRF
+    // token worth the name. A known constant fallback would let
+    // any local page forge dashboard writes, so refuse to start.
+    let csrf_token = match random_hex(16) {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!("muse-host-agent: cannot generate CSRF token, refusing to start: {e}");
+            std::process::exit(1);
+        }
+    };
     let restored_paused = config.paused;
     let restored_guide_mode = config.guide_mode;
     if restored_paused || restored_guide_mode {
@@ -677,7 +734,7 @@ fn main() {
         config_path,
         log_path: dir.join("actions.log"),
         agent_dir: dir.clone(),
-        csrf_token: random_hex(16).unwrap_or_else(|_| "csrf-unavailable".to_string()),
+        csrf_token,
         pairing_key,
         auth_failures: 0,
         auth_locked_until: None,
@@ -918,6 +975,21 @@ mod tests {
         apply_startup_mode(&mut config);
         assert_eq!(config.mode, "turbo");
         assert_eq!(config.turbo_until, None);
+    }
+
+    #[test]
+    fn unknown_mode_fails_closed_to_observe() {
+        let mut state = test_state();
+        state.config_path =
+            std::env::temp_dir().join(format!("muse-pc-use-mode-test-{}.json", std::process::id()));
+        state.log_path =
+            std::env::temp_dir().join(format!("muse-pc-use-mode-test-{}.log", std::process::id()));
+        state.config.mode = "Approve".to_string();
+        assert_eq!(state.effective_mode(), "observe");
+        assert_eq!(state.config.mode, "observe");
+        let _ = std::fs::remove_file(&state.config_path);
+        let _ = std::fs::remove_file(config_bak_path(&state.config_path));
+        let _ = std::fs::remove_file(&state.log_path);
     }
 
     #[test]

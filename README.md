@@ -12,9 +12,11 @@ This project is the host agent on your PC plus a local dashboard where you
 control permissions and see every action. Architecture: [SPEC.md](SPEC.md). Roadmap: [ROADMAP.md](ROADMAP.md).
 Setting this up as a Muse agent? Read [MUSE.md](MUSE.md) first.
 
-This runs on your own PC, installed by you, for you: nothing happens
-until you install it, pair it with a key only you see, and pick a mode
-in the local dashboard. Default is Approve, every change waits for
+Verifiable facts: the agent binds 127.0.0.1 only, dashboard
+routes answer only local requests, every API call needs a key
+whose hash alone is stored, and the mode changes only in the
+local dashboard. Nothing is reachable until the owner installs
+it, pairs a key and picks a mode there. Default is Approve, every change waits for
 your click; for a first trial, Observe is read only and lets you
 watch before granting anything. Turbo is owner-only and never
 switched on through the API. Reviewing the code before installing
@@ -28,7 +30,34 @@ and network are not blocked, so the hard deny still binds the file
 tools, not PowerShell reads. Turbo is bypass. You hold the kill
 switch and the uninstaller.
 
-![Local dashboard v0.19.0: SL UI Matte panels, Observe, Approve, Auto and Turbo mode switch, Pause and guide mode, persistent Turbo and elevated opt-in switches, Tailscale connection steps and allowlist folders](docs/assets/dashboard.png)
+Known limits in v1.0.0, plainly:
+
+- The exe is unsigned. The SignPath Foundation application has
+  not been submitted; submitting it is the repository owner's
+  step only, so SmartScreen warns on fresh installs and no
+  SignPath attribution applies. SHA-256 pinning is the
+  integrity check that exists today.
+- Sandbox level 3 is a fail-closed gate, not isolation:
+  selecting it refuses shell calls, it does not provision
+  dedicated users, firewall rules or a broker. Level 2 is not
+  a boundary against a malicious shell command: it gates
+  writes only, reads and network stay open, and level 1 is
+  containment and environment hygiene.
+- Phone approve is not implemented. Approvals happen in the
+  dashboard on the PC itself, and the dashboard is
+  localhost-only, never a phone, LAN or relay surface.
+- The blind relay does not cover the Muse cloud connector:
+  sealed envelopes work only for clients running the
+  `muse-relay proxy` encryptor, generic clients stay on the
+  plaintext relay path (issue #5).
+- Pairing and scoped client keys have no expiry. They work
+  until revoked or rotated in the dashboard.
+- A cold reboot bringing the agent back untouched through
+  autostart and the watchdog has not been proven end to end
+  on a real PC yet; crash revival while Windows stays up is
+  the tested path.
+
+![Local dashboard: SL UI Matte panels, Observe, Approve, Auto and Turbo mode switch, Pause and guide mode, persistent Turbo and elevated opt-in switches, Tailscale connection steps and allowlist folders](docs/assets/dashboard.png)
 
 Muse runs a command, the dashboard Terminal streams it live, the file
 lands on disk:
@@ -63,8 +92,11 @@ irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/
 ```
 
 The installer is pinned to one concrete release (the `$PinnedVersion`
-variable at the top of install.ps1, currently v0.19.0) and to that
-release's SHA-256 (`$PinnedSha256` in the same script). It never takes
+variable at the top of install.ps1, currently v1.0.0) and to that
+release's SHA-256 (`$PinnedSha256` in the same script, filled
+in a follow-up commit on main after the release build; while
+that placeholder is empty the pinned install refuses to run
+and installs nothing). It never takes
 the newest release or a prerelease, so the script you audited installs
 exactly the binary you audited. To install a different version, download
 install.ps1 and run it with `-Version vX.Y.Z`; the hash then comes from
@@ -76,11 +108,22 @@ installer stops a running agent and watchdog from the install dir,
 waits for them to exit, retries the copy and verifies the hash on
 disk before claiming success. The installer verifies the SHA-256, installs to `%LOCALAPPDATA%\muse-pc-use`, starts
 the agent detached (closing the installer window does not kill it) and
-verifies the dashboard answers at http://127.0.0.1:8765/ . On first start
+verifies the dashboard answering at http://127.0.0.1:8765/ is
+this agent at the pinned version, not any HTTP service. Side
+effects, disclosed: it installs to `%LOCALAPPDATA%\muse-pc-use`,
+creates a desktop shortcut, enables HKCU Run autostart for the
+watchdog (clearing a StartupApproved block), starts the agent
+hidden and detached, opens the dashboard in your browser, and
+on upgrade stops the running agent and backs up the previous
+exe before replacing it. On first start
 the dashboard shows a pairing key once. Only the hash of the key is
 stored on disk, so an existing key can never be shown again; if it
 is lost, rotate it in the dashboard Pairing key section and paste
-the new key into a fresh connector card. The old key dies at once,
+the new key into a fresh connector card. Prefer a scoped
+client key from the dashboard Keys panel (read, gui, files,
+shell, admin or full) for each client; the master pairing key
+is full access. Keys have no expiry, so revoke or rotate a
+key that is no longer needed. The old key dies at once,
 access returns when the new key is saved, nothing else resets. The
 dashboard Connection section is a checklist with live step
 statuses, a Copy hostname button for the exact connector card
@@ -105,8 +148,10 @@ cannot do for you:
   shows "Windows protected your PC", More info, Run anyway. A
   self-signed certificate would not remove the warning, so none is
   shipped. The free route is SignPath Foundation signing for open
-  source projects; the application is the project owner's step and
-  needs reputation, see docs/signing.md. Until then releases stay
+  source projects; the application has not been submitted,
+  submitting it is the project owner's step only and needs
+  reputation, see docs/signing.md. No SignPath attribution
+  applies today. Until then releases stay
   unsigned and SHA-256 verified, and the pinned hash in install.ps1
   is the integrity check that matters.
 
@@ -123,7 +168,8 @@ the rest:
    tailnet, and run `tailscale serve --bg http://127.0.0.1:8765`
    once.
 3. Copy the exact hostname from the dashboard and give it to
-   your agent, then paste the pairing key into the secure
+   your agent, then paste a scoped client key from the Keys
+   panel (or the master pairing key) into the secure
    connector card it opens. The key is shown in the dashboard
    when it is ready to copy, once; it goes into that card only,
    never into chat. Lost or leaked: rotate it in the dashboard
@@ -245,7 +291,7 @@ process that can kill the agent can kill the watchdog too.
 
 ## Status
 
-Prototype v0.19.0 (dashboard redesign on SL UI Matte, embedded vanilla with no external assets, Lucide icons, dashboard CSP and security headers; v0.18.1 verifier P2 fixes on the safety gates: guide and Pause rechecked after the approval card wait with hooks held, readiness refreshed on mode, kill and persistent-Turbo changes, Pause and guide mode persisted across restarts, doctor output documented honestly, strict dry_run parsing, SBOM source handling; v0.18.0 freefall safety-gate port: dry-run planning and guide mode, readiness.json and --doctor --json, --demo fake desktop, double-Esc kill switch, Pause/Resume GUI, command grammar and benchmark method docs, SPDX SBOM in releases; v0.17.0 stable API v1 docs, sandbox level3 fail-closed spike gate, owner approval PIN local-only, latency budget in health; v0.16.1 blind relay sealed envelopes with client proxy, P2 hardening; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
+v1.0.0 (stable API v1, 57 tools, honest limits above; v0.19.0 dashboard redesign on SL UI Matte, embedded vanilla with no external assets, Lucide icons, dashboard CSP and security headers; v0.18.1 verifier P2 fixes on the safety gates: guide and Pause rechecked after the approval card wait with hooks held, readiness refreshed on mode, kill and persistent-Turbo changes, Pause and guide mode persisted across restarts, doctor output documented honestly, strict dry_run parsing, SBOM source handling; v0.18.0 freefall safety-gate port: dry-run planning and guide mode, readiness.json and --doctor --json, --demo fake desktop, double-Esc kill switch, Pause/Resume GUI, command grammar and benchmark method docs, SPDX SBOM in releases; v0.17.0 stable API v1 docs, sandbox level3 fail-closed spike gate, owner approval PIN local-only, latency budget in health; v0.16.1 blind relay sealed envelopes with client proxy, P2 hardening; v0.15.0 added MCP stdio bridge and MCPB bundle, scoped per-client keys, repo_map, post-edit syntax diagnostics; the installer pin above names the exact release it installs). v0.3.0 was verified live from the Muse cloud on a real Windows PC on 2026-12-15: health, window list, screenshot, file read and write, PowerShell command and Turbo mode all worked over Tailscale Serve. What works in the agent today:
 
 - HTTP API on 127.0.0.1:8765 only, every call needs the pairing key as a
   bearer token, repeated bad keys are rate limited;
@@ -456,8 +502,9 @@ Prototype v0.19.0 (dashboard redesign on SL UI Matte, embedded vanilla with no e
   session ends.
 
 Releases are full GitHub releases since v0.5.0 (earlier ones were
-prereleases). The installer and self-update already take the newest
-release of any kind, so full releases need no change there.
+prereleases). The installer stays pinned to one release and its
+hash; self-update is the path that checks for the newest
+release, and it still verifies SHA-256 and waits for approval.
 
 What does not work yet:
 
@@ -466,7 +513,9 @@ What does not work yet:
   reads or network, and level 2 needs modify granted to the
   restricted SID (S-1-5-12) on folders the shell must write.
   The Codex-style level (dedicated users, firewall, broker proxy)
-  is still planned for v1.0.0.
+  did not ship in v1.0.0: level 3 is a fail-closed gate that
+  refuses shell calls, not isolation, and level 2 is not a
+  boundary against a malicious shell command.
 
 - multi-monitor and 125/150 percent scaling are handled in physical
   pixels with per-monitor DPI reported, but mixed-scaling click
@@ -556,7 +605,9 @@ provenance attestation verifiable with
 `gh attestation verify muse-host-agent.exe --repo n3vzery/muse-pc-use`.
 Release exes also carry a Windows version resource with product
 name and version. A SignPath Foundation application package is prepared
-in [docs/signing.md](docs/signing.md). Policy: only binaries built
+in [docs/signing.md](docs/signing.md) but has not been
+submitted; submitting it is the owner's step only, and no
+SignPath attribution applies until it is approved. Policy: only binaries built
 by this repository's GitHub Actions release workflow from tagged
 source are submitted for signing, locally built binaries never
 are. Roles: n3vzery is author, reviewer and approver, and
@@ -577,4 +628,9 @@ If this project helped you, you can support its development:
 [MIT](LICENSE)
 
 
-v0.19.0 notes: dashboard redesigned on SL UI Matte (segmented mode track, glide switches, status badges, soft-press copy), embedded vanilla CSS and JS with no external assets and Lucide inline icons, every dashboard function kept, fresh dashboard screenshot in README and on the site, dashboard responses now carry a strict CSP plus nosniff, no-referrer, frame deny and no-store headers. No API or tool changes. v0.18.1 notes: verifier P2 fixes. Guide and Pause are rechecked after the approval card wait and before hooks, guide-on stops a running batch, readiness.json refreshes on mode, kill and persistent-Turbo changes, Pause and guide mode persist across restarts, dry_run null and inner-batch non-booleans are bad_request, the SBOM keeps a unique SPDXID per package occurrence in the lock file with downloadLocation from that occurrence's lock source and a version check against the lock root. Doctor output is wider than readiness.json (local paths, boot id, autostart command) and checking the stop flag clears a stale one: no key material, but redact paths before pasting publicly. v0.18 notes: not another agent app, no own LLM or voice loop; safety-gate ideas from [freefall](https://github.com/walidboulanouar/freefall) by walidboulanouar (MIT) ported clean, ported vs rejected in docs/FREEFALL-PORT.md. Dry run and guide mode execute nothing; Pause refuses GUI input and batch; double-Esc in the dashboard is the kill switch. Readiness problems with plain fixes live in readiness.json and health; --doctor --json carries the subset visible without the running agent. Planner grammar: docs/COMMAND-GRAMMAR.md. Benchmark method, no invented numbers: docs/BENCHMARKS.md. Releases include an SPDX SBOM hashed in SHA256SUMS.txt. v0.17 notes: API v1 promise in docs/API.md. Sandbox level3 is a gate, not provisioned, see docs/SANDBOX-LEVEL3.md. Owner PIN is a local dashboard factor only, see docs/PHONE-APPROVE.md.
+v1.0.0 notes: stable API v1 and 57 tools, with the known limits
+above stated in the release: unsigned exe and unsubmitted
+SignPath application, sandbox level 3 as a fail-closed gate,
+no phone approve, blind relay not covering the Muse cloud
+connector (issue #5), keys without expiry, cold reboot
+recovery unproven. v0.19.0 notes: dashboard redesigned on SL UI Matte (segmented mode track, glide switches, status badges, soft-press copy), embedded vanilla CSS and JS with no external assets and Lucide inline icons, every dashboard function kept, fresh dashboard screenshot in README and on the site, dashboard responses now carry a strict CSP plus nosniff, no-referrer, frame deny and no-store headers. No API or tool changes. v0.18.1 notes: verifier P2 fixes. Guide and Pause are rechecked after the approval card wait and before hooks, guide-on stops a running batch, readiness.json refreshes on mode, kill and persistent-Turbo changes, Pause and guide mode persist across restarts, dry_run null and inner-batch non-booleans are bad_request, the SBOM keeps a unique SPDXID per package occurrence in the lock file with downloadLocation from that occurrence's lock source and a version check against the lock root. Doctor output is wider than readiness.json (local paths, boot id, autostart command) and checking the stop flag clears a stale one: no key material, but redact paths before pasting publicly. v0.18 notes: not another agent app, no own LLM or voice loop; safety-gate ideas from [freefall](https://github.com/walidboulanouar/freefall) by walidboulanouar (MIT) ported clean, ported vs rejected in docs/FREEFALL-PORT.md. Dry run and guide mode execute nothing; Pause refuses GUI input and batch; double-Esc in the dashboard is the kill switch. Readiness problems with plain fixes live in readiness.json and health; --doctor --json carries the subset visible without the running agent. Planner grammar: docs/COMMAND-GRAMMAR.md. Benchmark method, no invented numbers: docs/BENCHMARKS.md. Releases include an SPDX SBOM hashed in SHA256SUMS.txt. v0.17 notes: API v1 promise in docs/API.md. Sandbox level3 is a gate, not provisioned, see docs/SANDBOX-LEVEL3.md. Owner PIN is a local dashboard factor only, see docs/PHONE-APPROVE.md.

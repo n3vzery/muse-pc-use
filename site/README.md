@@ -8,7 +8,10 @@ python3 -m http.server 8000 --directory site
 
 The copy button is SL UI Library component `matte-copy`, variant `copy`,
 installed complete under `components/copy/` (MIT, see the library license).
-Palette is adapted through the component CSS variables only.
+Palette is adapted through the component CSS variables only. The Pages
+workflow stages only what the page loads (index, dashboard image, copy
+button CSS/JS and its font) into the production bundle; the component
+React examples and previews stay in the repo and are not shipped.
 
 ## Agentation (dev only)
 

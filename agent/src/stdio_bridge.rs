@@ -250,6 +250,56 @@ fn forward(agent: &ureq::Agent, port: u16, key: Option<&str>, line: &str, writer
     }
 }
 
+type InFlight = Arc<(Mutex<usize>, Condvar)>;
+
+/// One in-flight slot, released on drop. The guard moves into
+/// the forward thread, so a panic inside `forward` still
+/// decrements the counter and wakes the reader and the EOF
+/// drain instead of wedging the bridge at the cap forever.
+struct InFlightGuard {
+    in_flight: InFlight,
+}
+
+impl InFlightGuard {
+    /// Block until a slot is free, then take it. Requests and
+    /// notifications share the cap: an uncapped notification
+    /// flood spawned unbounded threads and agent connections.
+    /// The cost is that a cancel notification can wait behind
+    /// a full cap; the cap is the backpressure either way.
+    fn acquire(in_flight: &InFlight, cap: usize) -> InFlightGuard {
+        let (lock, cond) = &**in_flight;
+        let mut count = lock.lock().unwrap();
+        while *count >= cap {
+            count = cond.wait(count).unwrap();
+        }
+        *count += 1;
+        InFlightGuard {
+            in_flight: in_flight.clone(),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cond) = &*self.in_flight;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        cond.notify_all();
+    }
+}
+
+/// Wait until every forwarded message has its answer written.
+/// EOF on stdin means the client is done sending, not that it
+/// stopped reading: exiting at once dropped answers that were
+/// still in flight.
+fn drain_in_flight(in_flight: &InFlight) {
+    let (lock, cond) = &**in_flight;
+    let mut count = lock.lock().unwrap();
+    while *count > 0 {
+        count = cond.wait(count).unwrap();
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> i32 {
     // Strict args: --mcp-stdio [--port N]. A key in argv is
     // visible in process lists and is never accepted.
@@ -280,12 +330,15 @@ pub(crate) fn run(args: &[String]) -> i32 {
         .build()
         .new_agent();
     let writer: Writer = Arc::new(Mutex::new(std::io::BufWriter::new(std::io::stdout())));
-    let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let in_flight: InFlight = Arc::new((Mutex::new(0usize), Condvar::new()));
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     loop {
         let line = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
-            None => return 0,
+            None => {
+                drain_in_flight(&in_flight);
+                return 0;
+            }
             Some(Err(())) => {
                 write_line(
                     &writer,
@@ -299,31 +352,17 @@ pub(crate) fn run(args: &[String]) -> i32 {
         if line.is_empty() {
             continue;
         }
-        let is_notification = serde_json::from_str::<serde_json::Value>(&line)
-            .map(|v| v.get("id").is_none())
-            .unwrap_or(false);
-        if !is_notification {
-            // Backpressure at the cap; notifications (cancel)
-            // always pass so a stuck call can be cancelled.
-            let (lock, cond) = &*in_flight;
-            let mut count = lock.lock().unwrap();
-            while *count >= MAX_IN_FLIGHT {
-                count = cond.wait(count).unwrap();
-            }
-            *count += 1;
-        }
+        // Backpressure at the cap for requests and
+        // notifications alike.
+        let guard = InFlightGuard::acquire(&in_flight, MAX_IN_FLIGHT);
         let agent = agent.clone();
         let key = key.clone();
         let writer = writer.clone();
-        let in_flight = in_flight.clone();
         std::thread::spawn(move || {
+            // Held for the whole forward; drop releases the
+            // slot even when forward panics.
+            let _guard = guard;
             forward(&agent, port, key.as_deref(), &line, &writer);
-            if !is_notification {
-                let (lock, cond) = &*in_flight;
-                let mut count = lock.lock().unwrap();
-                *count = count.saturating_sub(1);
-                cond.notify_one();
-            }
         });
     }
 }
@@ -345,6 +384,44 @@ mod tests {
             "after\n"
         );
         assert!(super::read_bounded_line(&mut reader, 8).is_none());
+    }
+
+    #[test]
+    fn in_flight_guard_releases_on_drop_and_panic() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let in_flight: super::InFlight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let guard = super::InFlightGuard::acquire(&in_flight, 2);
+        assert_eq!(*in_flight.0.lock().unwrap(), 1);
+        drop(guard);
+        assert_eq!(*in_flight.0.lock().unwrap(), 0);
+        // A panicking forward thread must not leak its slot.
+        let guard = super::InFlightGuard::acquire(&in_flight, 2);
+        let handle = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("forward blew up");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(*in_flight.0.lock().unwrap(), 0);
+        // Drain returns at once when nothing is in flight.
+        super::drain_in_flight(&in_flight);
+    }
+
+    #[test]
+    fn in_flight_cap_blocks_until_a_slot_frees() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let in_flight: super::InFlight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let held = super::InFlightGuard::acquire(&in_flight, 1);
+        let waiter = {
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                let _guard = super::InFlightGuard::acquire(&in_flight, 1);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished(), "second acquire must wait at cap 1");
+        drop(held);
+        waiter.join().unwrap();
+        assert_eq!(*in_flight.0.lock().unwrap(), 0);
     }
 
     #[test]

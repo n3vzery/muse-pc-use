@@ -10,6 +10,58 @@ use crate::*;
 /// tools. Relayed requests dispatch with TransportOrigin::Relay
 /// and an allowlisted header set, so spoofed Host, Origin or
 /// forwarding headers cannot reach the dashboard.
+// Relay jobs dispatching at once. A relay (or a client with the
+// relay token) must not spawn unbounded threads and tool calls
+// in the agent; excess jobs get an honest 503 busy answer and
+// the client can retry, instead of queueing stale work here.
+const MAX_IN_FLIGHT_JOBS: usize = 8;
+static IN_FLIGHT_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut current = IN_FLIGHT_JOBS.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_IN_FLIGHT_JOBS {
+                return None;
+            }
+            match IN_FLIGHT_JOBS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(InFlightGuard),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Percent-encode a relay-supplied request id before it goes
+/// into the respond URL path: a compromised relay must not be
+/// able to reshape the URL with slashes or dot segments.
+fn escape_path_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 pub(crate) fn supervise(state: std::sync::Arc<Mutex<State>>) {
     loop {
         let (url, token, id) = {
@@ -86,12 +138,34 @@ fn poll_once(
         body: job["body"].as_str().unwrap_or("").to_string(),
     };
     // Dispatch on a fresh thread so a long tool or approval wait
-    // does not block the next poll.
+    // does not block the next poll, but bounded: at the cap the
+    // job is refused with 503 here, on the poll thread, so a
+    // flood cannot spawn unbounded dispatch threads.
+    let respond_url = format!("{url}/agent/respond/{}", escape_path_segment(&request_id));
+    let Some(guard) = InFlightGuard::acquire() else {
+        let payload = serde_json::json!({
+            "status": 503,
+            "headers": [["Content-Type", "application/json"]],
+            "body": "{\"error\":\"relay_busy\",\"message\":\"too many relay jobs in flight, retry\"}",
+        });
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .new_agent();
+        let _ = agent
+            .post(&respond_url)
+            .header("X-Relay-Token", token)
+            .header("X-Agent-Id", id)
+            .send_json(payload);
+        return Ok(());
+    };
     let state = state.clone();
-    let url = url.to_string();
     let token = token.to_string();
     let id = id.to_string();
     std::thread::spawn(move || {
+        let _guard = guard;
         let resp = dispatch_relay_job(&state, &request, &id);
         let payload = serde_json::json!({
             "status": resp.status,
@@ -105,7 +179,7 @@ fn poll_once(
             .build()
             .new_agent();
         let _ = agent
-            .post(&format!("{url}/agent/respond/{request_id}"))
+            .post(&respond_url)
             .header("X-Relay-Token", &token)
             .header("X-Agent-Id", &id)
             .send_json(payload);
@@ -149,6 +223,27 @@ mod tests {
         assert!(!super::relay_url_allowed("http://127.0.0.1@evil.example"));
         assert!(!super::relay_url_allowed("http://localhost.evil.example"));
         assert!(!super::relay_url_allowed("https://user@relay.example.com"));
+    }
+
+    #[test]
+    fn request_id_is_url_escaped() {
+        assert_eq!(super::escape_path_segment("42"), "42");
+        assert_eq!(
+            super::escape_path_segment("../respond/1?x=2"),
+            "..%2Frespond%2F1%3Fx%3D2"
+        );
+        assert_eq!(super::escape_path_segment("a b#c"), "a%20b%23c");
+    }
+
+    #[test]
+    fn in_flight_dispatch_is_bounded() {
+        let mut guards = Vec::new();
+        for _ in 0..super::MAX_IN_FLIGHT_JOBS {
+            guards.push(super::InFlightGuard::acquire().expect("slot under cap"));
+        }
+        assert!(super::InFlightGuard::acquire().is_none());
+        guards.pop();
+        assert!(super::InFlightGuard::acquire().is_some());
     }
 }
 
@@ -217,9 +312,29 @@ fn dispatch_relay_job(
     // replay slots. Timestamp window is checked for everyone.
     let authenticated = {
         let mut state = state.lock().unwrap();
-        crate::check_auth(&mut state, &inner_request).is_ok()
+        match crate::check_auth(&mut state, &inner_request) {
+            Ok(_) => true,
+            Err((status, _)) => {
+                // Bad-key delay after the State lock drops, same
+                // as the listener paths; the sealed dispatch
+                // below still answers its own 401.
+                drop(state);
+                crate::auth_failure_delay(status);
+                false
+            }
+        }
     };
     if authenticated {
+        // Fail closed: a corrupt cache at load, or a cache that
+        // cannot be persisted after inserting the nonce, must
+        // refuse the dispatch. Running the tool anyway would let
+        // a captured envelope replay after an agent restart.
+        if replay_cache_degraded() {
+            return HttpResponse::json(
+                503,
+                serde_json::json!({"error": "sealed_replay_unavailable", "message": "replay cache is corrupt or unreadable, sealed dispatch refused until it is repaired and the agent restarts"}),
+            );
+        }
         let mut state = state.lock().unwrap();
         if let Err(message) =
             state
@@ -231,7 +346,12 @@ fn dispatch_relay_job(
                 serde_json::json!({"error": "sealed_replay", "message": message}),
             );
         }
-        save_replay_cache(&state);
+        if let Err(message) = save_replay_cache(&state) {
+            return HttpResponse::json(
+                503,
+                serde_json::json!({"error": "sealed_replay_unavailable", "message": message}),
+            );
+        }
     } else if inner.ts > now_unix() + 120 || now_unix().saturating_sub(inner.ts) > 600 {
         return HttpResponse::json(
             409,
@@ -274,16 +394,55 @@ fn replay_cache_path(agent_dir: &std::path::Path) -> std::path::PathBuf {
     agent_dir.join("sealed-replay.json")
 }
 
-pub(crate) fn load_replay_cache(agent_dir: &std::path::Path) -> sealed::ReplayCache {
-    std::fs::read_to_string(replay_cache_path(agent_dir))
-        .map(|text| sealed::ReplayCache::from_json(&text))
-        .unwrap_or_default()
+/// Set when the persisted replay cache exists but cannot be
+/// trusted. Sealed dispatch then refuses (fail closed) instead
+/// of starting from an empty cache that would accept replays
+/// of envelopes captured before the restart. Cleared only by
+/// repairing the file and restarting the agent.
+static REPLAY_CACHE_DEGRADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn replay_cache_degraded() -> bool {
+    REPLAY_CACHE_DEGRADED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-fn save_replay_cache(state: &State) {
+pub(crate) fn load_replay_cache(agent_dir: &std::path::Path) -> sealed::ReplayCache {
+    match std::fs::read_to_string(replay_cache_path(agent_dir)) {
+        Ok(text) => {
+            // ReplayCache::from_json silently defaults on bad
+            // input, so validate the shape here first: a corrupt
+            // cache is degraded, never an empty one.
+            let valid = serde_json::from_str::<std::collections::HashMap<String, u64>>(&text)
+                .map(|seen| seen.len() <= 100_000)
+                .unwrap_or(false);
+            if valid {
+                sealed::ReplayCache::from_json(&text)
+            } else {
+                REPLAY_CACHE_DEGRADED.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!(
+                    "muse-host-agent: sealed replay cache is corrupt; sealed relay dispatch refused until it is repaired and the agent restarts"
+                );
+                sealed::ReplayCache::default()
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => sealed::ReplayCache::default(),
+        Err(e) => {
+            REPLAY_CACHE_DEGRADED.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(
+                "muse-host-agent: sealed replay cache unreadable ({e}); sealed relay dispatch refused until it is repaired and the agent restarts"
+            );
+            sealed::ReplayCache::default()
+        }
+    }
+}
+
+fn save_replay_cache(state: &State) -> Result<(), String> {
     let path = replay_cache_path(&state.agent_dir);
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, state.sealed_replay.to_json()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    std::fs::write(&tmp, state.sealed_replay.to_json())
+        .map_err(|e| format!("replay cache could not be persisted: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replay cache could not be persisted: {e}")
+    })
 }

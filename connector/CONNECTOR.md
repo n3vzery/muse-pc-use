@@ -18,7 +18,7 @@ Never paste the pairing key in chat, in this file or in git.
 
 ## Calls
 
-REST surface, same tools and modes as MCP:
+REST surface, same 57 tools and modes as MCP:
 
 - `GET https://your-pc.your-tailnet.ts.net/v1/health`
 - `POST https://your-pc.your-tailnet.ts.net/v1/tools/<tool>`
@@ -43,5 +43,12 @@ local dashboard can.
 - 502 through Tailscale with the PC awake: agent or watchdog
   down, self-heals in about a minute. Still down, the user
   relaunches the agent once and Muse reads `watchdog.log` first.
+- Prefer a scoped client key per client (dashboard Keys
+  panel); the master pairing key is full access. Keys have
+  no expiry, so revoke or rotate keys that are gone.
 - Key rotation: dashboard Pairing key section, new key into a
   fresh connector card, old key dies at once.
+- Limits in v1.0.0: phone approve is not implemented and the
+  dashboard is localhost-only; the blind relay does not
+  cover the Muse cloud connector (issue #5), so this
+  connector uses Tailscale Serve, not a blind claim.

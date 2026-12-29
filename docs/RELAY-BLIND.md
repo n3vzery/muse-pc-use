@@ -6,7 +6,8 @@ clients the relay queues ciphertext only (metadata still
 visible). Generic clients that cannot run the proxy, including
 the Muse cloud connector, stay on the plaintext relay path,
 where the relay sees traffic at TLS termination; no blind claim
-applies there. Verified by relay integration tests asserting
+applies there. Closing that gap is issue #5, still open in
+v1.0.0. Verified by relay integration tests asserting
 the queued job and the client-visible response contain no
 pairing key, path or tool name strings. A live run through a
 real deployed relay has not been done yet.

@@ -1,9 +1,11 @@
 # Code signing: SignPath Foundation application package
 
-Status: prepared, not submitted. Submitting needs the repository
-owner's identity, so this file is everything ready to paste, and
-the workflow skeleton is disabled until approval. Releases today
-are unsigned and SHA-256 verified; SmartScreen will warn.
+Status: prepared, not submitted as of v1.0.0. Submitting
+needs the repository owner's identity and is the owner's
+step only, so this file is everything ready to paste, and
+the workflow skeleton is disabled until approval. Releases
+today are unsigned and SHA-256 verified; SmartScreen will
+warn, and no SignPath attribution applies.
 
 ## Why SignPath Foundation
 
@@ -26,7 +28,7 @@ SmartScreen warning, so it is not shipped as theater.
 | MFA for every team member | Owner to confirm on GitHub and SignPath before applying |
 | Named authors, reviewers, approvers | Owner holds all roles today, see policy below |
 | Code signing policy on project and download pages | README section, linked from releases after approval |
-| Verifiable reputation | Weak point: project is young; releases through v0.17.0, blind relay, scoped keys and timeline are shipped, reputation still the weak point |
+| Verifiable reputation | Weak point: project is young; releases through v1.0.0, blind relay, scoped keys and timeline are shipped, reputation still the weak point |
 
 Honest risk: this is a remote-control agent by design. SignPath
 terms exclude malware, potentially unwanted programs and hacking
@@ -62,9 +64,9 @@ Apply at https://signpath.org/apply as the repository owner.
 - Team: n3vzery is author, reviewer and approver. MFA to confirm before applying.
 - Code signing policy: in README, section "Code signing policy".
 
-After approval, add the exact attribution to README and release
-notes: "Free code signing provided by SignPath.io, certificate
-by SignPath Foundation". Do not add it before approval.
+After approval, add the attribution SignPath requires to
+README and release notes. Do not add any SignPath
+attribution before approval; none applies today.
 
 ## After approval, wiring
 

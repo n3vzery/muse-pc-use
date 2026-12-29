@@ -61,14 +61,10 @@ pub(crate) fn classify_listener_request(request: &HttpRequest, port: u16) -> Tra
     {
         return TransportOrigin::RemoteApi;
     }
-    let local_hosts = [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-        "[::1]".to_string(),
-    ];
+    // Exact host and port only. A bare "localhost" or a
+    // different port is some other local service (or a DNS
+    // rebinding attempt against it), never this dashboard.
+    let local_hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     match header_value(request, "host") {
         Some(host) if local_hosts.iter().any(|h| h == &host.trim().to_lowercase()) => {
             TransportOrigin::LocalDashboard
@@ -772,10 +768,13 @@ pub(crate) fn approval_gate_plans(
     if allowed {
         return ApprovalGate::Allowed;
     }
+    // Fail closed: only Auto (non-GUI) and Turbo (returned
+    // above) skip the card. Approve, Observe and any unknown
+    // mode string need one, so a typo like "Approve" in the
+    // config can never bypass approval.
     let needs_card = match mode {
-        "approve" => true,
-        "auto" if gui_auto_needs_approval(tool, body) => true,
-        _ => false,
+        "auto" if !gui_auto_needs_approval(tool, body) => false,
+        _ => true,
     };
     if needs_card {
         // Plan last: budget is spent only when a card would
@@ -816,6 +815,39 @@ pub(crate) fn sandbox_policy_for_config(
     policy.level3_online_user = online_user.to_string();
     policy.level3_network = network.to_string();
     Ok(policy)
+}
+
+/// Retire terminal sessions spawned under a sandbox policy
+/// that no longer matches the effective mode and config, after
+/// a mode, sandbox level or persistent-Turbo change. Sessions
+/// matching the current policy keep running. Observe is not
+/// handled here: its callers stop every session. A policy that
+/// cannot be built stops nothing and is logged as an error,
+/// never claimed as applied.
+fn invalidate_stale_term_sessions(state: &mut State, reason: &str) {
+    let mode = state.effective_mode();
+    let policy = sandbox_policy_for_config(
+        &mode,
+        &state.config.sandbox_level.clone(),
+        &state.config.sandbox_level3_offline_user.clone(),
+        &state.config.sandbox_level3_online_user.clone(),
+        &state.config.sandbox_level3_network.clone(),
+    );
+    match policy {
+        Ok(policy) => {
+            let stopped = state.term_session.invalidate_stale_sessions(&policy);
+            state.log(
+                "dashboard",
+                &format!("term sessions invalidated ({reason}): {stopped} stopped"),
+                "ok",
+            );
+        }
+        Err(message) => state.log(
+            "dashboard",
+            &format!("term sessions not invalidated ({reason}): {message}"),
+            "error",
+        ),
+    }
 }
 
 /// Full local card text for one call. The params are shown in
@@ -927,15 +959,30 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+// Kept as the State-taking entry point; the dashboard handler
+// itself uses the parts form so PIN hashing stays off the lock.
+#[allow(dead_code)]
 pub(crate) fn check_dashboard_write(
     state: &State,
     request: &HttpRequest,
     form: &str,
 ) -> Result<(), (u16, String)> {
+    check_dashboard_write_parts(state.port, &state.csrf_token, request, form)
+}
+
+/// Same check from cloned parts, so the dashboard handler can
+/// run it (and the owner PIN hashing) without holding the
+/// global State lock.
+pub(crate) fn check_dashboard_write_parts(
+    port: u16,
+    csrf_token: &str,
+    request: &HttpRequest,
+    form: &str,
+) -> Result<(), (u16, String)> {
     if let Some(origin) = header_value(request, "origin") {
         let allowed = [
-            format!("http://127.0.0.1:{}", state.port),
-            format!("http://localhost:{}", state.port),
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
         ];
         if !allowed.iter().any(|a| a == origin) {
             return Err((
@@ -945,7 +992,7 @@ pub(crate) fn check_dashboard_write(
         }
     }
     let csrf = form_value(form, "csrf").unwrap_or_default();
-    if !constant_time_eq(csrf.as_bytes(), state.csrf_token.as_bytes()) {
+    if csrf_token.is_empty() || !constant_time_eq(csrf.as_bytes(), csrf_token.as_bytes()) {
         return Err((403, error_json("forbidden", "bad CSRF token", false)));
     }
     Ok(())
@@ -1038,14 +1085,133 @@ pub(crate) fn touch_watch(state_mutex: &std::sync::Arc<Mutex<State>>) {
     }
 }
 
-/// After a successful self_update the watchdog owns the restart:
-/// this process exits so the new agent can bind the port.
-pub(crate) fn schedule_exit_if_updated(tool: &str) {
-    if tool == "self_update" {
+/// True only when a self_update call actually installed a new
+/// agent and asked for the restart. A dry-run or guide-mode
+/// plan is also an Ok result, and exiting on it would kill the
+/// agent for a call that executed nothing, so the explicit
+/// installed/restarting fields are required and any plan
+/// marker vetoes the exit.
+pub(crate) fn update_installed(tool: &str, result: &serde_json::Value) -> bool {
+    tool == "self_update"
+        && result.get("restarting").and_then(|v| v.as_bool()) == Some(true)
+        && result
+            .get("installed")
+            .and_then(|v| v.as_str())
+            .is_some_and(|tag| !tag.is_empty())
+        && result.get("dry_run").and_then(|v| v.as_bool()) != Some(true)
+        && result.get("planned").is_none()
+}
+
+/// After a self_update that installed, the watchdog owns the
+/// restart: this process exits so the new agent can bind the
+/// port. Any other Ok result (dry-run plan included) leaves
+/// the agent running.
+pub(crate) fn schedule_exit_if_updated(tool: &str, result: &serde_json::Value) {
+    if update_installed(tool, result) {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(700));
             std::process::exit(0);
         });
+    }
+}
+
+/// Single-flight for perform_update, shared by the dashboard
+/// update button and the self_update tool: two concurrent
+/// updates would race on the same download and swap files.
+static UPDATE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) struct UpdateGuard;
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// None when an update is already running.
+pub(crate) fn try_begin_update() -> Option<UpdateGuard> {
+    UPDATE_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .ok()
+        .map(|_| UpdateGuard)
+}
+
+/// Global cap on approval cards waiting for a decision. Each
+/// card holds a blocked caller thread, so an unbounded queue
+/// is a thread and memory exhaustion vector for any key that
+/// can call a mutating tool.
+pub(crate) const MAX_PENDING_APPROVALS: usize = 32;
+
+/// How long a shown pairing or client key stays rendered in
+/// the dashboard before it expires on its own. The dashboard
+/// polls, so without a TTL the secret would re-render forever
+/// until manually dismissed.
+pub(crate) const SHOWN_KEY_TTL: Duration = Duration::from_secs(600);
+
+/// First-seen expiry per shown secret, keyed by the secret
+/// hash so the registry itself never holds key material and a
+/// rotated key starts a fresh TTL.
+static SHOWN_KEY_EXPIRY: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<String, (String, Instant)>>,
+> = std::sync::OnceLock::new();
+
+fn shown_key_expiry() -> &'static Mutex<std::collections::HashMap<String, (String, Instant)>> {
+    SHOWN_KEY_EXPIRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn shown_key_expired(registry_key: &str, secret: &str, now: Instant, ttl: Duration) -> bool {
+    let mut registry = shown_key_expiry().lock().unwrap();
+    let hash = sha256_hex(secret);
+    match registry.get(registry_key) {
+        Some((seen_hash, expiry)) if seen_hash == &hash => now >= *expiry,
+        _ => {
+            registry.insert(registry_key.to_string(), (hash, now + ttl));
+            false
+        }
+    }
+}
+
+/// Clear shown secrets whose TTL ran out. Called before every
+/// dashboard render and dashboard write, which is every path
+/// that can display them (the page polls while open).
+pub(crate) fn expire_shown_keys(state: &mut State) {
+    expire_shown_keys_at(state, Instant::now(), SHOWN_KEY_TTL);
+}
+
+fn expire_shown_keys_at(state: &mut State, now: Instant, ttl: Duration) {
+    if let Some(key) = state.pairing_key.clone() {
+        if shown_key_expired("pairing", &key, now, ttl) {
+            state.pairing_key = None;
+            shown_key_expiry().lock().unwrap().remove("pairing");
+            state.log("dashboard", "shown pairing key expired", "ok");
+        }
+    }
+    if let Some((_, _, key)) = state.shown_client_key.clone() {
+        if shown_key_expired("client", &key, now, ttl) {
+            state.shown_client_key = None;
+            shown_key_expiry().lock().unwrap().remove("client");
+            state.log("dashboard", "shown client key expired", "ok");
+        }
+    }
+}
+
+/// Save a candidate config. On failure the dashboard notice
+/// says so and the caller must not commit the change or log
+/// ok: a security setting that only exists in memory silently
+/// reverts on restart, which is how a rotated-away key or a
+/// removed deny rule comes back.
+fn save_or_notice(state: &mut State, config: &Config) -> Result<(), String> {
+    match save_config(&state.config_path.clone(), config) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            state.key_notice = Some(format!("Could not save config: {e}"));
+            Err(e)
+        }
     }
 }
 
@@ -1101,11 +1267,32 @@ pub(crate) fn apply_kill_switch(state: &mut State, source: &str) {
             pending.decision = Some(false);
         }
     }
-    let path = state.config_path.clone();
+    // Observe applies in memory at once, save or not: the kill
+    // switch must never wait on the disk. A failed save is
+    // reported as an error, not ok, because the persisted
+    // config still holds the old mode and a restart would
+    // resurrect it.
     let config = state.config.clone();
-    let _ = save_config(&path, &config);
-    state.log(source, "kill switch to observe", "ok");
-    tl(state, "mode", None, "kill switch to observe", "ok");
+    match save_or_notice(state, &config) {
+        Ok(()) => {
+            state.log(source, "kill switch to observe", "ok");
+            tl(state, "mode", None, "kill switch to observe", "ok");
+        }
+        Err(e) => {
+            state.log(
+                source,
+                &format!("kill switch to observe in memory, config not saved: {e}"),
+                "error",
+            );
+            tl(
+                state,
+                "mode",
+                None,
+                "kill switch to observe, config not saved",
+                "error",
+            );
+        }
+    }
     refresh_readiness(state);
 }
 
@@ -1366,6 +1553,13 @@ pub(crate) fn execute_tool(
     execute_tool_cancellable(state_mutex, identity, tool, body, None)
 }
 
+thread_local! {
+    /// Approval-card wait accumulated by execute_tool_inner on
+    /// this thread, so the wrapper can record agent work with
+    /// the human wait subtracted (perf::record_excluding).
+    static APPROVAL_WAIT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn execute_tool_cancellable(
     state_mutex: &std::sync::Arc<Mutex<State>>,
     identity: &keys::AuthIdentity,
@@ -1374,10 +1568,18 @@ pub(crate) fn execute_tool_cancellable(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<serde_json::Value, ToolFailure> {
     let started = Instant::now();
+    // Save and restore so a nested execute on this thread
+    // cannot steal or lose the outer call's approval wait.
+    let previous_wait = APPROVAL_WAIT_MS.with(|cell| cell.replace(0));
     let result = execute_tool_inner(state_mutex, identity, tool, body, cancel);
+    let approval_wait_ms = APPROVAL_WAIT_MS.with(|cell| cell.replace(previous_wait + cell.get()));
     if tool != "health" {
         if let Ok(mut state) = state_mutex.lock() {
-            state.perf.record(started.elapsed().as_millis() as u64);
+            state.perf.record_excluding(
+                tool,
+                started.elapsed().as_millis() as u64,
+                approval_wait_ms,
+            );
         }
     }
     result
@@ -1514,6 +1716,11 @@ fn execute_tool_inner(
             // main.rs also surfaces as a mode change on the next
             // tool call, since main.rs owns that handler.
             tl(&state, "mode", None, &format!("mode={mode}"), "ok");
+            if mode == "observe" {
+                state.term_session.stop_all();
+            } else {
+                invalidate_stale_term_sessions(&mut state, "mode change");
+            }
         }
         let now = now_unix();
         state
@@ -1597,7 +1804,13 @@ fn execute_tool_inner(
             // would evict real actions from the timeline cap.
             let show_tunnel =
                 identity.is_master() || identity.scopes.iter().any(|s| s == "admin" || s == "full");
+            let health_started = Instant::now();
             let mut value = health_value(&mut state, show_tunnel);
+            // Recorded after the value is built, so this sample
+            // appears in the next health response, not its own.
+            state
+                .perf
+                .record_health(health_started.elapsed().as_millis() as u64);
             value["client"] = serde_json::json!({
                 "id": identity.id, "name": identity.name, "scopes": identity.scopes,
             });
@@ -1811,6 +2024,29 @@ fn execute_tool_inner(
             .unwrap_or(APPROVAL_TIMEOUT_SECS_DEFAULT);
         let id = {
             let mut state = state_mutex.lock().unwrap();
+            let waiting = state
+                .pending
+                .iter()
+                .filter(|p| p.decision.is_none())
+                .count();
+            if waiting >= MAX_PENDING_APPROVALS {
+                state.log(tool, &summary, "approval queue full");
+                tl(
+                    &state,
+                    "approval",
+                    Some(tool),
+                    &summary,
+                    "approval queue full",
+                );
+                drop(state);
+                return Err(fail(
+                    429,
+                    "approval_queue_full",
+                    format!(
+                        "too many approval cards waiting ({MAX_PENDING_APPROVALS}), decide or wait for them to time out, then retry"
+                    ),
+                ));
+            }
             let id = state.next_approval_id;
             state.next_approval_id += 1;
             state.pending.push(PendingApproval {
@@ -1829,6 +2065,7 @@ fn execute_tool_inner(
             id
         };
         register_session_template(id, tool, session_grant_template(tool, body));
+        let approval_started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let decision = loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -1857,6 +2094,8 @@ fn execute_tool_inner(
         // it grants one; drop any leftover on reject, timeout or
         // cancel so a stale card can never mint a grant later.
         let _ = take_session_template(id);
+        APPROVAL_WAIT_MS
+            .with(|cell| cell.set(cell.get() + approval_started.elapsed().as_millis() as u64));
         let mut state = state_mutex.lock().unwrap();
         match decision {
             Some(true) => {
@@ -2143,6 +2382,26 @@ fn execute_tool_inner(
     } else {
         None
     };
+    // Single-flight self-update: a second approved update
+    // while one is downloading and swapping would race it on
+    // the same files. The guard drops when this call returns.
+    let _update_guard = if tool == "self_update" {
+        match try_begin_update() {
+            Some(guard) => Some(guard),
+            None => {
+                let mut state = state_mutex.lock().unwrap();
+                state.log(tool, &summary, "update already in progress");
+                drop(state);
+                return Err(fail(
+                    409,
+                    "update_in_progress",
+                    "a self-update is already running, wait for the agent to restart".to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let mut result = run_tool(
         tool,
         body,
@@ -2324,6 +2583,8 @@ pub(crate) fn handle_mcp(
             Ok(identity) => identity,
             Err((status, _)) => {
                 state.log("auth", "/mcp", &format!("denied {status}"));
+                drop(state);
+                auth_failure_delay(status);
                 return respond(
                     status,
                     mcp::rpc_error(serde_json::Value::Null, -32001, "bad or missing API key")
@@ -2555,7 +2816,7 @@ pub(crate) fn handle_mcp(
             }
             match execute_tool(state_mutex, &identity, name, &arguments) {
                 Ok(value) => {
-                    schedule_exit_if_updated(name);
+                    schedule_exit_if_updated(name, &value);
                     return respond(
                         200,
                         mcp::rpc_result(id, mcp::tool_result_content(name, value)).to_string(),
@@ -2626,6 +2887,7 @@ pub(crate) fn handle_with_origin(
     // and same-origin checks on writes.
     if method == "GET" && path == "/" && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
+        expire_shown_keys(&mut state);
         return HttpResponse::html(dashboard_html(&mut state));
     }
     // Timeline replay, local dashboard only: the guard above
@@ -2672,10 +2934,10 @@ pub(crate) fn handle_with_origin(
     // pairing key itself is never in this body.
     if method == "GET" && path == "/dashboard/setup.json" && origin.may_reach_dashboard() {
         let mut state = state_mutex.lock().unwrap();
+        expire_shown_keys(&mut state);
         return json_response(200, setup_state_json(&mut state).to_string());
     }
     if method == "POST" && path.starts_with("/dashboard/") && origin.may_reach_dashboard() {
-        let mut state = state_mutex.lock().unwrap();
         // timeline-undo takes a JSON body {checkpoint_id, csrf};
         // every other dashboard write is a form. The CSRF and
         // same-origin check itself is the shared one either way.
@@ -2691,9 +2953,59 @@ pub(crate) fn handle_with_origin(
             ),
             None => body_text.clone(),
         };
-        if let Err((status, body)) = check_dashboard_write(&state, request, &check_form) {
+        // Clone the few fields the checks need, then release
+        // the State lock: owner PIN hashing is 100k SHA-256
+        // rounds and must not stall every other request behind
+        // the global lock. The precomputed results are only
+        // trusted after re-locking if the stored PIN hash is
+        // unchanged; a PIN changed in between fails closed.
+        let (port, csrf_token, pin_salt, pin_hash) = {
+            let state = state_mutex.lock().unwrap();
+            (
+                state.port,
+                state.csrf_token.clone(),
+                state.config.owner_pin_salt.clone(),
+                state.config.owner_pin_hash.clone(),
+            )
+        };
+        if let Err((status, body)) =
+            check_dashboard_write_parts(port, &csrf_token, request, &check_form)
+        {
             return json_response(status, body);
         }
+        let pin_matches = |pin: &str| {
+            !pin_hash.is_empty()
+                && constant_time_eq(
+                    owner_pin_hash(&pin_salt, pin).as_bytes(),
+                    pin_hash.as_bytes(),
+                )
+        };
+        let presented_pin_valid =
+            pin_matches(&form_value(&body_text, "owner_pin").unwrap_or_default());
+        let current_pin_valid =
+            pin_matches(&form_value(&body_text, "current_pin").unwrap_or_default());
+        // A replacement PIN hash is also precomputed here, with
+        // its fresh salt, for the owner-pin branch below.
+        let new_pin_prepared: Option<Result<(String, String), String>> =
+            if path == "/dashboard/owner-pin" {
+                let new_pin = form_value(&body_text, "new_pin").unwrap_or_default();
+                if valid_owner_pin(&new_pin) {
+                    Some(random_hex(16).map(|salt| {
+                        let hash = owner_pin_hash(&salt, &new_pin);
+                        (salt, hash)
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let mut state = state_mutex.lock().unwrap();
+        expire_shown_keys(&mut state);
+        let pin_unchanged =
+            state.config.owner_pin_hash == pin_hash && state.config.owner_pin_salt == pin_salt;
+        let presented_pin_valid = presented_pin_valid && pin_unchanged;
+        let current_pin_valid = current_pin_valid && pin_unchanged;
         // Owner PIN, when set, also gates privilege-raising
         // dashboard writes: unlock once in the PIN panel, valid
         // five minutes. Safe-direction writes (kill, stop,
@@ -2739,7 +3051,8 @@ pub(crate) fn handle_with_origin(
                 if let Some(mode) = form_value(&body_text, "mode")
                     .filter(|m| ["observe", "approve", "auto", "turbo"].contains(&m.as_str()))
                 {
-                    state.config.turbo_until = if mode == "turbo" {
+                    let mut config = state.config.clone();
+                    config.turbo_until = if mode == "turbo" {
                         form_value(&body_text, "turbo_minutes")
                             .and_then(|v| v.parse::<u64>().ok())
                             .map(|minutes| {
@@ -2751,20 +3064,53 @@ pub(crate) fn handle_with_origin(
                     } else {
                         None
                     };
-                    state.config.mode = mode.clone();
-                    if mode == "observe" {
+                    config.mode = mode.clone();
+                    // Observe is the safe direction and applies
+                    // in memory even if the save fails, with the
+                    // failure logged as an error. Raising the
+                    // mode is save-then-commit: an unsaved Turbo
+                    // must not run now and vanish on restart.
+                    match save_or_notice(&mut state, &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.log("dashboard", &format!("mode={mode}"), "ok");
+                            tl(&state, "mode", None, &format!("mode={mode}"), "ok");
+                        }
+                        Err(e) if mode == "observe" => {
+                            state.config = config;
+                            state.log(
+                                "dashboard",
+                                &format!("mode=observe in memory, config not saved: {e}"),
+                                "error",
+                            );
+                            tl(
+                                &state,
+                                "mode",
+                                None,
+                                "mode=observe, config not saved",
+                                "error",
+                            );
+                        }
+                        Err(e) => {
+                            state.log(
+                                "dashboard",
+                                &format!("mode={mode} not applied, config not saved: {e}"),
+                                "error",
+                            );
+                        }
+                    }
+                    if state.config.mode == "observe" && mode == "observe" {
                         bump_batch_epoch();
                         state.session_approvals.clear();
                         state.plans.revoke_all(now_unix());
                         state.term_session.stop_all();
                         state.jobs.cancel_all();
                         state.watchers.stop_all();
+                    } else if mode != "observe" && state.config.mode == mode {
+                        // Applied non-Observe change: sessions
+                        // spawned under the old policy retire.
+                        invalidate_stale_term_sessions(&mut state, "mode change");
                     }
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
-                    state.log("dashboard", &format!("mode={mode}"), "ok");
-                    tl(&state, "mode", None, &format!("mode={mode}"), "ok");
                     refresh_readiness(&mut state);
                 }
             }
@@ -2773,145 +3119,223 @@ pub(crate) fn handle_with_origin(
             }
             "/dashboard/pause" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.paused = enabled;
                 // Persisted: a restart restores the pause.
-                state.config.paused = enabled;
-                {
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
+                // Pause-on applies in memory even if the save
+                // fails (safe direction, error logged); Resume
+                // is save-then-commit.
+                let mut config = state.config.clone();
+                config.paused = enabled;
+                let label = if enabled {
+                    "gui input paused"
+                } else {
+                    "gui input resumed"
+                };
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.paused = enabled;
+                        state.log("dashboard", label, "ok");
+                        tl(
+                            &state,
+                            "mode",
+                            None,
+                            if enabled { "paused" } else { "resumed" },
+                            "ok",
+                        );
+                    }
+                    Err(e) if enabled => {
+                        state.config = config;
+                        state.paused = true;
+                        state.log(
+                            "dashboard",
+                            &format!("gui input paused in memory, config not saved: {e}"),
+                            "error",
+                        );
+                        tl(&state, "mode", None, "paused, config not saved", "error");
+                    }
+                    Err(e) => {
+                        state.log(
+                            "dashboard",
+                            &format!("resume not applied, config not saved: {e}"),
+                            "error",
+                        );
+                    }
                 }
-                if enabled {
+                if state.paused && enabled {
                     // Stop a running batch between actions too.
                     bump_batch_epoch();
                 }
-                state.log(
-                    "dashboard",
-                    if enabled {
-                        "gui input paused"
-                    } else {
-                        "gui input resumed"
-                    },
-                    "ok",
-                );
-                tl(
-                    &state,
-                    "mode",
-                    None,
-                    if enabled { "paused" } else { "resumed" },
-                    "ok",
-                );
                 refresh_readiness(&mut state);
             }
             "/dashboard/guide" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.guide_mode = enabled;
                 // Persisted: a restart restores guide mode.
-                state.config.guide_mode = enabled;
-                {
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
+                // Guide-on applies in memory even if the save
+                // fails (safe direction, error logged); guide
+                // off re-enables execution and is
+                // save-then-commit.
+                let mut config = state.config.clone();
+                config.guide_mode = enabled;
+                let label = if enabled {
+                    "guide mode on, mutating calls are dry-run plans"
+                } else {
+                    "guide mode off"
+                };
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.guide_mode = enabled;
+                        state.log("dashboard", label, "ok");
+                        tl(
+                            &state,
+                            "mode",
+                            None,
+                            if enabled {
+                                "guide mode on"
+                            } else {
+                                "guide mode off"
+                            },
+                            "ok",
+                        );
+                    }
+                    Err(e) if enabled => {
+                        state.config = config;
+                        state.guide_mode = true;
+                        state.log(
+                            "dashboard",
+                            &format!("guide mode on in memory, config not saved: {e}"),
+                            "error",
+                        );
+                        tl(
+                            &state,
+                            "mode",
+                            None,
+                            "guide mode on, config not saved",
+                            "error",
+                        );
+                    }
+                    Err(e) => {
+                        state.log(
+                            "dashboard",
+                            &format!("guide mode off not applied, config not saved: {e}"),
+                            "error",
+                        );
+                    }
                 }
-                if enabled {
+                if state.guide_mode && enabled {
                     // Stop a running batch between actions too,
                     // same as Pause: guide-on means nothing more
                     // executes, including an approved batch.
                     bump_batch_epoch();
                 }
-                state.log(
-                    "dashboard",
-                    if enabled {
-                        "guide mode on, mutating calls are dry-run plans"
-                    } else {
-                        "guide mode off"
-                    },
-                    "ok",
-                );
-                tl(
-                    &state,
-                    "mode",
-                    None,
-                    if enabled {
-                        "guide mode on"
-                    } else {
-                        "guide mode off"
-                    },
-                    "ok",
-                );
                 refresh_readiness(&mut state);
             }
             "/dashboard/turbo-persistent" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.config.turbo_persistent = enabled;
+                let mut config = state.config.clone();
+                config.turbo_persistent = enabled;
                 if enabled {
-                    state.config.mode = "turbo".to_string();
-                    state.config.turbo_until = None;
+                    config.mode = "turbo".to_string();
+                    config.turbo_until = None;
                 }
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log(
-                    "dashboard",
-                    &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
-                    "ok",
-                );
-                tl(
-                    &state,
-                    "mode",
-                    None,
-                    &format!("turbo-persistent={}", if enabled { "on" } else { "off" }),
-                    "ok",
-                );
+                // On raises privilege: save-then-commit. Off is
+                // the safe direction and applies in memory even
+                // if the save fails, with the error logged.
+                let label = format!("turbo-persistent={}", if enabled { "on" } else { "off" });
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.log("dashboard", &label, "ok");
+                        tl(&state, "mode", None, &label, "ok");
+                    }
+                    Err(e) if !enabled => {
+                        state.config = config;
+                        state.log(
+                            "dashboard",
+                            &format!("{label} in memory, config not saved: {e}"),
+                            "error",
+                        );
+                        tl(&state, "mode", None, &label, "error");
+                    }
+                    Err(e) => {
+                        state.log(
+                            "dashboard",
+                            &format!("{label} not applied, config not saved: {e}"),
+                            "error",
+                        );
+                    }
+                }
+                if state.config.turbo_persistent == enabled {
+                    invalidate_stale_term_sessions(&mut state, "turbo-persistent toggle");
+                }
                 refresh_readiness(&mut state);
             }
             "/dashboard/elevated" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.config.elevated_opt_in = enabled;
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log(
-                    "dashboard",
-                    &format!("elevated-opt-in={}", if enabled { "on" } else { "off" }),
-                    "ok",
-                );
-                // Relaunch only when the current token does not match
-                // the choice. UAC cancel keeps this agent running and
-                // the flag stays as the recorded opt-in.
-                #[cfg(windows)]
-                {
-                    let want = enabled;
-                    if want != win::is_elevated() {
-                        // Pause the watchdog across the relaunch so
-                        // it does not race the new agent for the port.
-                        watchdog::request_grace(&state.agent_dir);
-                        let result = if want {
-                            win::relaunch_elevated()
-                        } else {
-                            win::relaunch_normal()
-                        };
-                        match result {
-                            Ok(()) => {
-                                state.log("dashboard", "elevated relaunch started, exiting", "ok");
-                                std::thread::spawn(|| {
-                                    std::thread::sleep(Duration::from_millis(700));
-                                    std::process::exit(0);
-                                });
-                            }
-                            Err(message) => {
-                                state.log(
-                                    "dashboard",
-                                    "elevated relaunch",
-                                    &format!("error {message}"),
-                                );
+                let mut config = state.config.clone();
+                config.elevated_opt_in = enabled;
+                // Save-then-commit, and no relaunch at all when
+                // the opt-in could not be persisted.
+                let saved = match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.log(
+                            "dashboard",
+                            &format!("elevated-opt-in={}", if enabled { "on" } else { "off" }),
+                            "ok",
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        state.log(
+                            "dashboard",
+                            &format!("elevated opt-in not applied, config not saved: {e}"),
+                            "error",
+                        );
+                        false
+                    }
+                };
+                if saved {
+                    // Relaunch only when the current token does not match
+                    // the choice. UAC cancel keeps this agent running and
+                    // the flag stays as the recorded opt-in.
+                    #[cfg(windows)]
+                    {
+                        let want = enabled;
+                        if want != win::is_elevated() {
+                            // Pause the watchdog across the relaunch so
+                            // it does not race the new agent for the port.
+                            watchdog::request_grace(&state.agent_dir);
+                            let result = if want {
+                                win::relaunch_elevated()
+                            } else {
+                                win::relaunch_normal()
+                            };
+                            match result {
+                                Ok(()) => {
+                                    state.log(
+                                        "dashboard",
+                                        "elevated relaunch started, exiting",
+                                        "ok",
+                                    );
+                                    std::thread::spawn(|| {
+                                        std::thread::sleep(Duration::from_millis(700));
+                                        std::process::exit(0);
+                                    });
+                                }
+                                Err(message) => {
+                                    state.log(
+                                        "dashboard",
+                                        "elevated relaunch",
+                                        &format!("error {message}"),
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
             "/dashboard/owner-pin" => {
-                let current = form_value(&body_text, "current_pin").unwrap_or_default();
                 let new_pin = form_value(&body_text, "new_pin").unwrap_or_default();
                 let remove = form_value(&body_text, "decision").as_deref() == Some("remove");
                 let unlock = form_value(&body_text, "decision").as_deref() == Some("unlock");
@@ -2921,9 +3345,7 @@ pub(crate) fn handle_with_origin(
                     .unwrap_or(false);
                 if locked {
                     state.log("dashboard", "owner pin locked", "error");
-                } else if !state.config.owner_pin_hash.is_empty()
-                    && !owner_pin_valid(&state.config, &current)
-                {
+                } else if !state.config.owner_pin_hash.is_empty() && !current_pin_valid {
                     state.owner_pin_failures += 1;
                     if state.owner_pin_failures >= 5 {
                         state.owner_pin_locked_until =
@@ -2953,10 +3375,10 @@ pub(crate) fn handle_with_origin(
                         ),
                     }
                 } else if valid_owner_pin(&new_pin) {
-                    match random_hex(16) {
-                        Ok(salt) => {
+                    match new_pin_prepared.clone() {
+                        Some(Ok((salt, hash))) => {
                             let mut config = state.config.clone();
-                            config.owner_pin_hash = owner_pin_hash(&salt, &new_pin);
+                            config.owner_pin_hash = hash;
                             config.owner_pin_salt = salt;
                             match save_config(&state.config_path.clone(), &config) {
                                 Ok(()) => {
@@ -2973,7 +3395,12 @@ pub(crate) fn handle_with_origin(
                                 ),
                             }
                         }
-                        Err(e) => state.log("dashboard", "owner pin set", &format!("error {e}")),
+                        Some(Err(e)) => {
+                            state.log("dashboard", "owner pin set", &format!("error {e}"))
+                        }
+                        None => {
+                            state.log("dashboard", "owner pin set", "error pin hash not prepared")
+                        }
                     }
                 } else {
                     state.log(
@@ -2992,12 +3419,7 @@ pub(crate) fn handle_with_origin(
                     .unwrap_or(false);
                 let pin_ok = decision == "reject"
                     || state.config.owner_pin_hash.is_empty()
-                    || (!pin_locked
-                        && (pin_unlocked
-                            || owner_pin_valid(
-                                &state.config,
-                                &form_value(&body_text, "owner_pin").unwrap_or_default(),
-                            )));
+                    || (!pin_locked && (pin_unlocked || presented_pin_valid));
                 if pin_ok && decision != "reject" {
                     state.owner_pin_failures = 0;
                 }
@@ -3012,49 +3434,70 @@ pub(crate) fn handle_with_origin(
                 }
                 if pin_ok {
                     if let Some(id) = id {
-                        let tool = state
+                        let pending = state
                             .pending
                             .iter()
                             .find(|p| p.id == id)
-                            .map(|p| (p.tool.clone(), p.client_id.clone()));
-                        if let Some((tool, client_id)) = tool {
-                            // A session grant comes from the template
-                            // registered when the card was created,
-                            // never from card text. Calls with no
-                            // template (interpreters, term_send,
-                            // destructive, batch, text entry) approve
-                            // once even if the session button is hit.
-                            let template = take_session_template(id)
-                                .filter(|(template_tool, _)| template_tool == &tool)
-                                .map(|(_, template)| template);
-                            let mut log_decision = decision.clone();
-                            if decision == "session" {
-                                match template {
-                                    Some(template) => {
-                                        let grant = encode_session_grant(
+                            .map(|p| (p.tool.clone(), p.client_id.clone(), p.decision));
+                        if let Some((tool, client_id, existing)) = pending {
+                            if existing.is_some() {
+                                // One decision per card, final. A
+                                // second submit (double click, a
+                                // reject after a session grant, a
+                                // session click after a reject)
+                                // changes nothing and mints no
+                                // grant.
+                                state.log(
+                                    "dashboard",
+                                    &format!("approval {tool} {decision} ignored, already decided"),
+                                    "error",
+                                );
+                            } else {
+                                // A session grant comes from the template
+                                // registered when the card was created,
+                                // never from card text. Calls with no
+                                // template (interpreters, term_send,
+                                // destructive, batch, text entry) approve
+                                // once even if the session button is hit.
+                                let template = take_session_template(id)
+                                    .filter(|(template_tool, _)| template_tool == &tool)
+                                    .map(|(_, template)| template);
+                                let mut log_decision = decision.clone();
+                                let grant = if decision == "session" {
+                                    match template {
+                                        Some(template) => Some(encode_session_grant(
                                             &template,
                                             now_unix() + SESSION_APPROVAL_TTL_SECS,
-                                        );
-                                        state.session_approvals.push((
-                                            client_id,
-                                            tool.clone(),
-                                            grant,
-                                        ));
+                                        )),
+                                        None => {
+                                            log_decision = "session-unavailable-once".to_string();
+                                            None
+                                        }
                                     }
-                                    None => {
-                                        log_decision = "session-unavailable-once".to_string();
-                                    }
+                                } else {
+                                    None
+                                };
+                                // Decision and grant land together
+                                // under this one lock hold: no
+                                // observer can see the grant
+                                // without the final decision, and
+                                // a reject never leaves a grant.
+                                if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id)
+                                {
+                                    pending.decision =
+                                        Some(matches!(decision.as_str(), "once" | "session"));
                                 }
+                                if let Some(grant) = grant {
+                                    state
+                                        .session_approvals
+                                        .push((client_id, tool.clone(), grant));
+                                }
+                                state.log(
+                                    "dashboard",
+                                    &format!("approval {tool} {log_decision}"),
+                                    "ok",
+                                );
                             }
-                            if let Some(pending) = state.pending.iter_mut().find(|p| p.id == id) {
-                                pending.decision =
-                                    Some(matches!(decision.as_str(), "once" | "session"));
-                            }
-                            state.log(
-                                "dashboard",
-                                &format!("approval {tool} {log_decision}"),
-                                "ok",
-                            );
                         }
                     }
                 }
@@ -3063,15 +3506,26 @@ pub(crate) fn handle_with_origin(
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
                 match set_autostart(enabled) {
                     Ok(()) => {
-                        state.config.autostart_asked = true;
-                        let path = state.config_path.clone();
-                        let config = state.config.clone();
-                        let _ = save_config(&path, &config);
-                        state.log(
-                            "dashboard",
-                            &format!("autostart={}", if enabled { "on" } else { "off" }),
-                            "ok",
-                        );
+                        let mut config = state.config.clone();
+                        config.autostart_asked = true;
+                        match save_or_notice(&mut state, &config) {
+                            Ok(()) => {
+                                state.config = config;
+                                state.log(
+                                    "dashboard",
+                                    &format!("autostart={}", if enabled { "on" } else { "off" }),
+                                    "ok",
+                                );
+                            }
+                            Err(e) => state.log(
+                                "dashboard",
+                                &format!(
+                                    "autostart={} applied, config not saved: {e}",
+                                    if enabled { "on" } else { "off" }
+                                ),
+                                "error",
+                            ),
+                        }
                     }
                     Err(message) => {
                         state.log("dashboard", "autostart", &format!("error {message}"));
@@ -3081,33 +3535,50 @@ pub(crate) fn handle_with_origin(
             "/dashboard/sandbox" => {
                 let level = form_value(&body_text, "level").unwrap_or_default();
                 if ["level1", "level2", "level3", "off"].contains(&level.as_str()) {
-                    state.config.sandbox_level = level.clone();
+                    let mut config = state.config.clone();
+                    config.sandbox_level = level.clone();
                     if let Some(v) = form_value(&body_text, "level3_offline_user") {
-                        state.config.sandbox_level3_offline_user = v.trim().to_string();
+                        config.sandbox_level3_offline_user = v.trim().to_string();
                     }
                     if let Some(v) = form_value(&body_text, "level3_online_user") {
-                        state.config.sandbox_level3_online_user = v.trim().to_string();
+                        config.sandbox_level3_online_user = v.trim().to_string();
                     }
                     if let Some(v) = form_value(&body_text, "level3_network") {
                         if ["offline", "online"].contains(&v.as_str()) {
-                            state.config.sandbox_level3_network = v;
+                            config.sandbox_level3_network = v;
                         }
                     }
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
-                    state.log("dashboard", &format!("sandbox={level}"), "ok");
+                    match save_or_notice(&mut state, &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.log("dashboard", &format!("sandbox={level}"), "ok");
+                            invalidate_stale_term_sessions(&mut state, "sandbox level change");
+                        }
+                        Err(e) => state.log(
+                            "dashboard",
+                            &format!("sandbox={level} not applied, config not saved: {e}"),
+                            "error",
+                        ),
+                    }
                 }
             }
             "/dashboard/hooks" => {
                 let text = form_value(&body_text, "hooks").unwrap_or_default();
                 match hooks::HooksConfig::from_json_str(&text) {
-                    Ok(config) => {
-                        state.config.hooks = config;
-                        let path = state.config_path.clone();
-                        let saved = state.config.clone();
-                        let _ = save_config(&path, &saved);
-                        state.log("dashboard", "hooks updated", "ok");
+                    Ok(hooks_config) => {
+                        let mut config = state.config.clone();
+                        config.hooks = hooks_config;
+                        match save_or_notice(&mut state, &config) {
+                            Ok(()) => {
+                                state.config = config;
+                                state.log("dashboard", "hooks updated", "ok");
+                            }
+                            Err(e) => state.log(
+                                "dashboard",
+                                &format!("hooks not applied, config not saved: {e}"),
+                                "error",
+                            ),
+                        }
                     }
                     Err(message) => {
                         state.log("dashboard", "hooks rejected", &message);
@@ -3125,12 +3596,7 @@ pub(crate) fn handle_with_origin(
                         .unwrap_or(false);
                     let pin_ok = decision != "approve"
                         || state.config.owner_pin_hash.is_empty()
-                        || (!pin_locked
-                            && (pin_unlocked
-                                || owner_pin_valid(
-                                    &state.config,
-                                    &form_value(&body_text, "owner_pin").unwrap_or_default(),
-                                )));
+                        || (!pin_locked && (pin_unlocked || presented_pin_valid));
                     if decision == "approve" && !pin_ok {
                         state.owner_pin_failures += 1;
                         if state.owner_pin_failures >= 5 {
@@ -3185,75 +3651,140 @@ pub(crate) fn handle_with_origin(
                         });
                     }
                 }
-                state.config.approval_rules = rules;
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log("dashboard", "approval-rules updated", "ok");
+                let mut config = state.config.clone();
+                config.approval_rules = rules;
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.log("dashboard", "approval-rules updated", "ok");
+                    }
+                    Err(e) => state.log(
+                        "dashboard",
+                        &format!("approval-rules not applied, config not saved: {e}"),
+                        "error",
+                    ),
+                }
             }
             "/dashboard/allowlist-add" => {
                 if let Some(folder) = form_value(&body_text, "folder") {
                     if !folder.trim().is_empty() && !state.config.allowlist.contains(&folder) {
-                        state.config.allowlist.push(folder.clone());
-                        let path = state.config_path.clone();
-                        let config = state.config.clone();
-                        let _ = save_config(&path, &config);
-                        state.log("dashboard", &format!("allowlist-add {folder}"), "ok");
+                        let mut config = state.config.clone();
+                        config.allowlist.push(folder.clone());
+                        match save_or_notice(&mut state, &config) {
+                            Ok(()) => {
+                                state.config = config;
+                                state.log("dashboard", &format!("allowlist-add {folder}"), "ok");
+                            }
+                            Err(e) => state.log(
+                                "dashboard",
+                                &format!(
+                                    "allowlist-add {folder} not applied, config not saved: {e}"
+                                ),
+                                "error",
+                            ),
+                        }
                     }
                 }
             }
             "/dashboard/allowlist-remove" => {
                 if let Some(folder) = form_value(&body_text, "folder") {
-                    state.config.allowlist.retain(|f| f != &folder);
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
-                    state.log("dashboard", &format!("allowlist-remove {folder}"), "ok");
+                    // Removing access is the safe direction and
+                    // applies in memory even if the save fails,
+                    // with the failure logged as an error.
+                    let mut config = state.config.clone();
+                    config.allowlist.retain(|f| f != &folder);
+                    match save_or_notice(&mut state, &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.log("dashboard", &format!("allowlist-remove {folder}"), "ok");
+                        }
+                        Err(e) => {
+                            state.config = config;
+                            state.log(
+                                "dashboard",
+                                &format!(
+                                    "allowlist-remove {folder} in memory, config not saved: {e}"
+                                ),
+                                "error",
+                            );
+                        }
+                    }
                 }
             }
             "/dashboard/tunnel" => {
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.config.tunnel_enabled = enabled;
+                let mut config = state.config.clone();
+                config.tunnel_enabled = enabled;
                 if !enabled {
+                    // Off is the safe direction: stop the tunnel
+                    // even if the save fails, error logged.
+                    state.config = config.clone();
                     state.tunnel_url = None;
                     state.tunnel_status = "off".to_string();
                     let child_slot = state.tunnel_child.clone();
-                    let path = state.config_path.clone();
-                    let config = state.config.clone();
-                    let _ = save_config(&path, &config);
-                    state.log("dashboard", "tunnel=off", "ok");
+                    match save_or_notice(&mut state, &config) {
+                        Ok(()) => state.log("dashboard", "tunnel=off", "ok"),
+                        Err(e) => state.log(
+                            "dashboard",
+                            &format!("tunnel=off in memory, config not saved: {e}"),
+                            "error",
+                        ),
+                    }
                     drop(state);
                     tunnel::stop(&child_slot);
                     return HttpResponse::redirect("/");
                 }
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log("dashboard", "tunnel=on", "ok");
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.log("dashboard", "tunnel=on", "ok");
+                    }
+                    Err(e) => state.log(
+                        "dashboard",
+                        &format!("tunnel=on not applied, config not saved: {e}"),
+                        "error",
+                    ),
+                }
             }
             "/dashboard/relay" => {
+                let mut config = state.config.clone();
+                let mut url_rejected = false;
                 if let Some(url) = form_value(&body_text, "relay_url") {
                     let url = url.trim().trim_end_matches('/').to_string();
                     if url.is_empty() || relay_client::relay_url_allowed(&url) {
-                        state.config.relay_url = url;
+                        config.relay_url = url;
                     } else {
-                        state.key_notice =
-                            Some("Relay URL must be https (loopback http allowed).".into());
+                        url_rejected = true;
                     }
                 }
                 if let Some(id) = form_value(&body_text, "relay_id") {
-                    state.config.relay_id = id.trim().to_string();
+                    config.relay_id = id.trim().to_string();
                 }
                 if let Some(token) = form_value(&body_text, "relay_token") {
                     let token = token.trim().to_string();
                     if !token.is_empty() {
-                        state.config.relay_token = token;
+                        config.relay_token = token;
                     }
                 }
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log("dashboard", "relay settings saved", "ok");
+                // Save-then-commit: a relay token that is not on
+                // disk must not take effect in memory either.
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        if url_rejected {
+                            state.key_notice =
+                                Some("Relay URL must be https (loopback http allowed).".into());
+                            state.log("dashboard", "relay settings saved, url rejected", "error");
+                        } else {
+                            state.log("dashboard", "relay settings saved", "ok");
+                        }
+                    }
+                    Err(e) => state.log(
+                        "dashboard",
+                        &format!("relay settings not applied, config not saved: {e}"),
+                        "error",
+                    ),
+                }
             }
             "/dashboard/relay-sealed-generate" => match sealed::generate_private() {
                 Ok(private) => {
@@ -3338,28 +3869,41 @@ pub(crate) fn handle_with_origin(
                 state.log("dashboard", "update check", "ok");
             }
             "/dashboard/update" => {
-                state.update_status = "downloading and verifying update...".to_string();
-                let agent_dir = state.agent_dir.clone();
-                let port = state.port;
-                let state_mutex = state_mutex.clone();
-                std::thread::spawn(move || {
-                    match update::perform_update(&agent_dir, port, VERSION, false) {
-                        Ok(tag) => {
-                            {
-                                let mut state = state_mutex.lock().unwrap();
-                                state.update_status = format!("installed {tag}, restarting...");
-                                state.log("dashboard", &format!("self-update {tag}"), "ok");
+                // Single-flight, shared with the self_update
+                // tool: a second click while one update runs
+                // must not race it on the same files.
+                match try_begin_update() {
+                    Some(update_guard) => {
+                        state.update_status = "downloading and verifying update...".to_string();
+                        let agent_dir = state.agent_dir.clone();
+                        let port = state.port;
+                        let state_mutex = state_mutex.clone();
+                        std::thread::spawn(move || {
+                            let _update_guard = update_guard;
+                            match update::perform_update(&agent_dir, port, VERSION, false) {
+                                Ok(tag) => {
+                                    {
+                                        let mut state = state_mutex.lock().unwrap();
+                                        state.update_status =
+                                            format!("installed {tag}, restarting...");
+                                        state.log("dashboard", &format!("self-update {tag}"), "ok");
+                                    }
+                                    std::thread::sleep(Duration::from_millis(700));
+                                    std::process::exit(0);
+                                }
+                                Err(message) => {
+                                    let mut state = state_mutex.lock().unwrap();
+                                    state.update_status = format!("update failed: {message}");
+                                    state.log("dashboard", "self-update", "error");
+                                }
                             }
-                            std::thread::sleep(Duration::from_millis(700));
-                            std::process::exit(0);
-                        }
-                        Err(message) => {
-                            let mut state = state_mutex.lock().unwrap();
-                            state.update_status = format!("update failed: {message}");
-                            state.log("dashboard", "self-update", "error");
-                        }
+                        });
                     }
-                });
+                    None => {
+                        state.update_status = "update already in progress".to_string();
+                        state.log("dashboard", "self-update already in progress", "error");
+                    }
+                }
             }
             "/dashboard/stop" => {
                 // Intentional stop: flag first so the watchdog
@@ -3375,15 +3919,23 @@ pub(crate) fn handle_with_origin(
                 // Opt-in thumbnail capture, persisted in config
                 // (timeline_thumbnails, default off).
                 let enabled = form_value(&body_text, "enabled").as_deref() == Some("1");
-                state.config.timeline_thumbnails = enabled;
-                let path = state.config_path.clone();
-                let config = state.config.clone();
-                let _ = save_config(&path, &config);
-                state.log(
-                    "dashboard",
-                    &format!("timeline-thumbs={}", if enabled { "on" } else { "off" }),
-                    "ok",
-                );
+                let mut config = state.config.clone();
+                config.timeline_thumbnails = enabled;
+                match save_or_notice(&mut state, &config) {
+                    Ok(()) => {
+                        state.config = config;
+                        state.log(
+                            "dashboard",
+                            &format!("timeline-thumbs={}", if enabled { "on" } else { "off" }),
+                            "ok",
+                        );
+                    }
+                    Err(e) => state.log(
+                        "dashboard",
+                        &format!("timeline-thumbs not applied, config not saved: {e}"),
+                        "error",
+                    ),
+                }
             }
             "/dashboard/client-keys-create" => {
                 let name = form_value(&body_text, "name").unwrap_or_default();
@@ -3414,6 +3966,8 @@ pub(crate) fn handle_with_origin(
                                 Ok(()) => {
                                     state.config = config;
                                     state.shown_client_key = Some((id, name, key));
+                                    // Start the shown-key TTL now.
+                                    expire_shown_keys(&mut state);
                                     state.key_notice = None;
                                     state.log("dashboard", "client key created", "ok");
                                 }
@@ -3462,17 +4016,31 @@ pub(crate) fn handle_with_origin(
                 state.pairing_key = None;
             }
             "/dashboard/rotate-key" => {
-                match rotate_pairing_key(&mut state.config) {
-                    Ok(key) => {
-                        state.pairing_key = Some(key);
-                        state.auth_failures = 0;
-                        state.auth_locked_until = None;
-                        let path = state.config_path.clone();
-                        let config = state.config.clone();
-                        let _ = save_config(&path, &config);
-                        // Log the event only, never key material.
-                        state.log("dashboard", "pairing key rotated", "ok");
-                    }
+                // Save-then-commit: the new key is shown and
+                // takes effect only once its hash is on disk.
+                // Otherwise a restart would resurrect the old
+                // key while the user holds the new one.
+                let mut config = state.config.clone();
+                match rotate_pairing_key(&mut config) {
+                    Ok(key) => match save_or_notice(&mut state, &config) {
+                        Ok(()) => {
+                            state.config = config;
+                            state.pairing_key = Some(key);
+                            // Start the shown-key TTL now.
+                            expire_shown_keys(&mut state);
+                            state.auth_failures = 0;
+                            state.auth_locked_until = None;
+                            // Log the event only, never key material.
+                            state.log("dashboard", "pairing key rotated", "ok");
+                        }
+                        Err(e) => {
+                            state.log(
+                                "dashboard",
+                                &format!("pairing key rotation not applied, config not saved: {e}"),
+                                "error",
+                            );
+                        }
+                    },
                     Err(message) => {
                         state.log(
                             "dashboard",
@@ -3573,6 +4141,9 @@ pub(crate) fn handle_with_origin(
             Ok(identity) => identity,
             Err((status, body)) => {
                 state.log("auth", &path, &format!("denied {status}"));
+                drop(state);
+                // Bad-key delay outside the State lock.
+                auth_failure_delay(status);
                 return json_response(status, body);
             }
         };
@@ -3610,10 +4181,20 @@ pub(crate) fn handle_with_origin(
                         }
                     }
                 };
+                // A non-object body (array, string, number)
+                // would run the tool on defaulted params.
+                // Refuse it instead of executing a call the
+                // client did not actually specify.
+                if !body.is_object() {
+                    return json_response(
+                        400,
+                        error_json("bad_json", "tool body must be a JSON object", false),
+                    );
+                }
                 drop(state);
                 match execute_tool(state_mutex, &identity, &tool, &body) {
                     Ok(value) => {
-                        schedule_exit_if_updated(&tool);
+                        schedule_exit_if_updated(&tool, &value);
                         return json_response(200, value.to_string());
                     }
                     Err(failure) => {
@@ -3633,46 +4214,14 @@ pub(crate) fn handle_with_origin(
 }
 
 /// Best-effort Tailscale detection for the dashboard connection
-/// section. Runs `tailscale status --json` once at startup; failure
-/// just means the dashboard shows setup instructions.
+/// section. Runs `tailscale status --json` once at startup; the
+/// label says honestly whether the CLI is absent or erroring.
 pub(crate) fn probe_tailscale(state_mutex: std::sync::Arc<Mutex<State>>) {
-    let output = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output();
-    let (dns, label) = match output {
-        Ok(out) if out.status.success() => {
-            let parsed: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
-            let dns = parsed
-                .as_ref()
-                .and_then(|v| v.get("Self"))
-                .and_then(|v| v.get("DNSName"))
-                .and_then(|v| v.as_str())
-                .map(|d| d.trim_end_matches('.').to_string())
-                .filter(|d| !d.is_empty());
-            let backend = parsed
-                .as_ref()
-                .and_then(|v| v.get("BackendState"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            (dns, backend)
-        }
-        _ => (None, "not detected".to_string()),
-    };
-    let port = state_mutex.lock().unwrap().port;
-    let serve = std::process::Command::new("tailscale")
-        .args(["serve", "status"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.contains(&format!("127.0.0.1:{port}"))
-        });
-    let mut state = state_mutex.lock().unwrap();
-    state.tailscale_dns = dns;
-    state.tailscale_state = label;
-    state.tailscale_serve = serve;
+    // Shared with the tunnel supervisor re-probe: absolute
+    // C:\Program Files\Tailscale\tailscale.exe fallback,
+    // a probe deadline, and honest labels ("not detected"
+    // only when the CLI is absent).
+    tunnel::reprobe_tailscale(&state_mutex);
 }
 
 /// Rotate the pairing key in config: new hash in, old key invalid at
@@ -3688,7 +4237,13 @@ pub(crate) fn rotate_pairing_key(config: &mut Config) -> Result<String, String> 
 /// to Approve. Kill switch keeps the flag but stays Observe for
 /// the rest of the run; it re-applies only on the next start.
 pub(crate) fn apply_startup_mode(config: &mut Config) {
-    if config.turbo_persistent {
+    // Unknown mode fails closed to Observe and does not get
+    // the persistent-Turbo re-apply: a config that does not
+    // parse into a known mode is not trusted to raise privilege.
+    if !is_known_mode(&config.mode) {
+        config.mode = "observe".to_string();
+        config.turbo_until = None;
+    } else if config.turbo_persistent {
         config.mode = "turbo".to_string();
         config.turbo_until = None;
     } else if config.mode == "turbo" {
@@ -3720,14 +4275,41 @@ async fn axum_handler(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES as usize)
-        .await
-        .unwrap_or_default();
+    // Oversized or unreadable bodies are refused explicitly.
+    // Falling back to an empty body would execute the call on
+    // defaulted params, which is a different call than the
+    // client sent.
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES as usize).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                [("Content-Type", "application/json")],
+                error_json(
+                    "payload_too_large",
+                    format!("request body exceeds {MAX_BODY_BYTES} bytes"),
+                    false,
+                ),
+            )
+                .into_response();
+        }
+    };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(body) => body,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                [("Content-Type", "application/json")],
+                error_json("bad_request", "request body is not valid UTF-8", false),
+            )
+                .into_response();
+        }
+    };
     let request = HttpRequest {
         method,
         url,
         headers,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
+        body,
     };
     let port = state.lock().unwrap().port;
     let origin = classify_listener_request(&request, port);
@@ -3827,11 +4409,20 @@ async fn mcp_streaming(
     let identity = {
         let mut guard = state.lock().unwrap();
         match check_auth(&mut guard, request) {
-            Ok(identity) => identity,
+            Ok(identity) => Ok(identity),
             Err((status, _)) => {
                 guard.log("auth", "/mcp", &format!("denied {status}"));
-                return Some(deny(status, -32001, "bad or missing API key"));
+                Err(status)
             }
+        }
+    };
+    let identity = match identity {
+        Ok(identity) => identity,
+        Err(status) => {
+            if status == 401 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            return Some(deny(status, -32001, "bad or missing API key"));
         }
     };
     let client_id = identity.id.clone();
@@ -3851,7 +4442,7 @@ async fn mcp_streaming(
             tokio::select! {
                 done = &mut task => {
                     let payload = match done {
-                        Ok(Ok(value)) => { schedule_exit_if_updated(&name);
+                        Ok(Ok(value)) => { schedule_exit_if_updated(&name, &value);
                             mcp::rpc_result(id.clone(), mcp::tool_result_content(&name, value)) }
                         Ok(Err(f)) => mcp::rpc_result(id.clone(),
                             mcp::tool_error_content(&format!("{}: {}", f.code, f.message))),
@@ -5238,5 +5829,279 @@ mod tests {
                 .unwrap();
         assert_eq!(readiness["mode"], "turbo");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_mode_needs_card_and_exact_host_only() {
+        let body = serde_json::json!({"command": "git status", "cwd": "C:\\proj"});
+        for mode in ["Approve", "TURBO", "", "observe", "approve"] {
+            assert_eq!(
+                approval_gate(mode, false, "run_command", &body, &[], &[], 100),
+                ApprovalGate::NeedsCard,
+                "mode {mode:?} must not bypass the card"
+            );
+        }
+        for host in ["127.0.0.1:8765", "localhost:8765", "LOCALHOST:8765"] {
+            let req = request("GET", "/", vec![("host", host)], "");
+            assert_eq!(
+                classify_listener_request(&req, DEFAULT_PORT),
+                TransportOrigin::LocalDashboard,
+                "{host}"
+            );
+        }
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]:8765",
+            "localhost:9999",
+            "127.0.0.1:8765.evil.example",
+            "evil.example:8765",
+        ] {
+            let req = request("GET", "/", vec![("host", host)], "");
+            assert_eq!(
+                classify_listener_request(&req, DEFAULT_PORT),
+                TransportOrigin::RemoteApi,
+                "{host} must not reach the dashboard"
+            );
+        }
+        // Startup: unknown mode plus persistent Turbo still
+        // fails closed to Observe.
+        let state = test_state("Approve", Vec::new());
+        let mut config = state.lock().unwrap().config.clone();
+        config.turbo_persistent = true;
+        apply_startup_mode(&mut config);
+        assert_eq!(config.mode, "observe");
+    }
+
+    #[test]
+    fn dry_run_self_update_never_exits_and_update_is_single_flight() {
+        let installed = serde_json::json!({
+            "ok": true, "installed": "v1.0.0", "restarting": true,
+        });
+        assert!(update_installed("self_update", &installed));
+        for plan in [
+            serde_json::json!({"dry_run": true, "planned": {"tool": "self_update"}}),
+            serde_json::json!({"ok": true}),
+            serde_json::json!({"ok": true, "installed": "v1.0.0"}),
+            serde_json::json!({"ok": true, "restarting": true}),
+            serde_json::json!({
+                "ok": true, "installed": "v1.0.0", "restarting": true, "dry_run": true,
+            }),
+        ] {
+            assert!(
+                !update_installed("self_update", &plan),
+                "plan must not exit the agent: {plan}"
+            );
+        }
+        assert!(!update_installed("run_command", &installed));
+        let guard = try_begin_update().expect("first update begins");
+        assert!(try_begin_update().is_none(), "second update refused");
+        drop(guard);
+        assert!(try_begin_update().is_some(), "guard release frees the slot");
+    }
+
+    fn pending_card(id: u64) -> PendingApproval {
+        PendingApproval {
+            id,
+            tool: "run_command".to_string(),
+            summary: "git status".to_string(),
+            preview: None,
+            pattern: "git *".to_string(),
+            decision: None,
+            created_unix: now_unix(),
+            timeout_secs: 60,
+            client_id: "master".to_string(),
+            client_name: "master".to_string(),
+        }
+    }
+
+    #[test]
+    fn approval_decision_is_final_and_grant_is_atomic() {
+        let state = test_state("approve", Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.pending.push(pending_card(9101));
+            guard.pending.push(pending_card(9102));
+        }
+        for id in [9101, 9102] {
+            register_session_template(
+                id,
+                "run_command",
+                Some(SessionGrantTemplate {
+                    pattern: "git *".to_string(),
+                    cwd: "C:\\proj".to_string(),
+                }),
+            );
+        }
+        let local = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+        let decide = |id: u64, decision: &str| {
+            handle_with_origin(
+                &state,
+                &request(
+                    "POST",
+                    "/dashboard/approve",
+                    local.clone(),
+                    &format!("csrf=test-csrf&id={id}&decision={decision}"),
+                ),
+                TransportOrigin::LocalDashboard,
+            )
+        };
+        // Session first, then reject: the reject is ignored and
+        // the grant matches the final (approved) decision.
+        assert_eq!(decide(9101, "session").status, 303);
+        assert_eq!(decide(9101, "reject").status, 303);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.pending[0].decision, Some(true));
+            assert_eq!(guard.session_approvals.len(), 1);
+        }
+        // Reject first, then session: no grant is minted.
+        assert_eq!(decide(9102, "reject").status, 303);
+        assert_eq!(decide(9102, "session").status, 303);
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.pending[1].decision, Some(false));
+        assert_eq!(guard.session_approvals.len(), 1, "reject leaves no grant");
+    }
+
+    #[test]
+    fn pending_approvals_are_capped() {
+        let state = test_state("approve", Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            for id in 1..=MAX_PENDING_APPROVALS as u64 {
+                guard.pending.push(pending_card(id));
+            }
+            guard.next_approval_id = MAX_PENDING_APPROVALS as u64 + 1;
+        }
+        let err = execute_tool(
+            &state,
+            &keys::AuthIdentity::master("x".into()),
+            "run_command",
+            &serde_json::json!({"command": "git status", "cwd": "C:\\proj"}),
+        )
+        .unwrap_err();
+        assert_eq!((err.status, err.code), (429, "approval_queue_full"));
+        assert_eq!(
+            state.lock().unwrap().pending.len(),
+            MAX_PENDING_APPROVALS,
+            "no card past the cap"
+        );
+    }
+
+    #[test]
+    fn save_failure_never_claims_ok() {
+        let dir =
+            std::env::temp_dir().join(format!("muse-pc-use-save-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state("approve", Vec::new());
+        let old_hash = {
+            let mut guard = state.lock().unwrap();
+            guard.agent_dir = dir.clone();
+            // Parent does not exist: every save fails.
+            guard.config_path = dir.join("missing").join("config.json");
+            guard.log_path = dir.join("actions.log");
+            guard.config.key_hash.clone()
+        };
+        let local = vec![
+            ("host", "127.0.0.1:8765"),
+            ("origin", "http://127.0.0.1:8765"),
+        ];
+        let post = |path: &str, body: &str| {
+            handle_with_origin(
+                &state,
+                &request("POST", path, local.clone(), body),
+                TransportOrigin::LocalDashboard,
+            )
+        };
+        // Raising the mode does not commit without a save.
+        assert_eq!(
+            post("/dashboard/mode", "csrf=test-csrf&mode=turbo").status,
+            303
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.config.mode, "approve", "unsaved Turbo must not run");
+            assert!(guard.key_notice.is_some(), "failure surfaced in dashboard");
+            assert!(
+                guard.recent_log.iter().any(|l| l.contains("not applied")),
+                "log is honest: {:?}",
+                guard.recent_log
+            );
+        }
+        // Pause-on is the safe direction: applies in memory,
+        // still logged as an error, never ok.
+        assert_eq!(
+            post("/dashboard/pause", "csrf=test-csrf&enabled=1").status,
+            303
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.paused);
+            assert!(
+                guard
+                    .recent_log
+                    .iter()
+                    .any(|l| l.contains("paused in memory") && l.ends_with("error")),
+                "log is honest: {:?}",
+                guard.recent_log
+            );
+        }
+        // Rotation does not commit or show a key without a save.
+        assert_eq!(post("/dashboard/rotate-key", "csrf=test-csrf").status, 303);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.config.key_hash, old_hash);
+            assert!(guard.pairing_key.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rest_non_object_body_is_400_not_defaults() {
+        let state = test_state("turbo", Vec::new());
+        for body in ["[1,2]", "\"git status\"", "42", "null"] {
+            let response = handle(
+                &state,
+                &request(
+                    "POST",
+                    "/v1/tools/run_command",
+                    vec![
+                        ("host", "127.0.0.1:8765"),
+                        (
+                            "authorization",
+                            "Bearer test-key-0123456789abcdef0123456789",
+                        ),
+                    ],
+                    body,
+                ),
+            );
+            assert_eq!(response.status, 400, "body {body}");
+            assert!(response.body.contains("bad_json"), "{}", response.body);
+        }
+    }
+
+    #[test]
+    fn shown_keys_expire() {
+        let state = test_state("approve", Vec::new());
+        let mut guard = state.lock().unwrap();
+        guard.pairing_key = Some("ttl-test-pairing-key-unique".to_string());
+        guard.shown_client_key = Some((
+            "phone".to_string(),
+            "phone".to_string(),
+            "ttl-test-client-key-unique".to_string(),
+        ));
+        let now = Instant::now();
+        expire_shown_keys_at(&mut guard, now, Duration::from_secs(0));
+        assert!(guard.pairing_key.is_some(), "first sight starts the TTL");
+        expire_shown_keys_at(&mut guard, now, Duration::from_secs(0));
+        assert!(guard.pairing_key.is_none(), "expired pairing key cleared");
+        assert!(
+            guard.shown_client_key.is_none(),
+            "expired client key cleared"
+        );
     }
 }

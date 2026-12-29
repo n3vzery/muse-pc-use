@@ -16,6 +16,12 @@ Health first. Report version, mode, autostart and watchdog
 state once, in one line. The mode is the user's dashboard
 choice; never ask to raise it as a shortcut around an approval.
 
+57 tools over REST and MCP, same modes on both. Keys have
+no expiry; prefer a scoped client key and revoke gone
+clients. Phone approve is not implemented, the dashboard is
+localhost-only, and the blind relay does not cover the Muse
+cloud connector (issue #5).
+
 ## Modes
 
 - Observe: read only.

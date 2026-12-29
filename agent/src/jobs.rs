@@ -76,6 +76,20 @@ struct JournalEntry {
     stderr_total_bytes: u64,
 }
 
+/// Journal duration, validated: a corrupt or hostile journal
+/// value (negative, NaN, infinite, absurd) must degrade the
+/// entry, never panic startup in Duration::from_secs_f64.
+/// Ten years is past any real job and far from overflow.
+fn valid_duration(secs: Option<f64>) -> Option<Duration> {
+    const MAX_DURATION_SECS: f64 = 10.0 * 365.25 * 24.0 * 60.0 * 60.0;
+    match secs {
+        Some(value) if value.is_finite() && (0.0..=MAX_DURATION_SECS).contains(&value) => {
+            Some(Duration::from_secs_f64(value))
+        }
+        _ => None,
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -199,6 +213,10 @@ fn journal_entry(job: &Job) -> JournalEntry {
 
 pub struct JobManager {
     jobs: Mutex<HashMap<u64, Arc<Job>>>,
+    /// Slots reserved by starts that have not inserted their job
+    /// yet, so parallel job_start calls cannot race past
+    /// MAX_RUNNING_JOBS between the count check and the insert.
+    starting: Mutex<usize>,
     next_id: Mutex<u64>,
     journal: Option<Arc<Journal>>,
     /// Visible degraded state: a corrupt journal was quarantined
@@ -214,6 +232,7 @@ impl JobManager {
     pub fn new() -> Self {
         JobManager {
             jobs: Mutex::new(HashMap::new()),
+            starting: Mutex::new(0),
             next_id: Mutex::new(1),
             journal: None,
             degraded: None,
@@ -227,6 +246,7 @@ impl JobManager {
     pub fn degraded(reason: String) -> Self {
         JobManager {
             jobs: Mutex::new(HashMap::new()),
+            starting: Mutex::new(0),
             next_id: Mutex::new(1),
             journal: None,
             degraded: Some(reason),
@@ -290,6 +310,32 @@ impl JobManager {
                 Ok(entries) => {
                     for entry in entries {
                         next_id = next_id.max(entry.id.saturating_add(1));
+                        if jobs.contains_key(&entry.id) {
+                            // Duplicate id: keep the first entry,
+                            // never silently overwrite it, and say
+                            // the journal is degraded.
+                            let note = format!(
+                                "job journal has duplicate id {}, later entry dropped",
+                                entry.id
+                            );
+                            degraded = Some(match degraded {
+                                Some(existing) => format!("{existing}; {note}"),
+                                None => note,
+                            });
+                            continue;
+                        }
+                        if entry.duration_secs.is_some()
+                            && valid_duration(entry.duration_secs).is_none()
+                        {
+                            let note = format!(
+                                "job journal id {} has an invalid duration, dropped it",
+                                entry.id
+                            );
+                            degraded = Some(match degraded {
+                                Some(existing) => format!("{existing}; {note}"),
+                                None => note,
+                            });
+                        }
                         let interrupted = entry.state == "running";
                         jobs.insert(
                             entry.id,
@@ -306,7 +352,7 @@ impl JobManager {
                                     exit_code: if interrupted { None } else { entry.exit_code },
                                     cancelled: entry.cancelled,
                                     interrupted,
-                                    duration: entry.duration_secs.map(Duration::from_secs_f64),
+                                    duration: valid_duration(entry.duration_secs),
                                     stdout: Vec::new(),
                                     stderr: Vec::new(),
                                     stdout_total: entry.stdout_total_bytes,
@@ -349,6 +395,7 @@ impl JobManager {
         }
         let manager = JobManager {
             jobs: Mutex::new(jobs),
+            starting: Mutex::new(0),
             next_id: Mutex::new(next_id),
             journal: Some(Arc::new(Journal {
                 path: journal_path,
@@ -402,18 +449,31 @@ impl JobManager {
                 self.degraded.as_deref().unwrap_or("unknown")
             ));
         }
-        {
+        // Reserve the slot before spawning: counting running jobs
+        // alone races, parallel starts all pass the check before
+        // any of them inserts. The guard releases on every exit
+        // path; after the insert the job itself holds the slot.
+        struct SlotGuard<'a>(&'a Mutex<usize>);
+        impl Drop for SlotGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() -= 1;
+            }
+        }
+        let slot = {
             let jobs = self.jobs.lock().unwrap();
             let running = jobs
                 .values()
                 .filter(|j| j.state.lock().unwrap().running)
                 .count();
-            if running >= MAX_RUNNING_JOBS {
+            let mut starting = self.starting.lock().unwrap();
+            if running + *starting >= MAX_RUNNING_JOBS {
                 return Err(format!(
                     "bad_request: {MAX_RUNNING_JOBS} jobs already running, cancel one first"
                 ));
             }
-        }
+            *starting += 1;
+            SlotGuard(&self.starting)
+        };
         let spec = crate::sandbox::shell_spec(crate::files::shell_program(), command, cwd);
         let mut child = crate::sandbox::spawn_sandboxed(sandbox_policy.clone(), &spec)
             .map_err(|e| format!("spawn failed: {e}"))?;
@@ -468,6 +528,8 @@ impl JobManager {
                 }
             }
         }
+        // Inserted: the running job now holds the slot itself.
+        drop(slot);
         if let Some(pipe) = child.take_stdout() {
             drain(pipe, false, job.clone(), sink.clone());
         }
@@ -499,11 +561,21 @@ impl JobManager {
         }
         // Journal the start before answering: an id the caller
         // holds must survive an agent crash. If the journal write
-        // fails, kill the job rather than run it untracked.
+        // fails, kill the job rather than run it untracked. If
+        // the kill also fails, keep the job tracked in memory and
+        // name its id, never drop a running process silently.
         if let Err(e) = self.persist() {
-            kill_tree(pid);
-            self.jobs.lock().unwrap().remove(&id);
-            return Err(e);
+            let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+            let killed = guard_killed || kill_tree(pid);
+            let finished = wait_finished(&job, Duration::from_millis(500));
+            if killed || finished {
+                job.state.lock().unwrap().cancelled = killed && !finished;
+                self.jobs.lock().unwrap().remove(&id);
+                return Err(e);
+            }
+            return Err(format!(
+                "{e}; job {id} (pid {pid}) could not be killed and stays tracked, cancel it"
+            ));
         }
         Ok(serde_json::json!({
             "job_id": id,
@@ -576,22 +648,37 @@ impl JobManager {
     /// the separate, approval-gated tool for that.
     pub fn cancel(&self, id: u64) -> Result<serde_json::Value, String> {
         let job = self.get(id)?;
-        {
-            let mut state = job.state.lock().unwrap();
-            if !state.running {
-                return Ok(status_json(&job));
-            }
-            state.cancelled = true;
+        let running = job.state.lock().unwrap().running;
+        if !running {
+            // Already finished: report its real state, do not
+            // claim a cancel that never happened.
+            return Ok(status_json(&job));
         }
-        if let Some(guard) = &job.guard {
-            guard.terminate(1);
+        let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+        let killed = guard_killed || kill_tree(job.pid);
+        // Honest result: cancelled only when the kill landed or
+        // the job finished on its own in the meantime. A failed
+        // kill can also mean the process just exited and the
+        // waiter has not recorded it yet, so recheck briefly.
+        let finished = !killed && wait_finished(&job, Duration::from_millis(500));
+        if !killed && !finished {
+            return Err(format!(
+                "job {id} (pid {}) could not be killed and is still running",
+                job.pid
+            ));
         }
-        kill_tree(job.pid);
+        // Finished during the kill attempt counts as cancelled:
+        // the tree kill can end the shell before the direct pid
+        // kill runs, so kill_tree alone reports false.
+        let cancelled = killed || finished;
+        if cancelled {
+            job.state.lock().unwrap().cancelled = true;
+        }
         let _ = self.persist();
         Ok(serde_json::json!({
             "job_id": job.id,
             "pid": job.pid,
-            "cancelled": true,
+            "cancelled": cancelled,
         }))
     }
 
@@ -599,18 +686,12 @@ impl JobManager {
     pub fn cancel_all(&self) {
         let jobs: Vec<Arc<Job>> = self.jobs.lock().unwrap().values().cloned().collect();
         for job in jobs {
-            let running = {
-                let mut state = job.state.lock().unwrap();
-                if state.running {
-                    state.cancelled = true;
-                }
-                state.running
-            };
+            let running = job.state.lock().unwrap().running;
             if running {
-                if let Some(guard) = &job.guard {
-                    guard.terminate(1);
+                let guard_killed = job.guard.as_ref().map_or(false, |g| g.terminate(1));
+                if guard_killed || kill_tree(job.pid) {
+                    job.state.lock().unwrap().cancelled = true;
                 }
-                kill_tree(job.pid);
             }
         }
         let _ = self.persist();
@@ -679,32 +760,53 @@ fn drain(
     });
 }
 
-fn kill_tree(pid: u32) {
+/// True when the job waiter recorded the finish within `wait`.
+fn wait_finished(job: &Job, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if !job.state.lock().unwrap().running {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Kill a process tree, reporting whether the kill command
+/// actually succeeded. Callers must not claim a cancel on false.
+fn kill_tree(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill.exe")
+        Command::new("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
         // Children first, then the process itself. No negative-pid
         // group kill: procps kill signal parsing makes it unsafe.
+        // No children is not a failure; the process kill decides.
         let _ = Command::new("pkill")
             .args(["-TERM", "-P", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = Command::new("kill")
+        Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 }
 
@@ -814,7 +916,11 @@ pub fn kill_process(pid: u32) -> Result<serde_json::Value, String> {
             "bad_request: refusing to kill pid {pid} (system or the agent itself)"
         ));
     }
-    kill_tree(pid);
+    if !kill_tree(pid) {
+        return Err(format!(
+            "kill_process: pid {pid} could not be killed (already gone or access denied)"
+        ));
+    }
     Ok(serde_json::json!({"ok": true, "pid": pid}))
 }
 
@@ -1104,6 +1210,47 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("refusing"), "{err}");
+    }
+
+    #[test]
+    fn journal_duration_validation_never_panics() {
+        assert_eq!(valid_duration(Some(1.5)), Some(Duration::from_millis(1500)));
+        assert_eq!(valid_duration(Some(0.0)), Some(Duration::ZERO));
+        assert_eq!(valid_duration(None), None);
+        assert_eq!(valid_duration(Some(-1.0)), None);
+        assert_eq!(valid_duration(Some(f64::NAN)), None);
+        assert_eq!(valid_duration(Some(f64::INFINITY)), None);
+        assert_eq!(valid_duration(Some(1e30)), None);
+    }
+
+    #[test]
+    fn journal_duplicate_ids_and_bad_duration_degrade() {
+        let dir = journal_dir("duplicate");
+        let entry = |state: &str, duration: serde_json::Value| {
+            serde_json::json!({
+                "id": 5, "pid": 4242, "command": "chars=4 sha256=abcd",
+                "cwd": ".", "started_unix": 100, "state": state,
+                "exit_code": 0, "cancelled": false,
+                "duration_secs": duration,
+                "stdout_total_bytes": 0, "stderr_total_bytes": 0
+            })
+        };
+        // First entry has a hostile duration, second reuses the id.
+        // Neither may panic startup or silently overwrite.
+        let entries = serde_json::json!([
+            entry("finished", serde_json::json!(-3.0)),
+            entry("cancelled", serde_json::json!(2.0))
+        ]);
+        std::fs::write(dir.join("jobs.json"), entries.to_string()).unwrap();
+        let manager = JobManager::with_journal(&dir).unwrap();
+        let reason = manager.degraded_reason().expect("degraded must be visible");
+        assert!(reason.contains("duplicate id 5"), "{reason}");
+        assert!(reason.contains("invalid duration"), "{reason}");
+        assert_eq!(manager.list()["count"], 1);
+        let status = manager.status(5).unwrap();
+        assert_eq!(status["state"], "finished");
+        assert_eq!(manager.next_id_value(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -220,6 +220,10 @@ pub(crate) fn owner_pin_hash(salt: &str, pin: &str) -> String {
     }
     value
 }
+// The dashboard handler precomputes this check outside the
+// State lock (100k SHA-256 rounds); this stays as the plain
+// config-taking form for tests and future callers.
+#[allow(dead_code)]
 pub(crate) fn owner_pin_valid(config: &Config, pin: &str) -> bool {
     !config.owner_pin_hash.is_empty()
         && constant_time_eq(
@@ -236,18 +240,55 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, String> {
     #[cfg(windows)]
     win::random_bytes(&mut buf)?;
     #[cfg(not(windows))]
-    {
-        // Development stub only. The shipped binary is Windows-only and uses
-        // BCryptGenRandom above.
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((seed >> (i % 16 * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(31);
-        }
-    }
+    getrandom::fill(&mut buf).map_err(|e| format!("getrandom: {e}"))?;
     Ok(hex(&buf))
+}
+
+/// The only modes the agent will ever run in. Anything else in
+/// the config file (a typo, a hand edit, corruption that still
+/// parses) is not a mode and must never fall through the
+/// approval gate as if it were Auto or Turbo.
+pub(crate) const KNOWN_MODES: [&str; 4] = ["observe", "approve", "auto", "turbo"];
+
+pub(crate) fn is_known_mode(mode: &str) -> bool {
+    KNOWN_MODES.contains(&mode)
+}
+
+/// Fail-closed validation of a config that came from disk.
+/// Returns one message per repair so the caller can log loudly.
+/// An unknown mode becomes Observe (read only), never a mode
+/// that skips approval cards. A scoped client key whose id is
+/// "master" (it would shadow the master identity) or that
+/// duplicates an earlier id (ambiguous identity, session grants
+/// and revocation would hit the wrong key) is dropped; the
+/// master key and the remaining scoped keys keep working.
+pub(crate) fn validate_loaded_config(config: &mut Config) -> Vec<String> {
+    let mut repairs = Vec::new();
+    if !is_known_mode(&config.mode) {
+        repairs.push(format!(
+            "unknown mode {:?} in config, failing closed to observe",
+            config.mode
+        ));
+        config.mode = "observe".to_string();
+        config.turbo_until = None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    config.client_keys.retain(|key| {
+        if key.id == "master" {
+            repairs.push("dropped scoped client key with reserved id master".to_string());
+            return false;
+        }
+        if seen.contains(&key.id) {
+            repairs.push(format!(
+                "dropped scoped client key with duplicate id {:?}",
+                key.id
+            ));
+            return false;
+        }
+        seen.push(key.id.clone());
+        true
+    });
+    repairs
 }
 
 /// Atomic file replace: write a temp file in the same directory,
@@ -336,12 +377,20 @@ pub(crate) fn load_or_create_config(
                     .map(|config| (config, text))
             });
         match main_result {
-            Ok((config, _)) => return Ok((config, path, None)),
+            Ok((mut config, _)) => {
+                for repair in validate_loaded_config(&mut config) {
+                    report_config_degraded(dir, &repair);
+                }
+                return Ok((config, path, None));
+            }
             Err(main_err) => {
                 let bak_text = std::fs::read_to_string(&bak)
                     .map_err(|e| format!("{main_err}; read config backup: {e}"))?;
-                let config: Config = serde_json::from_str(&bak_text)
+                let mut config: Config = serde_json::from_str(&bak_text)
                     .map_err(|e| format!("{main_err}; parse config backup: {e}"))?;
+                for repair in validate_loaded_config(&mut config) {
+                    report_config_degraded(dir, &repair);
+                }
                 // Preserve the corrupt main for inspection, then
                 // restore main from the backup so the next save
                 // starts from a good file.
@@ -582,6 +631,42 @@ mod tests {
             "backup mirrors the config just saved over corrupt main"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_mode_and_bad_client_keys_fail_closed_at_load() {
+        let dir = temp_dir("validate");
+        let path = dir.join("config.json");
+        let mut config = sample_config(8765);
+        config.mode = "Approve".to_string();
+        config.turbo_until = Some(9_999_999_999);
+        let key = |id: &str| keys::ClientKey {
+            id: id.to_string(),
+            name: id.to_string(),
+            key_hash: sha256_hex(id),
+            scopes: Vec::new(),
+            created_unix: 0,
+        };
+        config.client_keys = vec![key("master"), key("phone"), key("phone"), key("laptop")];
+        save_config(&path, &config).unwrap();
+        let (loaded, _, _) = load_or_create_config(&dir).unwrap();
+        assert_eq!(loaded.mode, "observe", "unknown mode must not bypass cards");
+        assert_eq!(loaded.turbo_until, None);
+        let ids: Vec<&str> = loaded.client_keys.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(ids, ["phone", "laptop"], "master and duplicate ids dropped");
+        let log = std::fs::read_to_string(dir.join("actions.log")).unwrap();
+        assert!(log.contains("unknown mode"), "repair logged loudly: {log}");
+        assert!(log.contains("duplicate id"), "repair logged loudly: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn random_hex_is_full_length_and_varies() {
+        let a = random_hex(32).unwrap();
+        let b = random_hex(32).unwrap();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 
     #[test]

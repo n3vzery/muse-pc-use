@@ -1,6 +1,9 @@
-# Sandbox level 3: spike gate in v0.17
+# Sandbox level 3: fail-closed gate in v1.0.0
 
-Status: fail-closed gate, not provisioned, no account creation.
+Status: fail-closed gate, not isolation, not provisioned,
+no account creation. Level 2 is likewise not a boundary
+against a malicious shell command: it gates writes only,
+reads and network stay open.
 Selecting level3 in the dashboard names dedicated offline and
 online users and a network choice, but every agent shell tool call refuses (owner-configured
 hooks and the fixed process_list script are owner/fixed code,

@@ -12,6 +12,7 @@ $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 $TargetExe = Join-Path $InstallDir $ExeName
 
+$failed = $false
 Write-Host 'muse-pc-use uninstaller' -ForegroundColor Cyan
 Write-Host "This removes: agent and watchdog processes from $InstallDir,"
 Write-Host 'the HKCU Run autostart entry, the desktop shortcut, and the folder above.'
@@ -74,11 +75,12 @@ if (Test-Path $InstallDir) {
     $expected = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
     if ($resolved -ne $expected) {
         Write-Host "Refusing to delete unexpected path: $resolved" -ForegroundColor Red
-        return
+        exit 1
     }
-    Remove-Item $resolved -Recurse -Force
+    Remove-Item $resolved -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $resolved) {
-        Write-Host "Folder still present (file in use?): $resolved" -ForegroundColor Yellow
+        $failed = $true
+        Write-Host "Folder still present (file in use?): $resolved" -ForegroundColor Red
         Write-Host 'Close anything using it and run the uninstaller again.'
     } else {
         Write-Host "Removed folder $resolved"
@@ -87,5 +89,20 @@ if (Test-Path $InstallDir) {
     Write-Host 'Install folder already gone.'
 }
 
+# Also clear a StartupApproved entry for our autostart name.
+$approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+try {
+    if (Get-ItemProperty -Path $approvedKey -Name 'muse-pc-use' -ErrorAction Stop) {
+        Remove-ItemProperty -Path $approvedKey -Name 'muse-pc-use' -ErrorAction Stop
+        Write-Host 'Removed StartupApproved entry.'
+    }
+} catch {
+    # No entry, nothing to clear.
+}
+
+if ($failed) {
+    Write-Host 'muse-pc-use was NOT fully uninstalled.' -ForegroundColor Red
+    exit 1
+}
 Write-Host 'muse-pc-use uninstalled.' -ForegroundColor Green
 Write-Host 'Optional: remove the Tailscale Serve entry with: tailscale serve --https=443 off'

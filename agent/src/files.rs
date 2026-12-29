@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 pub const READ_CAP_BYTES: usize = 1024 * 1024;
 pub const WRITE_CAP_BYTES: usize = 8 * 1024 * 1024;
 pub const SEARCH_CAP: usize = 500;
+/// Traversal work cap for list_dir, search_files and grep_files:
+/// entries examined, not only results kept, so a filter that
+/// matches nothing cannot scan a huge tree without bound.
+pub const SCAN_ENTRY_CAP: usize = 20_000;
+/// Wall-clock bound for one traversal, checked as entries scan.
+pub const SCAN_DEADLINE_SECS: u64 = 10;
 pub const OUTPUT_CAP_BYTES: usize = 256 * 1024;
 /// run_command retains this much per stream so output_offset paging can
 /// reach past the first returned page. Totals are always reported.
@@ -23,16 +29,57 @@ pub const GREP_SCAN_FILE_CAP: usize = 20_000;
 pub const COMMAND_TIMEOUT_CAP_SECS: u64 = 600;
 
 /// Directory names denied anywhere, in every mode including Turbo.
-const DENY_DIRS: &[&str] = &[".ssh", ".gnupg", "appdata"];
-/// File names denied anywhere, browser and credential stores.
+const DENY_DIRS: &[&str] = &[".ssh", ".gnupg", "appdata", ".aws", ".kube", ".docker"];
+/// File names denied as any path component, browser and
+/// credential stores included. config.json is not here: only the
+/// agent one is denied, by the agent dir check.
 const DENY_FILES: &[&str] = &[
     "login data",
     "cookies",
     "key4.db",
     "logins.json",
     "web data",
-    "config.json", // only the agent one is special, handled by agent dir check
+    ".env",
+    ".npmrc",
+    "local state",
+    "cert9.db",
 ];
+/// Key and credential-container extensions denied as any component.
+const DENY_EXTENSIONS: &[&str] = &[".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk"];
+/// Private key file name prefixes denied as any component.
+const DENY_KEY_PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+
+/// Hard-deny verdict for one lowercased path component. Every
+/// component is checked, not only the last, so a directory named
+/// id_rsa or server.pem is denied exactly like the file.
+fn denied_component(name: &str) -> Option<String> {
+    if DENY_DIRS.contains(&name) {
+        return Some(format!("forbidden: denied directory in path: {name}"));
+    }
+    // .env variants hold secrets too; the shareable templates do not.
+    let env_variant = name.starts_with(".env.")
+        && !matches!(name, ".env.example" | ".env.sample" | ".env.template");
+    if DENY_FILES.contains(&name) || env_variant {
+        return Some(format!("forbidden: denied credential file: {name}"));
+    }
+    if DENY_KEY_PREFIXES.iter().any(|p| name.starts_with(p))
+        || DENY_EXTENSIONS.iter().any(|e| name.ends_with(e))
+    {
+        return Some(format!("forbidden: denied key file: {name}"));
+    }
+    None
+}
+
+fn denied_in_path(path: &Path) -> Option<String> {
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            if let Some(denied) = denied_component(&name.to_string_lossy().to_lowercase()) {
+                return Some(denied);
+            }
+        }
+    }
+    None
+}
 
 pub fn default_allowlist() -> Vec<String> {
     let home = std::env::var("USERPROFILE")
@@ -87,21 +134,90 @@ fn canonical_existing(path: &Path) -> Result<PathBuf, String> {
     Ok(normalize(&canon))
 }
 
-/// Canonicalize a path that may not exist yet, through its parent. The
-/// final component must be a plain file name.
+/// True when the path itself is a symlink or a Windows reparse
+/// point (junction, mount point) whose target can be read. A
+/// reparse point read_link cannot resolve (a cloud-file
+/// placeholder) is not a link for this purpose.
+fn link_target(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mut link_like = meta.file_type().is_symlink();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        link_like = link_like || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    if !link_like {
+        return None;
+    }
+    std::fs::read_link(path).ok()
+}
+
+/// Canonicalize a path that may not exist yet. Components are
+/// walked one by one and every symlink or junction is substituted
+/// with its target, including a dangling final link whose target
+/// does not exist: append, write and create_dir through such a
+/// link land on the target, so the target is what the deny and
+/// allowlist checks must judge. Existing components are
+/// canonicalized (8.3 names and case resolved); missing tail
+/// components are appended lexically, with `..` popping the
+/// resolved prefix, which is how the OS would resolve it.
 fn canonical_for_create(path: &Path) -> Result<PathBuf, String> {
     reject_tricky_components(path)?;
-    if path.exists() {
-        return canonical_existing(path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("bad_request: cannot resolve relative path: {e}"))?
+            .join(path)
+    };
+    resolve_components(&absolute, 0)
+}
+
+fn resolve_components(path: &Path, depth: usize) -> Result<PathBuf, String> {
+    if depth > 40 {
+        return Err("forbidden: too many symlink levels in path".to_string());
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "path has no parent".to_string())?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| "path has no file name".to_string())?;
-    let parent = canonical_existing(parent)?;
-    Ok(parent.join(name))
+    let mut resolved = PathBuf::new();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                let candidate = resolved.join(name);
+                if let Some(target) = link_target(&candidate) {
+                    reject_tricky_components(&target)?;
+                    let mut substituted = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved.join(target)
+                    };
+                    for rest in components.by_ref() {
+                        substituted.push(rest.as_os_str());
+                    }
+                    return resolve_components(&substituted, depth + 1);
+                }
+                if candidate.exists() {
+                    // Resolve 8.3 aliases and case for the part
+                    // that exists, so a denied name cannot hide
+                    // behind a short name in the missing tail.
+                    resolved = canonical_existing(&candidate)?;
+                } else {
+                    resolved = candidate;
+                }
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        return Err("bad_request: path has no file name".to_string());
+    }
+    Ok(normalize(&resolved))
 }
 
 fn is_under(path: &Path, root: &Path) -> bool {
@@ -126,24 +242,32 @@ fn lexical_deny(path: &Path, agent_dir: &Path) -> Option<String> {
     if is_under(path, agent_dir) {
         return Some("forbidden: the agent config directory is denied".to_string());
     }
-    for component in path.components() {
-        if let Component::Normal(name) = component {
-            let name = name.to_string_lossy().to_lowercase();
-            if DENY_DIRS.contains(&name.as_str()) {
-                return Some(format!("forbidden: denied directory in path: {name}"));
+    denied_in_path(path)
+}
+
+/// Make a caller path absolute. Relative paths resolve from the
+/// home directory, never from the agent process working
+/// directory, and a leading `~` means home too.
+fn absolutize_raw(raw: &str, home: Option<&str>) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        return path;
+    }
+    let Some(home) = home.filter(|h| !h.trim().is_empty()) else {
+        return path;
+    };
+    let home = PathBuf::from(home);
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Normal(name)) if name.to_string_lossy() == "~" => {
+            let mut joined = home;
+            for rest in components {
+                joined.push(rest.as_os_str());
             }
+            joined
         }
+        _ => home.join(path),
     }
-    if let Some(name) = path.file_name() {
-        let name = name.to_string_lossy().to_lowercase();
-        if name != "config.json" && DENY_FILES.contains(&name.as_str()) {
-            return Some(format!("forbidden: denied credential file: {name}"));
-        }
-        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".pem") {
-            return Some(format!("forbidden: denied key file: {name}"));
-        }
-    }
-    None
 }
 
 /// The one gate every file and shell operation passes through.
@@ -161,7 +285,8 @@ pub fn check_path(
     if raw.trim().is_empty() {
         return Err("bad_request: empty path".to_string());
     }
-    let path = PathBuf::from(raw);
+    let home = default_allowlist().into_iter().next();
+    let path = absolutize_raw(raw, home.as_deref());
     if let Some(denied) = lexical_deny(&path, agent_dir) {
         return Err(denied);
     }
@@ -185,27 +310,15 @@ pub fn check_path(
     }
 
     // Hard deny list, applies in every mode, Turbo included.
+    // Every component is judged, so a denied name in the middle
+    // of the resolved path refuses the whole path. config.json
+    // is denied only in the agent dir, checked here, so project
+    // config files stay readable.
     if is_under(&canon, agent_dir) {
         return Err("forbidden: the agent config directory is denied".to_string());
     }
-    for component in canon.components() {
-        if let Component::Normal(name) = component {
-            let name = name.to_string_lossy().to_lowercase();
-            if DENY_DIRS.contains(&name.as_str()) {
-                return Err(format!("forbidden: denied directory in path: {name}"));
-            }
-        }
-    }
-    if let Some(name) = canon.file_name() {
-        let name = name.to_string_lossy().to_lowercase();
-        // config.json is denied only in the agent dir, checked above, so
-        // project config files stay readable.
-        if name != "config.json" && DENY_FILES.contains(&name.as_str()) {
-            return Err(format!("forbidden: denied credential file: {name}"));
-        }
-        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.ends_with(".pem") {
-            return Err(format!("forbidden: denied key file: {name}"));
-        }
+    if let Some(denied) = denied_in_path(&canon) {
+        return Err(denied);
     }
     Ok(canon)
 }
@@ -266,17 +379,66 @@ pub fn list_dir_opts(
     depth: usize,
     filter: Option<&str>,
 ) -> Result<Vec<DirEntry>, String> {
+    Ok(list_dir_opts_report(path, depth, filter)?.0)
+}
+
+/// list_dir with the truncation facts: (entries, truncated,
+/// scanned). Scanned counts every entry examined, so the scan
+/// cap and deadline bound the work even when the filter matches
+/// nothing. Denied names are omitted and never descended into.
+pub fn list_dir_opts_report(
+    path: &Path,
+    depth: usize,
+    filter: Option<&str>,
+) -> Result<(Vec<DirEntry>, bool, usize), String> {
+    list_dir_capped(path, depth, filter, SCAN_ENTRY_CAP, SEARCH_CAP)
+}
+
+fn list_dir_capped(
+    path: &Path,
+    depth: usize,
+    filter: Option<&str>,
+    scan_cap: usize,
+    result_cap: usize,
+) -> Result<(Vec<DirEntry>, bool, usize), String> {
     let depth = depth.clamp(1, 5);
     let needle = filter.map(|f| f.to_lowercase());
+    let deadline = Instant::now() + Duration::from_secs(SCAN_DEADLINE_SECS);
     let mut entries = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 1)];
-    while let Some((dir, level)) = stack.pop() {
-        let read = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
-        for entry in read.flatten() {
-            if entries.len() >= SEARCH_CAP {
-                break;
+    'walk: while let Some((dir, level)) = stack.pop() {
+        let remaining = scan_cap.saturating_sub(scanned);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let Some((children, overflow)) = bounded_children(&dir, remaining) else {
+            if stack.is_empty() && scanned == 0 {
+                // The root itself is unreadable: a real error,
+                // not an empty listing.
+                let read = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+                drop(read);
             }
+            continue;
+        };
+        if overflow {
+            truncated = true;
+        }
+        let total = children.len();
+        for (index, entry) in children.into_iter().enumerate() {
+            if scanned >= scan_cap
+                || (scanned % 1024 == 0 && scanned > 0 && Instant::now() > deadline)
+            {
+                truncated = true;
+                break 'walk;
+            }
+            scanned += 1;
             let name = entry.file_name().to_string_lossy().to_string();
+            if denied_component(&name.to_lowercase()).is_some() {
+                continue;
+            }
             let meta = entry.metadata().ok();
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
             if needle
@@ -291,12 +453,15 @@ pub fn list_dir_opts(
                     size: meta.map(|m| m.len()).unwrap_or(0),
                     depth: level,
                 });
+                if entries.len() >= result_cap {
+                    // Honest truncation: more children here, more
+                    // directories queued, or a bounded read that
+                    // already overflowed all mean entries remain.
+                    truncated = truncated || index + 1 < total || !stack.is_empty();
+                    break 'walk;
+                }
             }
-            if is_dir
-                && level < depth
-                && !DENY_DIRS.contains(&name.to_lowercase().as_str())
-                && !is_link_like(&entry)
-            {
+            if is_dir && level < depth && !is_link_like(&entry) {
                 stack.push((entry.path(), level + 1));
             }
         }
@@ -307,7 +472,7 @@ pub fn list_dir_opts(
             .then(b.is_dir.cmp(&a.is_dir))
             .then(a.path.cmp(&b.path))
     });
-    Ok(entries)
+    Ok((entries, truncated, scanned))
 }
 
 pub fn stat(path: &Path) -> Result<serde_json::Value, String> {
@@ -476,13 +641,46 @@ pub fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > WRITE_CAP_BYTES {
         return Err(format!("content over {WRITE_CAP_BYTES} byte cap"));
     }
+    atomic_write_bytes(path, bytes)
+}
+
+/// Create a fresh temp file next to the target: random suffix,
+/// create_new, so a pre-planted symlink at a guessed name is
+/// never followed and two writers never share one temp file.
+fn create_unique_temp(parent: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    for _ in 0..32 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| format!("random temp name failed: {e}"))?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let temp = parent.join(format!(".muse-pc-use-tmp-{}-{suffix}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create a unique temp file".to_string())
+}
+
+/// Atomic write without the write cap, for checkpoint restore:
+/// unique temp in the same directory, fsync, rename over the
+/// target, temp removed on every failure path.
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     let parent = path.parent().ok_or("path has no parent")?;
-    let temp = parent.join(format!(".muse-pc-use-tmp-{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+    let (temp, mut file) = create_unique_temp(parent)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| e.to_string());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
     }
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
@@ -527,6 +725,37 @@ fn read_for_edit(path: &Path) -> Result<String, String> {
         .map_err(|_| "bad_request: edit_file needs a UTF-8 text file".to_string())
 }
 
+/// Result size of replacing `count` occurrences, computed
+/// before the result string is allocated. A replace_all that
+/// would grow the file over the write cap is refused here, so
+/// the oversized allocation never happens. Checked arithmetic:
+/// count times new length can overflow on hostile inputs.
+fn checked_edit_result_len(
+    content_len: usize,
+    count: usize,
+    old_len: usize,
+    new_len: usize,
+) -> Result<usize, String> {
+    let removed = count.checked_mul(old_len).ok_or_else(|| {
+        format!("bad_request: edit result is over the {WRITE_CAP_BYTES} byte cap")
+    })?;
+    let added = count.checked_mul(new_len).ok_or_else(|| {
+        format!("bad_request: edit result is over the {WRITE_CAP_BYTES} byte cap")
+    })?;
+    let result = content_len
+        .checked_sub(removed)
+        .and_then(|base| base.checked_add(added))
+        .ok_or_else(|| {
+            format!("bad_request: edit result is over the {WRITE_CAP_BYTES} byte cap")
+        })?;
+    if result > WRITE_CAP_BYTES {
+        return Err(format!(
+            "bad_request: edit result of {result} bytes is over the {WRITE_CAP_BYTES} byte cap"
+        ));
+    }
+    Ok(result)
+}
+
 /// Validate an exact-string edit and render a small diff preview for
 /// the Approve card. The preview is dashboard-only; it must never be
 /// written to the persisted log (file contents stay out of the log).
@@ -558,6 +787,10 @@ pub fn edit_preview_opts(
             "bad_request: old string occurs {count} times, edit_file needs exactly 1 (or replace_all=true)"
         ));
     }
+    // Cap validation belongs to the preview, so the Approve card
+    // and the checkpoint order in the caller see the refusal
+    // before anything is snapshot or written.
+    checked_edit_result_len(content.len(), count, old.len(), new.len())?;
     Ok(edit_diff_preview(&content, old, new, count))
 }
 
@@ -594,6 +827,7 @@ pub fn edit_file_opts(
     edit_preview_opts(path, old, new, replace_all)?;
     let content = read_for_edit(path)?;
     let count = content.matches(old).count();
+    checked_edit_result_len(content.len(), count, old.len(), new.len())?;
     let updated = if replace_all {
         content.replace(old, new)
     } else {
@@ -662,6 +896,17 @@ fn plan_batch_edit(edits: &[BatchEdit]) -> Result<Vec<PlannedFile>, String> {
         };
         let file = &mut planned[slot];
         let count = file.updated.matches(&edit.old).count();
+        // Size first: a batch edit that grows the simulated file
+        // over the cap is refused before the replace allocates.
+        if count > 0 {
+            checked_edit_result_len(
+                file.updated.len(),
+                if edit.replace_all { count } else { 1 },
+                edit.old.len(),
+                edit.new.len(),
+            )
+            .map_err(|e| format!("batch_edit edit {i}: {e}"))?;
+        }
         if edit.replace_all {
             if count == 0 {
                 return Err(format!(
@@ -782,28 +1027,31 @@ pub fn batch_edit(edits: &[BatchEdit]) -> Result<serde_json::Value, String> {
 
 /// batch_edit plus one checkpoint per touched file, taken after
 /// validation and before the first write, so undo can walk the
-/// batch back. Checkpointing is best effort like write_file; the
-/// result says how many of the files were checkpointed.
+/// batch back. A checkpoint failure refuses the whole batch
+/// before any file changes, the same policy as apply_patch.
 pub fn batch_edit_checkpointed(
     agent_dir: &Path,
     edits: &[BatchEdit],
 ) -> Result<serde_json::Value, String> {
     plan_batch_edit(edits)?;
     let paths = batch_edit_paths(edits);
-    let checkpointed = paths
-        .iter()
-        .filter(|path| checkpoint_before(agent_dir, path, "batch_edit"))
-        .count();
+    let mut checkpointed = 0usize;
+    for path in &paths {
+        if !checkpoint_before(agent_dir, path, "batch_edit") {
+            return Err(format!(
+                "batch_edit refused: checkpoint failed for {}, nothing was changed",
+                path.display()
+            ));
+        }
+        checkpointed += 1;
+    }
     let mut result = batch_edit(edits)?;
     if let Some(obj) = result.as_object_mut() {
         obj.insert(
             "checkpointed_files".to_string(),
             serde_json::json!(checkpointed),
         );
-        obj.insert(
-            "checkpointed".to_string(),
-            serde_json::json!(checkpointed == paths.len()),
-        );
+        obj.insert("checkpointed".to_string(), serde_json::json!(true));
     }
     Ok(result)
 }
@@ -832,25 +1080,54 @@ pub fn delete_file(path: &Path) -> Result<(), String> {
 
 /// Name search under a checked root, capped, deny dirs skipped.
 pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
+    search_files_report(root, query).0
+}
+
+/// search_files with the truncation facts: (entries, truncated,
+/// scanned). The scan cap and deadline count entries examined,
+/// so a query matching nothing in a huge tree still stops.
+pub fn search_files_report(root: &Path, query: &str) -> (Vec<DirEntry>, bool, usize) {
+    search_files_capped(root, query, SCAN_ENTRY_CAP, SEARCH_CAP)
+}
+
+fn search_files_capped(
+    root: &Path,
+    query: &str,
+    scan_cap: usize,
+    result_cap: usize,
+) -> (Vec<DirEntry>, bool, usize) {
     let query = query.to_lowercase();
+    let deadline = Instant::now() + Duration::from_secs(SCAN_DEADLINE_SECS);
     let mut found = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
     let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if found.len() >= SEARCH_CAP {
+    'walk: while let Some(dir) = stack.pop() {
+        let remaining = scan_cap.saturating_sub(scanned);
+        if remaining == 0 {
+            truncated = true;
             break;
         }
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let Some((children, overflow)) = bounded_children(&dir, remaining) else {
             continue;
         };
-        for entry in read.flatten() {
-            if found.len() >= SEARCH_CAP {
-                break;
+        if overflow {
+            truncated = true;
+        }
+        let total = children.len();
+        for (index, entry) in children.into_iter().enumerate() {
+            if scanned >= scan_cap
+                || (scanned % 1024 == 0 && scanned > 0 && Instant::now() > deadline)
+            {
+                truncated = true;
+                break 'walk;
             }
+            scanned += 1;
             let name = entry.file_name().to_string_lossy().to_string();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if is_dir && DENY_DIRS.contains(&name.to_lowercase().as_str()) {
+            if denied_component(&name.to_lowercase()).is_some() {
                 continue;
             }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if name.to_lowercase().contains(&query) {
                 found.push(DirEntry {
                     path: entry.path().to_string_lossy().to_string(),
@@ -859,13 +1136,17 @@ pub fn search_files(root: &Path, query: &str) -> Vec<DirEntry> {
                     size: entry.metadata().map(|m| m.len()).unwrap_or(0),
                     depth: 1,
                 });
+                if found.len() >= result_cap {
+                    truncated = truncated || index + 1 < total || !stack.is_empty();
+                    break 'walk;
+                }
             }
             if is_dir && !is_link_like(&entry) {
                 stack.push(entry.path());
             }
         }
     }
-    found
+    (found, truncated, scanned)
 }
 
 pub const GLOB_DEFAULT_RESULTS: usize = 200;
@@ -1038,18 +1319,40 @@ fn glob_path_match(pattern: &[String], path: &[String]) -> bool {
             .map(|name| glob_segment_match(&pattern[0], name))
             .unwrap_or(false);
     }
-    fn go(pattern: &[String], path: &[String]) -> bool {
-        if pattern.is_empty() {
-            return path.is_empty();
+    // Dynamic programming over (pattern index, path index):
+    // a run of ** segments against a deep path is polynomial,
+    // where the recursive form re-tried every split for every
+    // ** and blew up exponentially. Segment matches are
+    // precomputed once per cell.
+    let seg_match: Vec<Vec<bool>> = pattern
+        .iter()
+        .map(|seg| {
+            path.iter()
+                .map(|name| seg != "**" && glob_segment_match(seg, name))
+                .collect()
+        })
+        .collect();
+    // dp[j] for the pattern suffix starting at i: path[j..]
+    // matches pattern[i..]. Filled back to front.
+    let mut dp = vec![false; path.len() + 1];
+    dp[path.len()] = true;
+    for i in (0..pattern.len()).rev() {
+        let mut next = vec![false; path.len() + 1];
+        if pattern[i] == "**" {
+            // Skip zero or more path segments.
+            let mut seen = false;
+            for j in (0..=path.len()).rev() {
+                seen = seen || dp[j];
+                next[j] = seen;
+            }
+        } else {
+            for j in 0..path.len() {
+                next[j] = seg_match[i][j] && dp[j + 1];
+            }
         }
-        if pattern[0] == "**" {
-            return (0..=path.len()).any(|skip| go(&pattern[1..], &path[skip..]));
-        }
-        !path.is_empty()
-            && glob_segment_match(&pattern[0], &path[0])
-            && go(&pattern[1..], &path[1..])
+        dp = next;
     }
-    go(pattern, path)
+    dp[0]
 }
 
 /// Glob search under a checked root: `*`, `?`, `[...]` per segment
@@ -1295,13 +1598,32 @@ pub fn grep_files_opts(
     let mut matches = Vec::new();
     let mut files_scanned = 0usize;
     let mut files_skipped = 0usize;
+    // Entries examined, not only files scanned: a tree of
+    // directories and denied names must not walk without bound.
+    let mut entries_scanned = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(SCAN_DEADLINE_SECS);
     let mut truncated = false;
     let mut stack = vec![root.to_path_buf()];
     'walk: while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let remaining = SCAN_ENTRY_CAP.saturating_sub(entries_scanned);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let Some((children, overflow)) = bounded_children(&dir, remaining) else {
             continue;
         };
-        for entry in read.flatten() {
+        if overflow {
+            truncated = true;
+        }
+        for entry in children {
+            if entries_scanned >= SCAN_ENTRY_CAP
+                || (entries_scanned % 1024 == 0 && entries_scanned > 0 && Instant::now() > deadline)
+            {
+                truncated = true;
+                break 'walk;
+            }
+            entries_scanned += 1;
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -1310,7 +1632,7 @@ pub fn grep_files_opts(
             }
             let name = entry.file_name().to_string_lossy().to_string();
             if file_type.is_dir() {
-                if !DENY_DIRS.contains(&name.to_lowercase().as_str()) {
+                if denied_component(&name.to_lowercase()).is_none() {
                     stack.push(entry.path());
                 }
                 continue;
@@ -1403,6 +1725,7 @@ pub fn grep_files_opts(
         "truncated": truncated,
         "files_scanned": files_scanned,
         "files_skipped": files_skipped,
+        "entries_scanned": entries_scanned,
     }))
 }
 
@@ -1551,19 +1874,41 @@ pub fn command_output_page(
 /// Simple glob match: `*` matches any run, `?` one char.
 /// Case-insensitive, for approval rule patterns.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    fn go(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
+    // Collapse consecutive stars first, then two-row DP:
+    // polynomial in pattern times text, where the recursive
+    // form re-tried every split for every star.
+    let mut p: Vec<char> = Vec::new();
+    for c in pattern.to_lowercase().chars() {
+        if c == '*' && p.last() == Some(&'*') {
+            continue;
         }
-        match p[0] {
-            '*' => (0..=t.len()).any(|i| go(&p[1..], &t[i..])),
-            '?' => !t.is_empty() && go(&p[1..], &t[1..]),
-            c => !t.is_empty() && t[0] == c && go(&p[1..], &t[1..]),
-        }
+        p.push(c);
     }
-    go(&p, &t)
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for token in &p {
+        let mut next = vec![false; t.len() + 1];
+        match token {
+            '*' => {
+                let mut seen = false;
+                for (j, cell) in next.iter_mut().enumerate() {
+                    seen = seen || dp[j];
+                    *cell = seen;
+                }
+            }
+            '?' => {
+                next[1..].copy_from_slice(&dp[..t.len()]);
+            }
+            c => {
+                for j in 1..=t.len() {
+                    next[j] = dp[j - 1] && t[j - 1] == *c;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
 }
 
 pub const CHECKPOINT_MAX_COUNT: usize = 50;
@@ -1581,6 +1926,10 @@ struct CheckpointMeta {
     time_unix: u64,
     existed: bool,
     size: u64,
+    /// The target was a directory (delete_file of an empty dir):
+    /// restore recreates it, there is no .bin snapshot.
+    #[serde(default)]
+    is_dir: bool,
 }
 
 fn checkpoint_entries(agent_dir: &Path) -> Vec<(String, CheckpointMeta)> {
@@ -1608,17 +1957,31 @@ pub fn checkpoint_count(agent_dir: &Path) -> usize {
 
 /// Snapshot a file before a mutation so undo_last can restore it.
 /// Target must already have passed check_path (hard deny included),
-/// so secret paths are never copied here. Best effort: a failed
-/// checkpoint never blocks the mutation, it is reported in the
-/// return value. Rotation keeps the newest 50 and 64 MB total.
+/// so secret paths are never copied here. The return value is
+/// the verdict: callers refuse the mutation when it is false,
+/// so a mutation never runs without its undo snapshot.
+/// Rotation keeps the newest 50 and 64 MB total.
+/// Whether a checkpoint snapshot can be taken at all: a file
+/// over the checkpoint cap has no snapshot by design, which is
+/// not a checkpoint failure. Callers refuse the mutation on a
+/// failed checkpoint, but a large append or delete still runs
+/// and reports checkpointed=false honestly.
+pub fn checkpoint_possible(target: &Path) -> bool {
+    match std::fs::metadata(target) {
+        Ok(meta) => !meta.is_file() || meta.len() <= CHECKPOINT_FILE_CAP,
+        Err(_) => true,
+    }
+}
+
 pub fn checkpoint_before(agent_dir: &Path, target: &Path, tool: &str) -> bool {
     let dir = checkpoints_dir(agent_dir);
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
     let meta_fs = std::fs::metadata(target).ok();
-    let existed = meta_fs.as_ref().map(|m| m.is_file()).unwrap_or(false);
-    let size = if existed {
+    let is_dir = meta_fs.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let existed = meta_fs.is_some();
+    let size = if existed && !is_dir {
         meta_fs.map(|m| m.len()).unwrap_or(0)
     } else {
         0
@@ -1634,8 +1997,21 @@ pub fn checkpoint_before(agent_dir: &Path, target: &Path, tool: &str) -> bool {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let stem = format!("{now:020}-{}-{seq:06}", std::process::id());
-    if existed && std::fs::copy(target, dir.join(format!("{stem}.bin"))).is_err() {
-        return false;
+    // create_new for both snapshot files: a pre-planted symlink
+    // at the predicted stem is never written through.
+    if existed && !is_dir {
+        let snapshot = std::fs::File::open(target).and_then(|mut source| {
+            let mut dest = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(format!("{stem}.bin")))?;
+            std::io::copy(&mut source, &mut dest)?;
+            dest.sync_all()
+        });
+        if snapshot.is_err() {
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
+            return false;
+        }
     }
     let meta = CheckpointMeta {
         path: target.to_string_lossy().to_string(),
@@ -1643,11 +2019,21 @@ pub fn checkpoint_before(agent_dir: &Path, target: &Path, tool: &str) -> bool {
         time_unix: now / 1000,
         existed,
         size,
+        is_dir,
     };
     let Ok(text) = serde_json::to_string(&meta) else {
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
         return false;
     };
-    if std::fs::write(dir.join(format!("{stem}.json")), text).is_err() {
+    let meta_write = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(format!("{stem}.json")))
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(text.as_bytes())
+        });
+    if meta_write.is_err() {
         let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
         return false;
     }
@@ -1686,6 +2072,7 @@ pub fn checkpoint_list(agent_dir: &Path) -> serde_json::Value {
                 "tool": meta.tool,
                 "time_unix": meta.time_unix,
                 "existed_before": meta.existed,
+                "is_dir": meta.is_dir,
                 "size": meta.size,
             })
         })
@@ -1718,18 +2105,21 @@ pub fn checkpoint_peek_paths_to(agent_dir: &Path, id: &str) -> Result<Vec<String
 fn restore_checkpoint(agent_dir: &Path, stem: &str, meta: &CheckpointMeta) -> Result<(), String> {
     let dir = checkpoints_dir(agent_dir);
     let target = PathBuf::from(&meta.path);
-    if meta.existed {
+    if meta.is_dir {
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    } else if meta.existed {
         let bytes = std::fs::read(dir.join(format!("{stem}.bin")))
             .map_err(|e| format!("checkpoint data missing: {e}"))?;
         // Bypass the write cap: restoring a checkpoint is not a
         // fresh write, the cap already applied at snapshot time.
-        let parent = target.parent().ok_or("path has no parent")?;
-        let temp = parent.join(format!(".muse-pc-use-tmp-{}", std::process::id()));
-        std::fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&temp, &target).map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            e.to_string()
-        })?;
+        // Same unique create_new temp as write_file, so a planted
+        // symlink at a guessed temp name is never followed.
+        atomic_write_bytes(&target, &bytes)?;
+    } else if target.is_dir() {
+        // The checkpoint recorded a creation and a directory now
+        // sits there: only an empty one is removed, matching
+        // delete_file.
+        std::fs::remove_dir(&target).map_err(|e| e.to_string())?;
     } else if target.exists() {
         std::fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
@@ -1772,7 +2162,7 @@ pub fn undo_to(agent_dir: &Path, id: &str) -> Result<serde_json::Value, String> 
     };
     let dir = checkpoints_dir(agent_dir);
     for (stem, meta) in &entries[pos..] {
-        if meta.existed && !dir.join(format!("{stem}.bin")).is_file() {
+        if meta.existed && !meta.is_dir && !dir.join(format!("{stem}.bin")).is_file() {
             return Err(format!(
                 "checkpoint data missing for {stem}, nothing restored"
             ));
@@ -2662,6 +3052,286 @@ mod tests {
         assert_eq!(one["count"], 1);
         assert_eq!(one["entries"][0]["time_unix"], 103);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hard_deny_expansion_every_component() {
+        let root = temp_root("deny-expand");
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        for rel in [
+            ".env",
+            ".env.local",
+            "sub/.npmrc",
+            ".aws/credentials",
+            ".kube/config",
+            ".docker/config.json",
+            "certs/server.key",
+            "certs/client.pfx",
+            "certs/client.p12",
+            "vault.kdbx",
+            "putty.ppk",
+            "id_ecdsa",
+            "id_ecdsa.pub",
+            "Chrome/Local State",
+            "profile/cert9.db",
+            // A denied name as a middle component denies the path,
+            // even when the final name is innocent.
+            "id_rsa/notes.txt",
+            "server.pem/notes.txt",
+            ".env/notes.txt",
+            "cookies/notes.txt",
+        ] {
+            let raw = root.join(rel).to_string_lossy().to_string();
+            for bypass in [false, true] {
+                let err = check_path(&allowlist, &agent_dir, &raw, true, bypass).unwrap_err();
+                assert!(
+                    err.starts_with("forbidden: "),
+                    "{rel} bypass={bypass} got: {err}"
+                );
+            }
+        }
+        // Shareable templates and ordinary names stay allowed.
+        for rel in [".env.example", "notes.txt", "monkey.txt", "keyboard.txt"] {
+            let raw = root.join(rel).to_string_lossy().to_string();
+            assert!(
+                check_path(&allowlist, &agent_dir, &raw, true, false).is_ok(),
+                "{rel}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_into_denied_area_is_refused() {
+        let root = temp_root("dangling-deny");
+        let allowlist = vec![root.to_string_lossy().to_string()];
+        let agent_dir = root.join("agent-config");
+        // Dangling final link: the target does not exist yet, so
+        // canonicalize alone would never see the denied name.
+        let link = root.join("innocent.txt");
+        std::os::unix::fs::symlink(root.join(".ssh").join("planted"), &link).unwrap();
+        assert!(!link.exists());
+        for bypass in [false, true] {
+            let err = check_path(
+                &allowlist,
+                &agent_dir,
+                &link.to_string_lossy(),
+                true,
+                bypass,
+            )
+            .unwrap_err();
+            assert!(err.starts_with("forbidden: "), "bypass={bypass} got: {err}");
+        }
+        // Dangling link as an intermediate component, and a chain.
+        let dir_link = root.join("innocent-dir");
+        std::os::unix::fs::symlink(root.join(".aws").join("missing"), &dir_link).unwrap();
+        let through = dir_link.join("credentials");
+        let err = check_path(
+            &allowlist,
+            &agent_dir,
+            &through.to_string_lossy(),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        let chain = root.join("chain.txt");
+        std::os::unix::fs::symlink(&link, &chain).unwrap();
+        let err =
+            check_path(&allowlist, &agent_dir, &chain.to_string_lossy(), true, true).unwrap_err();
+        assert!(err.starts_with("forbidden: "), "got: {err}");
+        // A dangling link to an allowed missing file resolves to
+        // its target, so append and write create the target.
+        let ok_link = root.join("ok-link.txt");
+        let ok_target = root.join("sub").join("made.txt");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&ok_target, &ok_link).unwrap();
+        let resolved = check_path(
+            &allowlist,
+            &agent_dir,
+            &ok_link.to_string_lossy(),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "made.txt");
+        append_file(&resolved, "hi").unwrap();
+        assert_eq!(std::fs::read_to_string(&ok_target).unwrap(), "hi");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_uses_unique_temp_and_cleans_up() {
+        let root = temp_root("unique-temp");
+        let file = root.join("doc.txt");
+        // A planted file at the old predictable temp name is
+        // never touched, and no temp remains after the write.
+        let planted = root.join(format!(".muse-pc-use-tmp-{}", std::process::id()));
+        std::fs::write(&planted, "planted").unwrap();
+        write_file(&file, "real").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "real");
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| {
+                n.starts_with(".muse-pc-use-tmp-") && !n.ends_with(&std::process::id().to_string())
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // Checkpoint restore goes through the same temp path.
+        let agent_dir = root.join("agent-config");
+        assert!(checkpoint_before(&agent_dir, &file, "write_file"));
+        std::fs::write(&file, "broken").unwrap();
+        undo_last(&agent_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "real");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_result_over_cap_refused_before_allocation() {
+        let root = temp_root("edit-cap");
+        let file = root.join("code.txt");
+        std::fs::write(&file, "a".repeat(100_000)).unwrap();
+        let big_new = "b".repeat(1_000);
+        // 100_000 occurrences times 1_000 bytes is far over the
+        // cap; preview and edit both refuse, file untouched.
+        let err = edit_preview_opts(&file, "a", &big_new, true).unwrap_err();
+        assert!(err.contains("byte cap"), "got: {err}");
+        let err = edit_file_opts(&file, "a", &big_new, true).unwrap_err();
+        assert!(err.contains("byte cap"), "got: {err}");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 100_000);
+        // Checked arithmetic: the product itself would overflow.
+        assert!(checked_edit_result_len(10, usize::MAX / 2, 1, 4).is_err());
+        assert_eq!(checked_edit_result_len(10, 2, 1, 3).unwrap(), 14);
+        // Batch planning refuses the same growth.
+        let edits = vec![BatchEdit {
+            path: file.clone(),
+            old: "a".into(),
+            new: big_new,
+            replace_all: true,
+        }];
+        assert!(batch_edit(&edits).is_err());
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 100_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn glob_matchers_many_stars_stay_polynomial() {
+        // Regression: recursive matching re-tried every split
+        // for every star and hung on patterns like these.
+        let pattern = "*a".repeat(60) + "*b";
+        assert!(!glob_match(&pattern, &"a".repeat(300)));
+        assert!(glob_match(&pattern, &("a".repeat(300) + "b")));
+        assert!(glob_match(&"*".repeat(200), "anything"));
+        assert!(!glob_match(&("*?".repeat(60) + "z"), &"a".repeat(300)));
+        let mut segments: Vec<String> = vec!["**".to_string(); 60];
+        segments.push("*.rs".to_string());
+        let deep: Vec<String> = (0..80).map(|i| format!("dir{i}")).collect();
+        let mut hit = deep.clone();
+        hit.push("main.rs".to_string());
+        assert!(glob_path_match(&segments, &hit));
+        let mut miss = deep;
+        miss.push("main.txt".to_string());
+        assert!(!glob_path_match(&segments, &miss));
+        // Semantics kept: ** spans zero segments, anchored
+        // patterns do not float to the file name.
+        let anchored: Vec<String> = vec!["src".into(), "**".into(), "*.rs".into()];
+        assert!(glob_path_match(
+            &anchored,
+            &["src".into(), "main.rs".into()]
+        ));
+        assert!(!glob_path_match(
+            &anchored,
+            &["other".into(), "src".into(), "main.rs".into()]
+        ));
+    }
+
+    #[test]
+    fn scan_caps_bound_work_and_report_truncation() {
+        let root = temp_root("scan-caps");
+        for i in 0..30 {
+            std::fs::write(root.join(format!("file{i:02}.txt")), "x").unwrap();
+        }
+        std::fs::write(root.join(".env"), "secret").unwrap();
+        // Filter matches nothing: the scan cap still stops the
+        // walk and truncation is reported, not silent.
+        let (entries, truncated, scanned) =
+            list_dir_capped(&root, 1, Some("no-such-name"), 10, 500).unwrap();
+        assert!(entries.is_empty());
+        assert!(truncated);
+        assert_eq!(scanned, 10);
+        // Result cap with entries remaining is truncated too.
+        let (entries, truncated, _) = list_dir_capped(&root, 1, None, 20_000, 5).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(truncated);
+        // Denied names are omitted from a full listing.
+        let (entries, truncated, _) = list_dir_capped(&root, 1, None, 20_000, 500).unwrap();
+        assert!(!truncated);
+        assert!(entries.iter().all(|e| e.name != ".env" && e.name != ".ssh"));
+        // search_files: same caps, denied names never returned.
+        let (found, truncated, scanned) = search_files_capped(&root, "file", 10, 500);
+        assert!(truncated);
+        assert_eq!(scanned, 10);
+        assert!(found.len() <= 10);
+        let (found, truncated, _) = search_files_capped(&root, "env", 20_000, 500);
+        assert!(!truncated);
+        assert!(found.iter().all(|e| e.name != ".env"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_checkpoint_failure_refuses_mutation() {
+        let root = temp_root("batch-ckpt-fail");
+        // agent_dir is a file, so the checkpoints directory
+        // cannot be created and every checkpoint fails.
+        let agent_dir = root.join("agent-config-file");
+        std::fs::write(&agent_dir, "not a dir").unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(
+            &file, "before
+",
+        )
+        .unwrap();
+        let edits = vec![BatchEdit {
+            path: file.clone(),
+            old: "before".into(),
+            new: "after".into(),
+            replace_all: false,
+        }];
+        let err = batch_edit_checkpointed(&agent_dir, &edits).unwrap_err();
+        assert!(err.contains("checkpoint failed"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "before
+"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_resolve_from_home() {
+        let home = Some("/home/example");
+        assert_eq!(
+            absolutize_raw("proj/a.txt", home),
+            PathBuf::from("/home/example/proj/a.txt")
+        );
+        assert_eq!(
+            absolutize_raw("~/proj/a.txt", home),
+            PathBuf::from("/home/example/proj/a.txt")
+        );
+        assert_eq!(
+            absolutize_raw("/etc/hosts", home),
+            PathBuf::from("/etc/hosts")
+        );
+        assert_eq!(
+            absolutize_raw("proj/a.txt", None),
+            PathBuf::from("proj/a.txt")
+        );
     }
 }
 

@@ -1,10 +1,11 @@
 # Clients: Muse, Claude Code, Cursor and anything MCP
 
-One agent, three ways in. Every client gets the same tools, the
+One agent, three ways in. Every client gets the same 57 tools, the
 same key check, the same modes and the same hard deny. Prefer a
 scoped client key per client (dashboard Keys panel: read, gui,
 files, shell, admin, full); the master pairing key is full
-access. Revoking one client never touches the others.
+access. Keys have no expiry; revoking one client never
+touches the others, and gone clients should be revoked.
 No client can raise the mode: Observe, Approve, Auto and Turbo
 change only in the local dashboard or config.json.
 

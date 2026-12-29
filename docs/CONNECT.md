@@ -27,11 +27,18 @@ live statuses and a Copy hostname button.
    ```
 
    Click through SmartScreen if it appears, the binary is not signed
-   yet: More info, Run anyway. Expect this on fresh installs until
-   SignPath signing lands, it is the owner's application step, see
-   signing.md. The installer starts the agent detached, verifies
-   the dashboard at http://127.0.0.1:8765/ and opens it. Copy the
-   pairing key from the dashboard. It is shown once and only its
+   yet: More info, Run anyway. Expect this on fresh installs: the
+   SignPath application has not been submitted and submitting it
+   is the owner's step only, see signing.md. The installer
+   installs to `%LOCALAPPDATA%\muse-pc-use`, creates a desktop
+   shortcut, enables HKCU Run autostart, starts the agent hidden
+   and detached, verifies the dashboard answering at
+   http://127.0.0.1:8765/ is this agent at the pinned version,
+   and opens it. Prefer a scoped client key from the dashboard
+   Keys panel for this client; the master pairing key is full
+   access and keys have no expiry, so revoke or rotate them
+   when they are no longer needed. Copy the key from the
+   dashboard. It is shown once and only its
    hash is stored, so an existing key cannot be shown again; if you
    lose it or it leaks, rotate it in the dashboard Pairing key
    section when ready to paste the new key into a fresh connector
@@ -103,9 +110,10 @@ file read and write, a PowerShell command and Turbo mode.
 ## Security notes
 
 - Serve exposes the agent only inside your tailnet, and only `/v1/*`
-  answers remotely: requests with a non-local Host get 404 outside
-  `/v1/`, so the dashboard, mode switch and approvals stay
-  localhost-only.
+  and `/mcp` answer remotely: requests with a non-local Host get
+  404 outside those paths, so the dashboard, mode switch and
+  approvals stay localhost-only. Phone approve is not
+  implemented; approvals happen on the PC itself.
 - The pairing key is the lock on top of the tailnet: 32 random bytes,
   only its SHA-256 hash on disk, lockout after 5 bad attempts, rotation
   in the dashboard.

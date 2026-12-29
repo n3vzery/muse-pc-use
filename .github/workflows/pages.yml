@@ -23,11 +23,23 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
         with:
           enablement: true
+      # Stage only what the page loads: the copy component
+      # source tree (React examples, previews) stays in the
+      # repo and out of the production bundle.
+      - name: Stage production site
+        run: |
+          mkdir -p _site/components/copy
+          cp site/index.html site/dashboard.png site/.nojekyll _site/
+          cp site/components/copy/buttons.css site/components/copy/buttons.js _site/components/copy/
+          cp site/components/copy/instrument-sans-variable.woff2 site/components/copy/OFL.txt _site/components/copy/
+          find _site -type f | sort
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: site
+          path: _site
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
