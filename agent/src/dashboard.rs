@@ -880,14 +880,16 @@ pub(crate) fn dashboard_html_notice(state: &mut State, notice: Option<&str>) -> 
          <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
          <label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{guide_checked} onchange=\"this.form.submit()\"><span>Guide mode: dry-run plans only, nothing executes</span></label></form></div>\
          <div class=\"row\"><span>Muse agent overlay: {overlay_state}</span>{control_buttons}\
-         <form method=\"post\" action=\"/dashboard/control\" class=\"persist-row\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"overlay\"><label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{overlay_checked} onchange=\"this.form.submit()\"><span>Show Muse agent cursor overlay</span></label></form></div>\
-         <p class=\"muted\">First GUI action asks Allow unless Turbo with the persistent checkbox is on, then Muse agent acts at once and shows the overlay. Take control back any time here, in the overlay pill, or with Ctrl+Alt+M; GUI input waits until Return control. Reads, files and shell keep running.</p>\
+         <form method=\"post\" action=\"/dashboard/control\" class=\"persist-row\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"overlay\"><label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{overlay_checked} onchange=\"this.form.submit()\"><span>Show Muse agent cursor overlay</span></label></form>\
+         <form method=\"post\" action=\"/dashboard/control\" class=\"persist-row\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"control_pill\"><label class=\"persist-label\"><input type=\"checkbox\" name=\"enabled\" value=\"1\"{pill_checked} onchange=\"this.form.submit()\"><span>Show control pill (You have control / Take control)</span></label></form></div>\
+         <p class=\"muted\">First GUI action asks Allow unless Turbo with the persistent checkbox is on, then Muse agent acts at once and shows the overlay. Take control back any time here, in the overlay pill, or with Ctrl+Alt+M; GUI input waits until Return control. The pill hides itself after 20 seconds, its X dismisses it, and Never show turns it off until re-enabled above. Reads, files and shell keep running.</p>\
          <p class=\"muted\">Pause refuses GUI input and batch while you use the PC yourself. Guide mode turns every mutating call into a dry-run plan. Both survive an agent restart; the kill switch clears Pause. Press Esc twice in this dashboard for the kill switch to Observe.</p>",
         pause_value = if state.paused { "0" } else { "1" },
         pause_icon = icon(if state.paused { "play" } else { "pause" }),
         pause_label = if state.paused { "Resume GUI" } else { "Pause GUI" },
         guide_checked = if state.guide_mode { " checked" } else { "" },
         overlay_checked = if state.config.overlay_enabled { " checked" } else { "" },
+        pill_checked = if state.config.control_pill_never_show { "" } else { " checked" },
     );
     let turbo_buttons = format!(
         "<form method=\"post\" action=\"/dashboard/mode\">\

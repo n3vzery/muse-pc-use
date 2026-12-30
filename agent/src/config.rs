@@ -2,7 +2,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Config {
@@ -38,6 +40,12 @@ pub(crate) struct Config {
     /// Agent cursor overlay (v1.1.0), default on for GUI actions.
     #[serde(default = "default_true")]
     pub(crate) overlay_enabled: bool,
+    /// Control pill "Never show" (v1.1.8): set from the pill
+    /// itself, cleared only in the dashboard. The cursor label
+    /// and the control session are unaffected; Allow/Return then
+    /// live in the dashboard and on Ctrl+Alt+M.
+    #[serde(default)]
+    pub(crate) control_pill_never_show: bool,
     /// Hex SHA-256 of the API key. The key itself is never stored.
     pub(crate) key_hash: String,
     /// Folders Muse may access. Hard deny rules apply inside them too.
@@ -425,6 +433,7 @@ pub(crate) fn load_or_create_config(
         paused: false,
         guide_mode: false,
         overlay_enabled: true,
+        control_pill_never_show: false,
         key_hash: sha256_hex(&key),
         allowlist: files::default_allowlist(),
         autostart_asked: false,
@@ -497,7 +506,8 @@ mod tests {
             elevated_opt_in: false,
             paused: false,
             guide_mode: false,
-        overlay_enabled: true,
+            overlay_enabled: true,
+            control_pill_never_show: false,
             key_hash: sha256_hex("test-key"),
             allowlist: Vec::new(),
             autostart_asked: false,

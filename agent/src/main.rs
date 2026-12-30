@@ -763,6 +763,7 @@ fn main() {
         }
     };
     crate::overlay::set_enabled(config.overlay_enabled);
+    crate::overlay::set_never_show(config.control_pill_never_show);
     let restored_paused = config.paused;
     let restored_guide_mode = config.guide_mode;
     if restored_paused || restored_guide_mode {
@@ -823,6 +824,26 @@ fn main() {
         readiness_cache: String::new(),
     }));
 
+    // Pill "Never show" persists through State, the config owner.
+    {
+        let state_for_pill = state.clone();
+        crate::overlay::set_persist_handler(std::sync::Arc::new(move |never_show: bool| {
+            let mut state = state_for_pill.lock().unwrap();
+            let mut config = state.config.clone();
+            config.control_pill_never_show = never_show;
+            match save_config(&state.config_path.clone(), &config) {
+                Ok(()) => {
+                    state.config = config;
+                    state.log("dashboard", "control pill never show", "ok");
+                }
+                Err(e) => state.log(
+                    "dashboard",
+                    &format!("control pill never show not saved: {e}"),
+                    "error",
+                ),
+            }
+        }));
+    }
     // Loopback only. Remote access arrives through the Cloudflare Quick
     // Tunnel, which proxies to this address from the same machine, and
     // the host guard keeps tunnel traffic on /v1/* only.
@@ -964,6 +985,7 @@ mod tests {
             paused: false,
             guide_mode: false,
             overlay_enabled: true,
+            control_pill_never_show: false,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("old-key"),

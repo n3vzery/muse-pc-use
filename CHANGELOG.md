@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.8
+
+### Fixed
+- The control pill no longer sticks on screen. Root cause:
+  it showed whenever the control session was not Idle, and
+  no transition ever returned Active or TakenOver to Idle,
+  so "You have control [Return control]" stayed forever.
+  Now the pill auto-hides 20 s after a takeover or after
+  the last GUI action, and an Active session with no GUI
+  action for 120 s expires back to Idle.
+- The pill has an [X] that dismisses it for the current
+  session state and a [Never show] that persists in config
+  (control_pill_never_show, also in health) until re-enabled
+  with the dashboard "Show control pill" checkbox. Allow and
+  Return stay available in the dashboard and on Ctrl+Alt+M
+  while the pill is hidden.
+
 ## v1.1.7
 
 ### Added

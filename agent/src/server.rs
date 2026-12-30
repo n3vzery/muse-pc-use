@@ -3101,6 +3101,12 @@ pub(crate) fn handle_with_origin(
                 ))
             || (path == "/dashboard/control"
                 && form_value(&body_text, "action").as_deref() == Some("overlay")
+                && form_value(&body_text, "enabled").as_deref() != Some("1"))
+            // Hiding the control pill removes a safety notice,
+            // same PIN treatment as disabling the overlay;
+            // showing it again is free.
+            || (path == "/dashboard/control"
+                && form_value(&body_text, "action").as_deref() == Some("control_pill")
                 && form_value(&body_text, "enabled").as_deref() != Some("1"));
         let pin_unlocked = state
             .owner_pin_unlocked_until
@@ -3248,6 +3254,15 @@ pub(crate) fn handle_with_origin(
                         if save_or_notice(&mut state, &config).is_ok() {
                             state.config = config;
                             crate::overlay::set_enabled(enabled);
+                        }
+                    }
+                    Some("control_pill") => {
+                        let show = form_value(&body_text, "enabled").as_deref() == Some("1");
+                        let mut config = state.config.clone();
+                        config.control_pill_never_show = !show;
+                        if save_or_notice(&mut state, &config).is_ok() {
+                            state.config = config;
+                            crate::overlay::set_never_show(!show);
                         }
                     }
                     _ => {}
@@ -4619,6 +4634,7 @@ mod tests {
             paused: false,
             guide_mode: false,
             overlay_enabled: true,
+            control_pill_never_show: false,
             turbo_until: None,
             turbo_persistent: false,
             key_hash: sha256_hex("test-key-0123456789abcdef0123456789"),
