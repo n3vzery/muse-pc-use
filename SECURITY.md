@@ -23,6 +23,17 @@ in the dashboard if it ever leaks; the old key dies at once.
   until revoked or rotated in the dashboard.
 - Cold reboot autostart recovery through the watchdog was
   proven on a real PC on 2026-12-30 with v1.1.6.
+- Revival layers in v1.1.7: watchdog, then the per-user rescue
+  scheduled task (logon plus every 5 minutes, tied to
+  autostart, deleted by autostart off and by the uninstaller),
+  then Tailscale Serve self-heal for a mapping once seen
+  working. Limits, plainly: the task runs as the logged-on
+  user (nothing revives before logon), it cannot start the
+  Tailscale service (admin), a 443 Serve conflict is reported
+  and never stolen, and a local process that can kill the
+  agent can kill the watchdog and delete the task. Crash
+  recovery, not tamper resistance. An intentional stop is
+  honored by every layer for that boot.
 
 ## What the modes actually guarantee
 

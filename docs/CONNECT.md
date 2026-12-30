@@ -31,7 +31,8 @@ live statuses and a Copy hostname button.
    SignPath application has not been submitted and submitting it
    is the owner's step only, see signing.md. The installer
    installs to `%LOCALAPPDATA%\muse-pc-use`, creates a desktop
-   shortcut, enables HKCU Run autostart, starts the agent hidden
+   shortcut, enables HKCU Run autostart plus the rescue scheduled
+   task (logon and every 5 minutes, per-user), starts the agent hidden
    and detached, verifies the dashboard answering at
    http://127.0.0.1:8765/ is this agent at the pinned version,
    and opens it. Prefer a scoped client key from the dashboard
@@ -66,7 +67,16 @@ live statuses and a Copy hostname button.
    The first run may ask you to enable Serve for your tailnet with a
    link; open it, enable, and rerun. Status shows an address like
    `https://your-pc.tail1234.ts.net`. The dashboard Connection section
-   also detects Tailscale and shows this address when it can.
+   also detects Tailscale and shows this address when it can. After
+   this one manual setup the agent latches that Serve published it:
+   if the mapping later vanishes while Tailscale is Running, the
+   agent re-runs the same fixed command by itself, at most once per
+   5 minutes. If port 443 belongs to another handler it does
+   nothing and reports a serve conflict in health, the dashboard
+   and `--doctor`. If tailscaled itself is stopped or logged out,
+   those three say so plainly; starting the Tailscale service
+   needs admin on the PC, the agent cannot do it, and no revival
+   layer works before the user logs on.
 
 5. Copy the exact hostname with the Copy hostname button in the
    dashboard Connection checklist (bare name.tailnet.ts.net, no

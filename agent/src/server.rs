@@ -1394,6 +1394,25 @@ pub(crate) fn health_value(state: &mut State, show_tunnel: bool) -> serde_json::
             "last_restart": watchdog_status.last_restart,
             "version": watchdog_status.version,
         },
+        "rescue_task": crate::rescue::status_cached().health_value(),
+        "tailscale": {
+            "state": state.tailscale_state,
+            "backend": state.tailscale_backend,
+            "dns": state.tailscale_dns,
+            "serve": state.tailscale_serve,
+            "serve_seen": state.tailscale_serve_seen,
+            "serve_conflict": state.tailscale_serve_conflict,
+            "heal_status": state.tailscale_heal_status,
+            "last_heal_unix": state.tailscale_last_heal_unix,
+        },
+        "relay": state.relay_status.health_value(
+            relay_client::relay_configured(
+                &state.config.relay_url,
+                !state.config.relay_token.is_empty(),
+                &state.config.relay_id,
+            ),
+            state.config.relay_sealed_only,
+        ),
         "tunnel_enabled": state.config.tunnel_enabled,
         "tunnel_url": if show_tunnel {
             serde_json::json!(state.tunnel_url)
@@ -3000,8 +3019,8 @@ pub(crate) fn handle_with_origin(
             // never runs on a rejection.
             let is_fetch = path == "/dashboard/timeline-undo"
                 || header_value(request, "sec-fetch-mode")
-                .map(|v| !v.trim().eq_ignore_ascii_case("navigate"))
-                .unwrap_or(false)
+                    .map(|v| !v.trim().eq_ignore_ascii_case("navigate"))
+                    .unwrap_or(false)
                 || header_value(request, "accept")
                     .map(|v| v.contains("application/json"))
                     .unwrap_or(false);
@@ -4654,6 +4673,12 @@ mod tests {
             tailscale_dns: None,
             tailscale_state: "not detected".to_string(),
             tailscale_serve: None,
+            tailscale_backend: "NotInstalled".to_string(),
+            tailscale_serve_seen: false,
+            tailscale_serve_conflict: None,
+            tailscale_heal_status: String::new(),
+            tailscale_last_heal_unix: None,
+            relay_status: relay_client::RelayStatus::default(),
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
             jobs: std::sync::Arc::new(jobs::JobManager::new()),
@@ -5877,7 +5902,10 @@ mod tests {
             TransportOrigin::LocalDashboard,
         );
         assert_eq!(denied.status, 303);
-        assert!(denied.headers.iter().any(|(k, v)| k == "Location" && v == "/?dashboard_write=forbidden"));
+        assert!(denied
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Location" && v == "/?dashboard_write=forbidden"));
         assert_eq!(
             post("/dashboard/pause", "csrf=test-csrf&enabled=1").status,
             303

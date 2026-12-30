@@ -199,6 +199,33 @@ pub(crate) fn setup_prompt(dns: Option<&str>, port: u16) -> String {
 /// step with its live status, so the longest stage (Tailscale) is
 /// never guesswork. The connector card needs the bare hostname,
 /// so it gets its own copy button next to the full URL.
+/// Relay link status line for the dashboard relay panel:
+/// configured, last ok, last error. Escaped by the caller
+/// through escape_html on the whole line is wrong (it carries
+/// no markup), so escape the error text here.
+pub(crate) fn relay_status_line(state: &State) -> String {
+    let configured = crate::relay_client::relay_configured(
+        &state.config.relay_url,
+        !state.config.relay_token.is_empty(),
+        &state.config.relay_id,
+    );
+    if !configured {
+        return " Relay not configured.".to_string();
+    }
+    let last_ok = state
+        .relay_status
+        .last_ok_unix
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "never".to_string());
+    match &state.relay_status.last_error {
+        Some(error) => format!(
+            " Relay configured. Last ok (unix): {last_ok}. Last error: {}",
+            escape_html(error)
+        ),
+        None => format!(" Relay configured. Last ok (unix): {last_ok}. No error recorded."),
+    }
+}
+
 pub(crate) fn connection_checklist_html(state: &State) -> String {
     let done = |label: &str| format!("<li>{} {label}</li>", icon("check"));
     let todo = |label: String| format!("<li>{} {label}</li>", icon("activity"));
@@ -217,11 +244,27 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
                 Some(true) => {
                     items.push_str(&done("Serve publishes this agent inside your tailnet"))
                 }
+                _ if state.tailscale_serve_conflict.is_some() => items.push_str(&todo(format!(
+                    "Serve conflict: {}. The agent will not steal port 443; \
+                         free it in Tailscale Serve or accept the other handler",
+                    escape_html(state.tailscale_serve_conflict.as_deref().unwrap_or(""))
+                ))),
+                _ if state.tailscale_serve_seen => items.push_str(&todo(
+                    "Serve mapping was publishing this agent and is gone: \
+                         the agent re-publishes it by itself within a minute"
+                        .to_string(),
+                )),
                 _ => items.push_str(&todo(format!(
                     "Publish the agent inside the tailnet, one command:<br>\
                      <code>tailscale serve --bg http://127.0.0.1:{}</code>",
                     state.port
                 ))),
+            }
+            if !state.tailscale_heal_status.is_empty() {
+                items.push_str(&todo(format!(
+                    "Serve self-heal: {}",
+                    escape_html(&state.tailscale_heal_status)
+                )));
             }
             items.push_str(&todo(format!(
                 "Connector card hostname, exact value for api_hosts:<br>\
@@ -236,8 +279,17 @@ pub(crate) fn connection_checklist_html(state: &State) -> String {
             )));
         }
         None => {
+            let lead = match state.tailscale_backend.as_str() {
+                "NeedsLogin" => "Tailscale is logged out on this PC",
+                "Down" | "Stopped" => {
+                    "tailscaled is not running on this PC (service down; \
+                     starting it needs admin, the agent cannot do it)"
+                }
+                "NotInstalled" => "Install Tailscale and log in on this PC",
+                _ => "Tailscale is not ready on this PC",
+            };
             items.push_str(&todo(format!(
-                "Install Tailscale and log in on this PC (status here: {}). \
+                "{lead} (status here: {}). \
                  This checklist re-checks every minute, no agent restart needed",
                 escape_html(&state.tailscale_state)
             )));
@@ -809,7 +861,14 @@ pub(crate) fn dashboard_html_notice(state: &mut State, notice: Option<&str>) -> 
         crate::overlay::Session::TakenOver => format!("<form method=\"post\" action=\"/dashboard/control\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><input type=\"hidden\" name=\"action\" value=\"return\"><button type=\"submit\">Return control</button></form>"),
         crate::overlay::Session::Idle => String::new(),
     };
-    let notice_html = notice.map(|n| format!("<p class=\"safety-banner\" role=\"alert\">{}</p>", escape_html(n))).unwrap_or_default();
+    let notice_html = notice
+        .map(|n| {
+            format!(
+                "<p class=\"safety-banner\" role=\"alert\">{}</p>",
+                escape_html(n)
+            )
+        })
+        .unwrap_or_default();
     let safety_html = format!(
         "{notice_html}{safety_banner}\
          <div class=\"row\">\
@@ -1007,13 +1066,20 @@ pub(crate) fn dashboard_html_notice(state: &mut State, notice: Option<&str>) -> 
             },
         );
         let enabled = state_label == "on";
+        let rescue = crate::rescue::status_cached();
         format!(
             "<p>Autostart is <strong>{state_label}</strong> (per-user Run key, no admin; \
              it launches the watchdog, which starts the agent).</p>\
              <p class=\"muted\">{detail}</p>\
+             <p>Rescue task is <strong>{}</strong> ({}). It starts the watchdog \
+             at logon and every 5 minutes, so agent and watchdog both dead \
+             still revives; it follows autostart on and off, and an \
+             intentional stop is honored.</p>\
              <div class=\"row\"><form method=\"post\" action=\"/dashboard/autostart\">\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
              <button type=\"submit\" name=\"enabled\" value=\"{}\">{fix_label}</button></form></div>",
+            escape_html(rescue.state),
+            escape_html(&rescue.detail),
             if enabled { "0" } else { "1" }
         )
     };
@@ -1158,7 +1224,7 @@ pub(crate) fn dashboard_html_notice(state: &mut State, notice: Option<&str>) -> 
          <div class=\"add-row\"><input name=\"relay_id\" placeholder=\"agent id, e.g. pc1\" value=\"{}\" aria-label=\"Relay agent id\"></div>\
          <div class=\"add-row\"><input type=\"password\" name=\"relay_token\" placeholder=\"{}\" aria-label=\"Relay token\" autocomplete=\"off\">\
          <button type=\"submit\">Save relay</button></div></form>{}</details>",
-        if state.config.relay_url.is_empty() { "" } else { " Relay configured." },
+        relay_status_line(state),
         escape_html(&state.config.relay_url),
         escape_html(&state.config.relay_id),
         if state.config.relay_token.is_empty() { "relay token" } else { "token saved, blank keeps it" },
@@ -2263,8 +2329,6 @@ pub(crate) fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-
-
 
 /// Blind relay sealed key panel. Only the public key and its
 /// fingerprint render; the private key never leaves config.

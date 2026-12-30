@@ -14,8 +14,8 @@ $TargetExe = Join-Path $InstallDir $ExeName
 
 $failed = $false
 Write-Host 'muse-pc-use uninstaller' -ForegroundColor Cyan
-Write-Host "This removes: agent and watchdog processes from $InstallDir,"
-Write-Host 'the HKCU Run autostart entry, the desktop shortcut, and the folder above.'
+Write-Host "This removes: the rescue scheduled task, agent and watchdog processes,"
+Write-Host "the HKCU Run autostart entry, the desktop shortcut, and $InstallDir."
 Write-Host 'Tailscale and its Serve config are not touched.'
 if (-not $Force) {
     $answer = Read-Host 'Continue? [y/N]'
@@ -23,6 +23,22 @@ if (-not $Force) {
         Write-Host 'Cancelled, nothing removed.'
         return
     }
+}
+
+# 0. Rescue task first: its 5-minute trigger would otherwise
+# revive the watchdog in the middle of the uninstall.
+$RescueTaskName = 'muse-pc-use rescue'
+& schtasks.exe /Query /TN $RescueTaskName 2>$null | Out-Null
+if ($LASTEXITCODE -eq 0) {
+    & schtasks.exe /Delete /TN $RescueTaskName /F | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host 'Removed rescue scheduled task.'
+    } else {
+        $failed = $true
+        Write-Host "Rescue task removal failed (schtasks exit $LASTEXITCODE); delete '$RescueTaskName' in Task Scheduler or it will keep reviving the agent." -ForegroundColor Red
+    }
+} else {
+    Write-Host 'No rescue scheduled task.'
 }
 
 # 1. Stop agent and watchdog: only processes whose exe is ours.

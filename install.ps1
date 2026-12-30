@@ -13,11 +13,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
-$PinnedVersion = 'v1.1.6'
-# Filled from the published v1.1.6 release exe. While empty
+$PinnedVersion = 'v1.1.7'
+# Filled from the published v1.1.7 release exe. While empty
 # in a future release tag, the pinned install refuses to run
 # (fail closed) until the hash follow-up commit lands on main.
-$PinnedSha256 = 'ab3befdc7d6c102938ece55ba610e43e766e7310f8b2a4483b2895afbf02e264'
+$PinnedSha256 = ''
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }
@@ -38,6 +38,77 @@ if ($IsPinned -and $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
 function Fail($Message) {
     Write-Host "ERROR: $Message" -ForegroundColor Red
     return
+}
+
+# Rescue scheduled task: logon plus every 5 minutes runs the
+# watchdog, so agent and watchdog both dead still revives
+# without a reboot. Per-user, no admin, tied to autostart.
+# The XML mirrors agent/src/rescue.rs; the agent self-repairs
+# the task at startup when autostart is on and it drifts.
+$RescueTaskName = 'muse-pc-use rescue'
+function New-RescueTaskXml($ExePath, $UserName) {
+    $exe = [System.Security.SecurityElement]::Escape($ExePath)
+    $workdir = [System.Security.SecurityElement]::Escape((Split-Path $ExePath -Parent))
+    $user = [System.Security.SecurityElement]::Escape($UserName)
+    return @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>muse-pc-use rescue: starts the watchdog at logon and every 5 minutes so a dead agent revives without a reboot. Tied to autostart; turning autostart off or uninstalling removes this task.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$user</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$user</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$exe</Command>
+      <Arguments>--watchdog</Arguments>
+      <WorkingDirectory>$workdir</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"@
+}
+function Test-RescueTask {
+    & schtasks.exe /Query /TN $RescueTaskName 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
 }
 
 Write-Host "muse-pc-use installer, pinned version $Version" -ForegroundColor Cyan
@@ -100,6 +171,20 @@ try {
     # processes from the install dir, wait until they are really
     # gone, and retry the copy: the watchdog may revive the agent
     # between stop and copy. Never claim success on a failed copy.
+    # Disable the rescue task around the copy: its 5-minute
+    # trigger would otherwise relaunch the watchdog mid-swap
+    # and lock the exe again. Re-enabled in the finally below
+    # on every path, success or failure.
+    $script:RescueTaskDisabled = $false
+    if (Test-RescueTask) {
+        & schtasks.exe /Change /TN $RescueTaskName /DISABLE | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $script:RescueTaskDisabled = $true
+            Write-Host 'Rescue task disabled during install.'
+        } else {
+            Write-Host 'Rescue task could not be disabled; copy retries may fight its 5-minute trigger.' -ForegroundColor Yellow
+        }
+    }
     $installed = $false
     foreach ($attempt in 1..5) {
         $running = Get-Process -Name 'muse-host-agent' -ErrorAction SilentlyContinue |
@@ -148,6 +233,15 @@ try {
     }
     Write-Host "Installed to $targetExe, hash verified on disk."
 } finally {
+    if ($script:RescueTaskDisabled) {
+        & schtasks.exe /Change /TN $RescueTaskName /ENABLE | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Rescue task re-enabled.'
+        } else {
+            Write-Host 'Rescue task re-enable failed; the agent self-repairs it at startup while autostart is on.' -ForegroundColor Yellow
+        }
+        $script:RescueTaskDisabled = $false
+    }
     Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -184,6 +278,20 @@ try {
     Write-Host 'Autostart enabled (HKCU Run, watchdog first).'
 } catch {
     Write-Host "Autostart failed: $_" -ForegroundColor Yellow
+}
+try {
+    $rescueUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+    $rescueXmlPath = Join-Path $InstallDir 'rescue-task.xml'
+    # schtasks /XML wants UTF-16LE with BOM.
+    [System.IO.File]::WriteAllText($rescueXmlPath, (New-RescueTaskXml $targetExe $rescueUser), [System.Text.Encoding]::Unicode)
+    & schtasks.exe /Create /TN $RescueTaskName /XML $rescueXmlPath /F | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host 'Rescue task registered (logon plus every 5 minutes, watchdog).'
+    } else {
+        Write-Host "Rescue task registration failed (schtasks exit $LASTEXITCODE); the agent self-repairs it at startup while autostart is on." -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "Rescue task failed: $_" -ForegroundColor Yellow
 }
 
 # 5. Start the agent detached and hidden, so closing this PowerShell

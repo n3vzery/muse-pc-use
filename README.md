@@ -48,12 +48,13 @@ One command in PowerShell:
 irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
 ```
 
-The installer is pinned to one concrete release (currently v1.1.6)
+The installer is pinned to one concrete release (currently v1.1.7)
 and that release's SHA-256, and refuses to run while the pin is
 empty. It never takes the newest release or a prerelease. Side
 effects, disclosed: installs to `%LOCALAPPDATA%\muse-pc-use`,
 creates a desktop shortcut, enables HKCU Run autostart for the
-watchdog (clearing a StartupApproved block), starts the agent hidden
+watchdog (clearing a StartupApproved block) plus the per-user
+rescue scheduled task (logon and every 5 minutes), starts the agent hidden
 and detached, opens the dashboard at http://127.0.0.1:8765/, and on
 upgrade stops the running agent and backs up the previous exe.
 Never copy a downloaded exe over a running agent by hand.
@@ -95,11 +96,19 @@ the agent "Muse agent" while it drives, and you can take control
 back at any time. Full inventory: [docs/API.md](docs/API.md),
 history: [CHANGELOG.md](CHANGELOG.md).
 
-Autostart and watchdog: the watchdog revives a crashed agent and
-respects an intentional stop. Cold reboot recovery was proven on a
-real PC on 2026-12-30 with v1.1.6: the PC came back by itself into
-persistent Turbo, owner untouched. Crash recovery, not tamper
-resistance. Detail: [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
+Autostart, watchdog, rescue task: the watchdog revives a crashed
+agent, the rescue scheduled task revives a dead watchdog (logon
+plus every 5 minutes, tied to autostart, removed by the
+uninstaller), and an intentional stop is respected by both. A
+lost Tailscale Serve mapping re-publishes itself once it has been
+seen working; a 443 conflict is reported, never stolen. Cold
+reboot recovery was proven on a real PC on 2026-12-30 with
+v1.1.6: the PC came back by itself into persistent Turbo, owner
+untouched. Honest limits: the rescue task runs as the logged-on
+user, so nothing revives before logon, and starting a stopped
+Tailscale service needs admin, which the agent does not have.
+Crash recovery, not tamper resistance. Detail:
+[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
 
 ## How it works
 

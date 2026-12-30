@@ -24,6 +24,7 @@ mod patch;
 mod perf;
 mod plan;
 mod relay_client;
+mod rescue;
 mod resources;
 mod safety;
 mod sandbox;
@@ -123,6 +124,21 @@ pub(crate) struct State {
     /// mentions this agent port, Some(false) when it does not,
     /// None while unknown or Tailscale is absent.
     pub(crate) tailscale_serve: Option<bool>,
+    /// Raw BackendState ("Running", "NeedsLogin", "Down", ...)
+    /// behind the human label in tailscale_state.
+    pub(crate) tailscale_backend: String,
+    /// Latch: Serve once published this agent, so a vanished
+    /// mapping self-heals. Persisted as a flag file.
+    pub(crate) tailscale_serve_seen: bool,
+    /// 443 taken by another handler: self-heal leaves it alone
+    /// and reports instead of stealing it.
+    pub(crate) tailscale_serve_conflict: Option<String>,
+    /// Last self-heal outcome line for dashboard and health.
+    pub(crate) tailscale_heal_status: String,
+    pub(crate) tailscale_last_heal_unix: Option<u64>,
+    /// Relay link status: last ok poll, last error. Persisted
+    /// to relay-status.json for doctor.
+    pub(crate) relay_status: relay_client::RelayStatus,
     /// Live Terminal sessions for the dashboard. Memory only, capped,
     /// never persisted and never exposed on /v1/*: command output can
     /// contain anything Muse printed, so it stays on localhost.
@@ -694,6 +710,9 @@ fn main() {
     // modes returned above and keep their terminal.
     let dir = config_dir();
     console::init(&dir);
+    // Panics leave evidence in the console log instead of a
+    // silent hidden death the watchdog has to guess at.
+    watchdog::install_panic_hook(dir.join("agent-console.log"));
 
     #[cfg(windows)]
     win::init_dpi();
@@ -777,6 +796,12 @@ fn main() {
         tailscale_dns: None,
         tailscale_state: "checking".to_string(),
         tailscale_serve: None,
+        tailscale_backend: "checking".to_string(),
+        tailscale_serve_seen: tunnel::serve_seen_flag(&dir).exists(),
+        tailscale_serve_conflict: None,
+        tailscale_heal_status: String::new(),
+        tailscale_last_heal_unix: None,
+        relay_status: relay_client::RelayStatus::load(&dir),
         terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
         term_session: std::sync::Arc::new(term::SessionManager::new()),
         jobs: std::sync::Arc::new(jobs::JobManager::with_journal(&dir).unwrap_or_else(|e| {
@@ -1088,6 +1113,12 @@ mod tests {
             tailscale_dns: None,
             tailscale_state: "not detected".to_string(),
             tailscale_serve: None,
+            tailscale_backend: "NotInstalled".to_string(),
+            tailscale_serve_seen: false,
+            tailscale_serve_conflict: None,
+            tailscale_heal_status: String::new(),
+            tailscale_last_heal_unix: None,
+            relay_status: relay_client::RelayStatus::default(),
             terminal: std::sync::Arc::new(Mutex::new(Terminal::new())),
             term_session: std::sync::Arc::new(term::SessionManager::new()),
             jobs: std::sync::Arc::new(jobs::JobManager::new()),

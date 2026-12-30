@@ -62,6 +62,103 @@ fn escape_path_segment(text: &str) -> String {
     out
 }
 
+/// Relay link status for health, dashboard and doctor:
+/// configured or not, last successful poll, last error. Before
+/// this, a dead relay was silent: the poll loop swallowed every
+/// error and nothing anywhere said the link was down. Persisted
+/// to relay-status.json so --doctor can report it with the
+/// agent stopped. Never carries the token or the URL query.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RelayStatus {
+    pub(crate) last_ok_unix: Option<u64>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) last_error_unix: Option<u64>,
+}
+
+impl RelayStatus {
+    pub(crate) fn record_ok(&mut self, now: u64) {
+        self.last_ok_unix = Some(now);
+        self.last_error = None;
+        self.last_error_unix = None;
+    }
+
+    /// Returns true when the error text changed, so callers log
+    /// and persist transitions instead of every retry.
+    pub(crate) fn record_error(&mut self, now: u64, message: &str) -> bool {
+        let message: String = message.chars().take(300).collect();
+        let changed = self.last_error.as_deref() != Some(message.as_str());
+        self.last_error = Some(message);
+        self.last_error_unix = Some(now);
+        changed
+    }
+
+    pub(crate) fn health_value(&self, configured: bool, sealed_only: bool) -> serde_json::Value {
+        serde_json::json!({
+            "configured": configured,
+            "sealed_only": sealed_only,
+            "last_ok_unix": self.last_ok_unix,
+            "last_error": self.last_error,
+            "last_error_unix": self.last_error_unix,
+        })
+    }
+
+    fn save(&self, agent_dir: &std::path::Path) {
+        let value = serde_json::json!({
+            "last_ok_unix": self.last_ok_unix,
+            "last_error": self.last_error,
+            "last_error_unix": self.last_error_unix,
+        });
+        let _ = crate::watchdog::write_flag_atomic(
+            &agent_dir.join("relay-status.json"),
+            &value.to_string(),
+        );
+    }
+
+    pub(crate) fn load(agent_dir: &std::path::Path) -> RelayStatus {
+        let Ok(text) = std::fs::read_to_string(agent_dir.join("relay-status.json")) else {
+            return RelayStatus::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return RelayStatus::default();
+        };
+        RelayStatus {
+            last_ok_unix: value.get("last_ok_unix").and_then(|v| v.as_u64()),
+            last_error: value
+                .get("last_error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            last_error_unix: value.get("last_error_unix").and_then(|v| v.as_u64()),
+        }
+    }
+}
+
+/// Is the relay configured enough to poll? Pure, unit tested.
+/// The token value itself is never reported, only presence.
+pub(crate) fn relay_configured(url: &str, token_present: bool, id: &str) -> bool {
+    !url.trim().is_empty()
+        && token_present
+        && !id.trim().is_empty()
+        && relay_url_allowed(url.trim())
+}
+
+fn note_relay_ok(state: &std::sync::Arc<Mutex<State>>) {
+    let mut state = state.lock().unwrap();
+    state.relay_status.record_ok(now_unix());
+    let status = state.relay_status.clone();
+    let dir = state.agent_dir.clone();
+    status.save(&dir);
+}
+
+fn note_relay_error(state: &std::sync::Arc<Mutex<State>>, message: &str) {
+    let mut state = state.lock().unwrap();
+    if state.relay_status.record_error(now_unix(), message) {
+        state.log("relay", "poll", &format!("error {message}"));
+        let status = state.relay_status.clone();
+        let dir = state.agent_dir.clone();
+        status.save(&dir);
+    }
+}
+
 pub(crate) fn supervise(state: std::sync::Arc<Mutex<State>>) {
     loop {
         let (url, token, id) = {
@@ -77,13 +174,24 @@ pub(crate) fn supervise(state: std::sync::Arc<Mutex<State>>) {
                 state.config.relay_id.clone(),
             )
         };
-        if url.is_empty() || token.is_empty() || id.is_empty() || !relay_url_allowed(&url) {
+        if url.is_empty() || token.is_empty() || id.is_empty() {
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
+        }
+        if !relay_url_allowed(&url) {
+            note_relay_error(
+                &state,
+                "relay URL refused: https required (http only for loopback)",
+            );
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
         match poll_once(&state, &url, &token, &id) {
-            Ok(()) => {}
-            Err(_) => std::thread::sleep(Duration::from_secs(5)),
+            Ok(()) => note_relay_ok(&state),
+            Err(message) => {
+                note_relay_error(&state, &message);
+                std::thread::sleep(Duration::from_secs(5));
+            }
         }
     }
 }
@@ -154,11 +262,14 @@ fn poll_once(
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .new_agent();
-        let _ = agent
+        if let Err(e) = agent
             .post(&respond_url)
             .header("X-Relay-Token", token)
             .header("X-Agent-Id", id)
-            .send_json(payload);
+            .send_json(payload)
+        {
+            note_relay_error(state, &format!("relay busy respond failed: {e}"));
+        }
         return Ok(());
     };
     let state = state.clone();
@@ -178,11 +289,14 @@ fn poll_once(
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .new_agent();
-        let _ = agent
+        if let Err(e) = agent
             .post(&respond_url)
             .header("X-Relay-Token", &token)
             .header("X-Agent-Id", &id)
-            .send_json(payload);
+            .send_json(payload)
+        {
+            note_relay_error(&state, &format!("relay respond failed: {e}"));
+        }
     });
     Ok(())
 }
@@ -211,8 +325,6 @@ pub(crate) fn relay_url_allowed(url: &str) -> bool {
     }
     scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
-
-
 
 /// One relay job: sealed envelope, sealed-only refusal, or the
 /// plaintext path. Sealed inner requests dispatch with the same
@@ -416,6 +528,48 @@ fn save_replay_cache(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_status_records_ok_error_and_persists() {
+        let mut status = super::RelayStatus::default();
+        assert!(status.record_error(100, "connect refused"));
+        assert!(
+            !status.record_error(105, "connect refused"),
+            "same error, no re-log"
+        );
+        assert_eq!(status.last_error_unix, Some(105));
+        status.record_ok(200);
+        assert_eq!(status.last_ok_unix, Some(200));
+        assert_eq!(status.last_error, None, "ok clears the standing error");
+        let dir = std::env::temp_dir().join(format!(
+            "muse-pc-use-relay-status-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        status.record_error(300, "relay respond failed: timeout");
+        status.save(&dir);
+        assert_eq!(super::RelayStatus::load(&dir), status);
+        let text = std::fs::read_to_string(dir.join("relay-status.json")).unwrap();
+        assert!(!text.contains("token"), "no secret material: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(super::relay_configured(
+            "https://relay.example.com",
+            true,
+            "pc1"
+        ));
+        assert!(!super::relay_configured(
+            "https://relay.example.com",
+            false,
+            "pc1"
+        ));
+        assert!(!super::relay_configured(
+            "http://relay.example.com",
+            true,
+            "pc1"
+        ));
+        assert!(!super::relay_configured("", true, "pc1"));
+    }
+
     #[test]
     fn relay_url_https_only() {
         assert!(super::relay_url_allowed("https://relay.example.com"));

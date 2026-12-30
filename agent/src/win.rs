@@ -716,11 +716,22 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         // Clear a StartupApproved disable left by Task Manager, or
         // the fresh Run entry would still never launch.
         let approved = [0x02u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        reg_write_value(STARTUP_APPROVED_KEY, RUN_VALUE, REG_BINARY, &approved)
+        reg_write_value(STARTUP_APPROVED_KEY, RUN_VALUE, REG_BINARY, &approved)?;
+        // Rescue task rides autostart: logon plus every five
+        // minutes, so agent and watchdog both dead still
+        // revives. A failure here is reported, not swallowed:
+        // autostart on without the rescue layer is exactly the
+        // silent gap this closes.
+        crate::rescue::ensure_task(&crate::config_dir())
+            .map_err(|e| format!("autostart Run entry set, rescue task failed: {e}"))
     } else {
         reg_delete_value(RUN_KEY, RUN_VALUE);
         reg_delete_value(STARTUP_APPROVED_KEY, RUN_VALUE);
-        Ok(())
+        // Autostart off removes the rescue task too, or the
+        // five-minute trigger would keep reviving an agent the
+        // owner turned off.
+        crate::rescue::remove_task()
+            .map_err(|e| format!("autostart Run entry removed, rescue task removal failed: {e}"))
     }
 }
 

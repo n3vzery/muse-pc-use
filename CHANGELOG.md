@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.1.7
+
+### Added
+- Rescue scheduled task, the layer under the watchdog: a
+  per-user Task Scheduler entry ("muse-pc-use rescue", no
+  admin) starts the watchdog at logon and every 5 minutes, so
+  agent and watchdog both dead revives without a reboot or a
+  remote-desktop rescue. IgnoreNew, StartWhenAvailable, runs
+  on battery, visible in Task Scheduler, no execution time
+  limit. It is tied to autostart: on creates it, off deletes
+  it, the uninstaller deletes it first, the installer disables
+  it around the exe copy and re-enables it on every path, and
+  the agent self-repairs it at startup when autostart is on
+  and the task is missing, stale or disabled. An intentional
+  stop flag makes the five-minute launch exit quietly, Exit is
+  never undone. State is in health (`rescue_task`), the
+  dashboard Autostart section and `--doctor`.
+- Tailscale Serve self-heal: once Serve has published this
+  agent, that fact latches (flag file, survives restarts). If
+  Tailscale is Running and the 443 mapping is gone, the agent
+  re-publishes it with the fixed command
+  `tailscale serve --bg http://127.0.0.1:<port>`, at most once
+  per 5 minutes, and verifies. A 443 handler belonging to
+  something else is a conflict: never stolen, reported in
+  health, dashboard and doctor. tailscaled down and logged
+  out are named plainly in all three, with the honest limit:
+  starting the Tailscale service needs admin and the agent
+  cannot do it.
+- Relay status in health, dashboard and doctor: configured,
+  last successful poll, last error with time. Persisted to
+  relay-status.json so doctor reports it with the agent
+  stopped. A dead relay is no longer silent.
+
+### Fixed
+- Watchdog hardening: the health poll has one total 8 s
+  deadline (a trickling dashboard could stretch per-read
+  timeouts for minutes), panic hooks write watchdog and agent
+  panics to watchdog.log and agent-console.log, the watchdog
+  loop survives a panicking iteration via catch_unwind, log
+  writes are mutex-guarded, a restart is counted only after
+  the spawn succeeds (failed spawns back off without inflating
+  the count), and a refused breakaway-from-job spawn falls
+  back loudly in the log instead of silently.
+
 ## v1.1.6
 
 ### Fixed

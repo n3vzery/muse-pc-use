@@ -224,9 +224,27 @@ pub fn agent_startup(dir: &Path, port: u16) {
     {
         if let Ok(exe) = std::env::current_exe() {
             let port_arg = port.to_string();
-            let _ = spawn_detached(&exe, &["--watchdog", "--port", &port_arg]);
+            match spawn_detached(&exe, &["--watchdog", "--port", &port_arg]) {
+                Ok(outcome) if !outcome.breakaway => log_line(
+                    dir,
+                    "watchdog spawn used fallback flags (breakaway from job refused)",
+                ),
+                Ok(_) => {}
+                Err(e) => log_line(dir, &format!("watchdog spawn at agent start failed: {e}")),
+            }
         }
         spawn_watchdog_supervisor(dir.to_path_buf(), port);
+        // Rescue task self-repair off the startup path: schtasks
+        // can take seconds and the agent must bind first. Only
+        // when autostart is on; off is the owner's opt-out.
+        let repair_dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            if let Some(message) =
+                crate::rescue::self_repair(&repair_dir, crate::win::autostart_enabled())
+            {
+                log_line(&repair_dir, &message);
+            }
+        });
     }
     #[cfg(not(windows))]
     let _ = port;
@@ -258,7 +276,14 @@ fn spawn_watchdog_supervisor(dir: PathBuf, port: u16) {
         if let Ok(exe) = std::env::current_exe() {
             let port_arg = port.to_string();
             match spawn_detached(&exe, &["--watchdog", "--port", &port_arg]) {
-                Ok(()) => log_line(&dir, "agent revived watchdog (status stale)"),
+                Ok(outcome) => log_line(
+                    &dir,
+                    if outcome.breakaway {
+                        "agent revived watchdog (status stale)"
+                    } else {
+                        "agent revived watchdog (status stale, fallback flags, breakaway refused)"
+                    },
+                ),
                 Err(e) => log_line(&dir, &format!("agent watchdog revive failed: {e}")),
             }
         }
@@ -444,16 +469,34 @@ impl Policy {
         if self.restarts.len() >= MAX_RESTARTS_PER_HOUR {
             return Action::Wait;
         }
-        if let Some(last) = self.last_restart {
-            if now.saturating_sub(last) < self.backoff_secs(now) {
+        // Backoff keys off the last attempt, success or failed
+        // spawn, so a broken exe cannot retry every poll.
+        if let Some(last) = self.restarts.iter().max() {
+            if now.saturating_sub(*last) < self.backoff_secs(now) {
                 return Action::Wait;
             }
         }
         self.failures = 0;
+        // Not counted yet: the caller records the restart only
+        // after the spawn succeeds, so a failed spawn (exe
+        // locked, deleted mid-update) never inflates the count
+        // or the last_restart time health reports.
+        Action::Restart
+    }
+
+    /// Record a restart whose spawn actually succeeded.
+    pub fn record_restart(&mut self, now: u64) {
         self.restarts.push(now);
         self.restart_count += 1;
         self.last_restart = Some(now);
-        Action::Restart
+    }
+
+    /// Record a failed spawn attempt for backoff and the hourly
+    /// cap without counting it as a restart: a broken exe must
+    /// still back off instead of retrying every poll, but
+    /// restart_count stays the number of agents really started.
+    pub fn record_spawn_failure(&mut self, now: u64) {
+        self.restarts.push(now);
     }
 
     pub fn cap_reached(&self, now: u64) -> bool {
@@ -530,7 +573,7 @@ fn write_status(dir: &Path, policy: &Policy, now: u64) {
         "last_restart": policy.last_restart,
         "restarts": policy.restarts,
     });
-    let tmp = dir.join("watchdog-status.json.tmp");
+    let tmp = dir.join(format!("watchdog-status.json.tmp.{}", std::process::id()));
     if std::fs::write(&tmp, value.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, status_path(dir));
     }
@@ -548,7 +591,7 @@ fn write_status_stopped(dir: &Path, policy: &Policy, now: u64) {
         "restarts": policy.restarts,
         "stopped": true,
     });
-    let tmp = dir.join("watchdog-status.json.tmp");
+    let tmp = dir.join(format!("watchdog-status.json.tmp.{}", std::process::id()));
     if std::fs::write(&tmp, value.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, status_path(dir));
     }
@@ -657,6 +700,32 @@ pub fn doctor_value(dir: &Path, port_arg: Option<u16>) -> serde_json::Value {
         value["autostart_command"] = serde_json::json!(autostart.run_command);
         value["elevated"] = serde_json::json!(crate::win::is_elevated());
     }
+    // Rescue task, Tailscale and relay: the three layers that
+    // decide whether a dead peer revives or stays dead. Fresh
+    // probes here, doctor is the one place that pays for them.
+    value["rescue_task"] = crate::rescue::status_fresh().health_value();
+    value["tailscale"] = crate::tunnel::doctor_tailscale(port, dir);
+    let relay_field = |key: &str| {
+        config_value
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let relay_status = crate::relay_client::RelayStatus::load(dir);
+    value["relay"] = relay_status.health_value(
+        crate::relay_client::relay_configured(
+            &relay_field("relay_url"),
+            !relay_field("relay_token").is_empty(),
+            &relay_field("relay_id"),
+        ),
+        config_value
+            .as_ref()
+            .and_then(|v| v.get("relay_sealed_only"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    );
     value
 }
 
@@ -730,6 +799,32 @@ pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
         }
         lines.push(format!("elevated: {}", text("elevated")));
     }
+    lines.push(format!(
+        "rescue_task: {} ({})",
+        value["rescue_task"]["state"].as_str().unwrap_or("unknown"),
+        value["rescue_task"]["detail"].as_str().unwrap_or("")
+    ));
+    lines.push(format!(
+        "tailscale: {} (backend {}, dns {}, serve {}, serve_seen {})",
+        value["tailscale"]["state"].as_str().unwrap_or("unknown"),
+        value["tailscale"]["backend"].as_str().unwrap_or("unknown"),
+        value["tailscale"]["dns"].as_str().unwrap_or("none"),
+        value["tailscale"]["serve"],
+        value["tailscale"]["serve_seen"]
+    ));
+    if let Some(conflict) = value["tailscale"]["serve_conflict"].as_str() {
+        lines.push(format!("tailscale_serve_conflict: {conflict}"));
+    }
+    lines.push(format!(
+        "tailscale_fix: {}",
+        value["tailscale"]["fix"].as_str().unwrap_or("")
+    ));
+    lines.push(format!(
+        "relay: configured {}, last_ok_unix {}, last_error {}",
+        value["relay"]["configured"],
+        value["relay"]["last_ok_unix"],
+        value["relay"]["last_error"].as_str().unwrap_or("none")
+    ));
     if let Some(problems) = value["problems"].as_array() {
         if problems.is_empty() {
             lines.push("problems: none".to_string());
@@ -747,7 +842,15 @@ pub fn doctor_report(dir: &Path, port_arg: Option<u16>) -> String {
     lines.join("\n")
 }
 
-fn log_line(dir: &Path, message: &str) {
+/// One writer at a time inside this process: the agent's
+/// watchdog-supervisor thread and the watchdog loop both append
+/// here, and interleaved partial lines made the log unreadable
+/// exactly when it was needed. Cross-process appends stay
+/// best effort, each line is one write.
+static LOG_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn log_line(dir: &Path, message: &str) {
+    let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let path = log_path(dir);
     rotate_log_if_needed(&path, LOG_CAP_BYTES, LOG_ROTATIONS);
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -759,23 +862,90 @@ fn log_line(dir: &Path, message: &str) {
     }
 }
 
+/// Panic hook that leaves evidence: watchdog panics land in
+/// watchdog.log, agent panics in agent-console.log, with thread,
+/// location and payload, then the previous hook still runs. A
+/// silent panic in a hidden process was indistinguishable from
+/// a kill, which is how a dead peer stayed unexplained.
+pub fn install_panic_hook(path: PathBuf) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(move || {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed");
+            let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = info.payload().downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown location".to_string());
+            rotate_log_if_needed(&path, LOG_CAP_BYTES, LOG_ROTATIONS);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(
+                    file,
+                    "{} panic in thread {name} at {location}: {payload}",
+                    now_unix()
+                );
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Total health-poll budget: connect, write and every read
+/// share one deadline, so a trickling or hung dashboard can
+/// never stretch a poll past it (per-read timeouts alone reset
+/// on every byte and a slow drip held the watchdog for minutes).
+pub const POLL_DEADLINE_SECS: u64 = 8;
+
 /// One health poll: the dashboard on localhost, the same page the
 /// update watchdog polls. No new endpoint, no credentials needed,
 /// and a hung state mutex or listener shows up as a timeout.
 fn poll_healthy(port: u16) -> bool {
+    poll_healthy_deadline(port, Duration::from_secs(POLL_DEADLINE_SECS))
+}
+
+fn poll_healthy_deadline(port: u16, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    let remaining = |deadline: std::time::Instant| {
+        deadline.saturating_duration_since(std::time::Instant::now())
+    };
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+    let connect_budget = remaining(deadline).min(Duration::from_secs(3));
+    if connect_budget.is_zero() {
+        return false;
+    }
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, connect_budget) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
+    if stream
+        .set_write_timeout(Some(remaining(deadline).min(Duration::from_secs(3))))
+        .is_err()
+        || stream.write_all(request.as_bytes()).is_err()
+    {
         return false;
     }
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     loop {
+        let left = remaining(deadline);
+        if left.is_zero() {
+            return false;
+        }
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -801,17 +971,30 @@ fn poll_healthy(port: u16) -> bool {
 /// job when allowed, never the detached-process flag (it killed
 /// PowerShell during host init; a plain Rust exe would survive,
 /// but one proven flag set for every spawn is easier to trust).
+/// How a detached spawn landed. `breakaway` false means the
+/// CREATE_BREAKAWAY_FROM_JOB attempt was refused (job does not
+/// allow it) and the fallback flag set was used: the child then
+/// dies with the parent job, which callers log instead of
+/// silently assuming survival.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnOutcome {
+    pub breakaway: bool,
+}
+
 #[cfg(windows)]
-pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<SpawnOutcome, String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let mut last_error = String::new();
-    for flags in [
-        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
-        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+    for (flags, breakaway) in [
+        (
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+            true,
+        ),
+        (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, false),
     ] {
         match Command::new(exe)
             .args(args)
@@ -821,7 +1004,7 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
             .creation_flags(flags)
             .spawn()
         {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(SpawnOutcome { breakaway }),
             Err(e) => last_error = e.to_string(),
         }
     }
@@ -829,14 +1012,14 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<(), String> {
+pub fn spawn_detached(exe: &Path, args: &[&str]) -> Result<SpawnOutcome, String> {
     std::process::Command::new(exe)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
+        .map(|_| SpawnOutcome { breakaway: true })
         .map_err(|e| e.to_string())
 }
 
@@ -965,11 +1148,21 @@ fn config_port(dir: &Path) -> u16 {
 /// Never returns on success; duplicates and stop-flag exits are
 /// clean process exits.
 pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
-    // Autostart launches the watchdog directly; it logs to a
-    // file and must not hang as a visible console at logon.
+    install_panic_hook(log_path(dir));
+    // Autostart and the rescue task launch the watchdog
+    // directly; it logs to a file and must not hang as a visible
+    // console at logon.
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Console::FreeConsole();
+    }
+    // Intentional stop this boot: exit quietly before the
+    // singleton and the start log line. The rescue task fires
+    // every five minutes; honoring Exit must not spam the log
+    // or revive anything, and a manual agent launch clears the
+    // flag and re-arms everything.
+    if stop_flag_active(dir, now_unix()) {
+        std::process::exit(0);
     }
     let Some(_singleton) = acquire_singleton(wait) else {
         std::process::exit(0);
@@ -992,65 +1185,118 @@ pub fn run(dir: &Path, port_arg: Option<u16>, wait: bool) -> ! {
         ),
     );
     loop {
-        let now = now_unix();
-        let stop = stop_flag_active(dir, now);
-        let paused = flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
-            || flag_fresh(&grace_flag(dir), now, GRACE_MAX_AGE_SECS);
-        let healthy = !stop && !paused && poll_healthy(port);
-        match policy.on_poll(now, healthy, stop, paused) {
-            Action::ExitStop => {
-                log_line(dir, "watchdog stop flag seen, exiting");
-                write_status_stopped(dir, &policy, now);
-                std::process::exit(0);
-            }
-            Action::Restart => {
-                let killed = kill_hung_agent(dir, &exe);
-                let reason = match killed {
-                    Some(pid) => format!("agent hung, killed pid {pid}, restarting"),
-                    None => "agent not answering, restarting".to_string(),
-                };
-                log_line(
-                    dir,
-                    &format!("{reason} (restart {} total)", policy.restart_count),
-                );
-                // Recheck immediately before respawn: Exit may have
-                // landed during the health poll above.
-                if stop_flag_active(dir, now_unix()) {
-                    log_line(dir, "watchdog stop flag seen before respawn, exiting");
-                    write_status_stopped(dir, &policy, now_unix());
+        // One panicking iteration must not kill supervision:
+        // the panic hook logs it, catch_unwind keeps the loop
+        // (and the singleton) alive, and the rescue task is the
+        // layer under even this.
+        let iteration = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let now = now_unix();
+            let stop = stop_flag_active(dir, now);
+            let paused = flag_fresh(&update_flag(dir), now, UPDATE_PAUSE_MAX_AGE_SECS)
+                || flag_fresh(&grace_flag(dir), now, GRACE_MAX_AGE_SECS);
+            let healthy = !stop && !paused && poll_healthy(port);
+            match policy.on_poll(now, healthy, stop, paused) {
+                Action::ExitStop => {
+                    log_line(dir, "watchdog stop flag seen, exiting");
+                    write_status_stopped(dir, &policy, now);
                     std::process::exit(0);
                 }
-                match spawn_detached(&exe, &["--wait-port", "--supervised"]) {
-                    Ok(()) => log_line(dir, "agent restart spawned"),
-                    Err(e) => log_line(dir, &format!("agent restart spawn failed: {e}")),
+                Action::Restart => {
+                    let killed = kill_hung_agent(dir, &exe);
+                    let reason = match killed {
+                        Some(pid) => format!("agent hung, killed pid {pid}, restarting"),
+                        None => "agent not answering, restarting".to_string(),
+                    };
+                    log_line(dir, &reason);
+                    // Recheck immediately before respawn: Exit may
+                    // have landed during the health poll above.
+                    if stop_flag_active(dir, now_unix()) {
+                        log_line(dir, "watchdog stop flag seen before respawn, exiting");
+                        write_status_stopped(dir, &policy, now_unix());
+                        std::process::exit(0);
+                    }
+                    match spawn_detached(&exe, &["--wait-port", "--supervised"]) {
+                        Ok(outcome) => {
+                            // Counted only now, after the spawn
+                            // really succeeded.
+                            policy.record_restart(now_unix());
+                            log_line(
+                                dir,
+                                &format!(
+                                    "agent restart spawned (restart {} total{})",
+                                    policy.restart_count,
+                                    if outcome.breakaway {
+                                        ""
+                                    } else {
+                                        ", fallback flags, breakaway from job refused"
+                                    }
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            policy.record_spawn_failure(now_unix());
+                            log_line(
+                                dir,
+                                &format!(
+                                    "agent restart spawn failed, not counted, backing off: {e}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                Action::Wait | Action::Paused => {
+                    if policy.take_cap_log(now) {
+                        log_line(
+                            dir,
+                            "restart cap reached (10 per hour), waiting for the window to pass",
+                        );
+                    }
                 }
             }
-            Action::Wait | Action::Paused => {
-                if policy.take_cap_log(now) {
-                    log_line(
-                        dir,
-                        "restart cap reached (10 per hour), waiting for the window to pass",
-                    );
+            write_status(dir, &policy, now);
+            // An update swapped the exe under this watchdog: hand
+            // over to the new binary so supervision code stays
+            // current. A failed handover spawn keeps this
+            // watchdog running instead of exiting into nothing.
+            if healthy
+                && !stop_flag_active(dir, now_unix())
+                && stamp_at_start.is_some()
+                && exe_stamp(&exe) != stamp_at_start
+            {
+                let port_arg = port.to_string();
+                match spawn_detached(
+                    &exe,
+                    &["--watchdog", "--watchdog-wait", "--port", &port_arg],
+                ) {
+                    Ok(outcome) => {
+                        log_line(
+                            dir,
+                            if outcome.breakaway {
+                                "exe changed on disk, handing over to new watchdog"
+                            } else {
+                                "exe changed on disk, handing over to new watchdog (fallback flags, breakaway refused)"
+                            },
+                        );
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        log_line(
+                            dir,
+                            &format!("watchdog handover spawn failed, staying: {e}"),
+                        );
+                    }
                 }
             }
-        }
-        write_status(dir, &policy, now);
-        // An update swapped the exe under this watchdog: hand over
-        // to the new binary so supervision code stays current.
-        if healthy
-            && !stop_flag_active(dir, now_unix())
-            && stamp_at_start.is_some()
-            && exe_stamp(&exe) != stamp_at_start
-        {
-            log_line(dir, "exe changed on disk, handing over to new watchdog");
-            let port_arg = port.to_string();
-            let _ = spawn_detached(
-                &exe,
-                &["--watchdog", "--watchdog-wait", "--port", &port_arg],
-            );
-            std::process::exit(0);
-        }
-        std::thread::sleep(Duration::from_secs(poll_delay_secs(healthy, paused)));
+            poll_delay_secs(healthy, paused)
+        }));
+        let delay = match iteration {
+            Ok(delay) => delay,
+            Err(_) => {
+                log_line(dir, "watchdog iteration panicked, supervision continues");
+                FAST_POLL_SECS
+            }
+        };
+        std::thread::sleep(Duration::from_secs(delay));
     }
 }
 
@@ -1077,6 +1323,10 @@ mod tests {
         // spawns at once instead of waiting out poll intervals.
         let mut p = policy();
         assert_eq!(p.on_poll(0, false, false, false), Action::Restart);
+        // Not counted until the spawn succeeds.
+        assert_eq!(p.restart_count, 0);
+        assert_eq!(p.last_restart, None);
+        p.record_restart(0);
         assert_eq!(p.restart_count, 1);
         assert_eq!(p.last_restart, Some(0));
     }
@@ -1224,6 +1474,7 @@ mod tests {
         p.on_poll(15, false, false, false);
         p.on_poll(30, false, false, false);
         assert_eq!(p.on_poll(45, false, false, false), Action::Restart);
+        p.record_restart(45);
         // Agent dies again at once: three failures by 90 s, but
         // backoff after one recent restart is 60 s, so the second
         // restart waits until 105 s.
@@ -1231,6 +1482,7 @@ mod tests {
         assert_eq!(p.on_poll(75, false, false, false), Action::Wait);
         assert_eq!(p.on_poll(90, false, false, false), Action::Wait);
         assert_eq!(p.on_poll(105, false, false, false), Action::Restart);
+        p.record_restart(105);
         assert_eq!(p.restart_count, 2);
     }
 
@@ -1262,6 +1514,7 @@ mod tests {
         p.on_poll(115, false, false, false);
         p.on_poll(130, false, false, false);
         assert_eq!(p.on_poll(145, false, false, false), Action::Restart);
+        p.record_restart(145);
         write_status(&dir, &p, 145);
         let status = read_status(&dir);
         assert_eq!(status.restart_count, 1);
@@ -1287,6 +1540,62 @@ mod tests {
         assert!(flag_fresh(&flag, now, 600));
         assert!(!flag_fresh(&flag, now + 601, 600));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_spawn_backs_off_without_counting() {
+        let mut p = policy();
+        assert_eq!(p.on_poll(0, false, false, false), Action::Restart);
+        p.record_spawn_failure(0);
+        assert_eq!(p.restart_count, 0, "failed spawn is not a restart");
+        assert_eq!(p.last_restart, None);
+        // Backoff still applies: no immediate retry loop.
+        assert_eq!(p.on_poll(2, false, false, false), Action::Wait);
+        assert_eq!(p.on_poll(100, false, false, false), Action::Restart);
+    }
+
+    #[test]
+    fn health_poll_has_a_total_deadline() {
+        // Trickle server: one byte every 100 ms forever. A
+        // per-read timeout would never fire; the total deadline
+        // must cut the poll off.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                for _ in 0..100 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(!poll_healthy_deadline(port, Duration::from_millis(400)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "poll outlived its deadline: {:?}",
+            started.elapsed()
+        );
+        // A real dashboard-shaped answer inside the budget passes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nmuse-pc-use dashboard");
+            }
+        });
+        assert!(poll_healthy_deadline(port, Duration::from_secs(5)));
+        // Nothing listening: fast false, not a hang.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!poll_healthy_deadline(port, Duration::from_secs(5)));
     }
 
     #[test]
