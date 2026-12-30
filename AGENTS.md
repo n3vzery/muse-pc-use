@@ -53,6 +53,6 @@ short pointer, MUSE.md and SECURITY.md are the detail.
   malicious shell; phone approve is not implemented and the
   dashboard is localhost-only; the blind relay does not
   cover the Muse cloud connector (issue #5); cold reboot
-  autostart recovery is not proven end to end.
+  autostart recovery proven on a real PC 2026-12-30 (v1.1.6).
 - Uninstall:
   `irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/uninstall.ps1 | iex`

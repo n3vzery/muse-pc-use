@@ -21,8 +21,8 @@ in the dashboard if it ever leaks; the old key dies at once.
   (issue #5); sealed envelopes need a proxy client.
 - Pairing and scoped client keys have no expiry. They work
   until revoked or rotated in the dashboard.
-- Cold reboot autostart recovery through the watchdog has
-  not been proven end to end on a real PC yet.
+- Cold reboot autostart recovery through the watchdog was
+  proven on a real PC on 2026-12-30 with v1.1.6.
 
 ## What the modes actually guarantee
 

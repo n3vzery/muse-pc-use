@@ -35,8 +35,8 @@ Setup is two phases, in this order:
    malicious shell, phone approve is not implemented and
    the dashboard is localhost-only, the blind relay does
    not cover the Muse cloud connector (issue #5), keys
-   have no expiry, cold reboot autostart recovery is not
-   proven end to end, and whoever holds a key plus tailnet
+   have no expiry, cold reboot autostart recovery proven
+   on a real PC 2026-12-30 (v1.1.6), and whoever holds a key plus tailnet
    access can drive the PC within the chosen mode.
 2. **Install only after the audit.** If the audit matches the
    claims, walk the owner through the physical steps below, one
