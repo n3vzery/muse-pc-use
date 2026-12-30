@@ -23,7 +23,7 @@ tokio-stream = "0.1"
 aes-gcm = "0.11"
 curve25519-dalek = "5"
 getrandom = "0.4"
-hkdf = "0.12"
+hkdf = "0.13"
 ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 
 [target.'cfg(windows)'.dependencies]
