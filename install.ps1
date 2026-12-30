@@ -17,7 +17,7 @@ $PinnedVersion = 'v1.1.10'
 # Filled from the published v1.1.10 release exe. While empty
 # in a future release tag, the pinned install refuses to run
 # (fail closed) until the hash follow-up commit lands on main.
-$PinnedSha256 = ''
+$PinnedSha256 = '2136df7580932d8d191a2ea1b5cbbca4c1c09c1c8c6facff8c8a73f858b2119e'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'muse-pc-use'
 $ExeName = 'muse-host-agent.exe'
 if (-not $Version) { $Version = $PinnedVersion }
