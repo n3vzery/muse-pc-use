@@ -79,10 +79,28 @@ pub fn init(_dir: &std::path::Path) {}
 pub fn show() {}
 #[cfg(not(windows))]
 pub fn hide() {}
+#[cfg(not(windows))]
+pub fn attach_parent_for_cli(_allow_alloc: bool) {}
+
+/// CLI modes under the windows subsystem: no console exists
+/// unless we attach to the parent terminal. Per handle: only
+/// invalid std handles are replaced, so --mcp-stdio pipes and
+/// redirected --doctor output are never hijacked. Human CLI
+/// modes may AllocConsole when the parent has no console;
+/// --mcp-stdio must not. Must run before the first print,
+/// Rust caches the std handles.
+#[cfg(windows)]
+pub fn attach_parent_for_cli(allow_alloc: bool) {
+    win_impl::attach_parent(allow_alloc);
+}
 
 #[cfg(windows)]
 pub fn init(dir: &std::path::Path) {
     if std::env::args().any(|a| a == "--console") {
+        // Debug console: attach to the launching terminal, or
+        // allocate one when launched from a shortcut. The GUI
+        // subsystem allocated nothing for us.
+        win_impl::attach_parent_or_alloc();
         return;
     }
     *LOG_PATH.lock().unwrap() = Some(dir.join("agent-console.log"));
@@ -105,10 +123,12 @@ mod win_impl {
     use std::sync::atomic::Ordering;
     use windows::core::BOOL;
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::System::Console::{
-        AllocConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
-        SetConsoleTitleW, SetStdHandle, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
-        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        AllocConsole, AttachConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow,
+        GetStdHandle, SetConsoleCtrlHandler, SetConsoleTitleW, SetStdHandle, ATTACH_PARENT_PROCESS,
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW,
@@ -119,6 +139,13 @@ mod win_impl {
     }
 
     fn attach_std() {
+        attach_std_filtered(false);
+    }
+
+    /// Point std handles at the attached or allocated console.
+    /// With only_invalid, handles the parent already set up
+    /// (pipes, file redirects) are left exactly as they are.
+    fn attach_std_filtered(only_invalid: bool) {
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
             FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -129,6 +156,9 @@ mod win_impl {
                 ("CONOUT$", STD_OUTPUT_HANDLE, FILE_GENERIC_WRITE.0),
                 ("CONOUT$", STD_ERROR_HANDLE, FILE_GENERIC_WRITE.0),
             ] {
+                if only_invalid && handle_is_real(handle) {
+                    continue;
+                }
                 if let Ok(file) = CreateFileW(
                     windows::core::PCWSTR(wide(name).as_ptr()),
                     access,
@@ -142,6 +172,42 @@ mod win_impl {
                 }
             }
         }
+    }
+
+    /// True when a std handle already points somewhere real: a
+    /// pipe or file the parent set up. Null or invalid means
+    /// the GUI subsystem left us handle-less in a terminal.
+    fn handle_is_real(which: windows::Win32::System::Console::STD_HANDLE) -> bool {
+        unsafe {
+            match GetStdHandle(which) {
+                Ok(handle) => !handle.0.is_null() && handle != INVALID_HANDLE_VALUE,
+                Err(_) => false,
+            }
+        }
+    }
+
+    fn any_std_invalid() -> bool {
+        !handle_is_real(STD_INPUT_HANDLE)
+            || !handle_is_real(STD_OUTPUT_HANDLE)
+            || !handle_is_real(STD_ERROR_HANDLE)
+    }
+
+    pub fn attach_parent(allow_alloc: bool) {
+        if !any_std_invalid() {
+            return;
+        }
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+                attach_std_filtered(true);
+            } else if allow_alloc && AllocConsole().is_ok() {
+                attach_std_filtered(true);
+                setup_console();
+            }
+        }
+    }
+
+    pub fn attach_parent_or_alloc() {
+        attach_parent(true);
     }
 
     /// Point stdout/stderr at the log file (append) and stdin

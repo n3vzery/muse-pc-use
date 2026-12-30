@@ -9,6 +9,16 @@
 //! - dashboard changes need a per-run CSRF token and a same-origin check,
 //!   and no CORS headers are ever sent.
 
+// Windows GUI subsystem: the rescue scheduled task and autostart
+// launch this exe every five minutes and at logon, and a console
+// subsystem exe gets a console window created by Windows before
+// main even runs, which flashed on screen until FreeConsole.
+// With no console allocated ever, agent and watchdog starts are
+// invisible by construction. CLI modes attach to the parent
+// terminal explicitly (console::attach_parent_for_cli), and the
+// tray terminal AllocConsole path is unchanged.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
 mod console;
 mod dashboard;
@@ -643,6 +653,17 @@ fn main() {
     // Checked before config load so autostart can start the
     // watchdog first and let it bring the agent up.
     let args: Vec<String> = std::env::args().collect();
+    // CLI modes print to the parent terminal; agent and watchdog
+    // modes must stay console-less so rescue and autostart
+    // launches never flash a window.
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--mcp-stdio" | "--version" | "--demo" | "--doctor" | "--help" | "-h"
+        )
+    }) {
+        console::attach_parent_for_cli(!args.iter().any(|a| a == "--mcp-stdio"));
+    }
     if args.iter().any(|a| a == "--mcp-stdio") {
         std::process::exit(stdio_bridge::run(&args));
     }

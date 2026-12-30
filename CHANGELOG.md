@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.9
+
+### Fixed
+- No more cmd window flash every five minutes. The rescue
+  task launch was creating a console window because the exe
+  was a console-subsystem binary: Windows allocated the
+  console before main ran, and the watchdog FreeConsole only
+  closed it after the flash. The exe is now a Windows GUI
+  subsystem binary, so agent, watchdog, autostart and rescue
+  starts allocate no console at all. CLI modes (--version,
+  --doctor, --demo, --help, --mcp-stdio) attach to the parent
+  terminal when stdout is not already a pipe or file, and
+  --console attaches or allocates as before. Tray Open
+  terminal is unchanged.
+
 ## v1.1.8
 
 ### Fixed
