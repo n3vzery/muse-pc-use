@@ -13,8 +13,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = 'n3vzery/muse-pc-use'
-$PinnedVersion = 'v1.1.9'
-# Filled from the published v1.1.9 release exe. While empty
+$PinnedVersion = 'v1.1.10'
+# Filled from the published v1.1.10 release exe. While empty
 # in a future release tag, the pinned install refuses to run
 # (fail closed) until the hash follow-up commit lands on main.
 $PinnedSha256 = ''

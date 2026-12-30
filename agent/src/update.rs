@@ -580,7 +580,7 @@ fn powershell_to_file(script: &str, timeout_secs: u64) -> Result<(), String> {
     let mut download = Command::new("powershell.exe");
     crate::console::no_window(&mut download);
     let mut child = download
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

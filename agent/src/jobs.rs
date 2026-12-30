@@ -854,7 +854,7 @@ fn collect_processes() -> Result<Vec<serde_json::Value>, String> {
     let mut list_cmd = Command::new(crate::files::shell_program());
     crate::console::no_window(&mut list_cmd);
     let output = list_cmd
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("process list failed: {e}"))?;

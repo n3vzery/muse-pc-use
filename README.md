@@ -48,7 +48,7 @@ One command in PowerShell:
 irm -UseBasicParsing https://raw.githubusercontent.com/n3vzery/muse-pc-use/main/install.ps1 | iex
 ```
 
-The installer is pinned to one concrete release (currently v1.1.9)
+The installer is pinned to one concrete release (currently v1.1.10)
 and that release's SHA-256, and refuses to run while the pin is
 empty. It never takes the newest release or a prerelease. Side
 effects, disclosed: installs to `%LOCALAPPDATA%\muse-pc-use`,

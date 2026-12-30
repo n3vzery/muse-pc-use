@@ -80,7 +80,7 @@ fn download_cloudflared(agent_dir: &Path, target: &Path) -> Result<(), String> {
     let mut download = Command::new("powershell.exe");
     crate::console::no_window(&mut download);
     let mut child = download
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

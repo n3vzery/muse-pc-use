@@ -681,8 +681,19 @@ impl SpawnSpec {
 pub fn shell_spec(shell_program: &str, command: &str, cwd: &Path) -> SpawnSpec {
     #[cfg(windows)]
     {
+        // -WindowStyle Hidden on top of CREATE_NO_WINDOW: with
+        // Windows Terminal as the default terminal the console
+        // allocation can still flash a window on some builds
+        // (friend report on v1.1.7, every run_command flashed).
         SpawnSpec::new(shell_program)
-            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .args([
+                "-WindowStyle",
+                "Hidden",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                command,
+            ])
             .cwd(cwd.to_path_buf())
     }
     #[cfg(not(windows))]
@@ -1316,7 +1327,7 @@ mod win {
         UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+        STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     };
 
     pub struct OwnedHandle(HANDLE);
@@ -1785,7 +1796,11 @@ mod win {
 
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        // SW_HIDE plus CREATE_NO_WINDOW in extra_creation_flags:
+        // belt and braces so a console child never flashes a
+        // window, Windows Terminal delegation included.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        startup.StartupInfo.wShowWindow = 0; // SW_HIDE
         startup.StartupInfo.hStdInput = stdin_handle;
         startup.StartupInfo.hStdOutput = stdout_handle;
         startup.StartupInfo.hStdError = stderr_handle;

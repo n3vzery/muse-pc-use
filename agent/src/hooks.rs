@@ -657,7 +657,7 @@ fn shell_command(command: &str) -> Command {
     {
         let mut cmd = Command::new(crate::files::shell_program());
         crate::console::no_window(&mut cmd);
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        cmd.args(["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", command]);
         cmd
     }
     #[cfg(not(windows))]

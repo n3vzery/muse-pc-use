@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.9
+## v1.1.10
 
 ### Fixed
 - No more cmd window flash every five minutes. The rescue
@@ -14,6 +14,11 @@
   terminal when stdout is not already a pipe or file, and
   --console attaches or allocates as before. Tray Open
   terminal is unchanged.
+- run_command and job PowerShell children no longer flash a
+  window either (same report from a second PC on v1.1.7):
+  -WindowStyle Hidden on every PowerShell spawn and SW_HIDE
+  in the sandbox STARTUPINFO, on top of the CREATE_NO_WINDOW
+  that was already there.
 
 ## v1.1.8
 
